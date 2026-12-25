@@ -51,6 +51,8 @@ agentfs attach demo main /sys/fs/cgroup$(cut -d: -f3 /proc/$(docker inspect -f '
 agentfs checkpoint demo main "first try" --by $USER
 agentfs checkpoint demo main "a moment later"
 agentfs log demo main
+agentfs branch demo main fix
+agentfs diff demo fix
 agentfs restore demo main@1 old
 sudo cat $PWD/.volume/mnt/store/workspaces/demo/views/old/log
 ```

@@ -37,6 +37,7 @@ flowchart LR
 | Hostile view | Links, nested subvolumes and bad names never reach a file outside the view |
 | Change list | `btrfs send` names exactly the changed, deleted and renamed paths |
 | Change log | After random work, the list of a checkpoint turns the files before into the files after and names nothing else |
+| Compare branches | After random work in branches of branches, both lists of a `diff` turn the common start into each branch, also when views and checkpoints were deleted since |
 
 ## Environment
 

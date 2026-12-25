@@ -60,6 +60,7 @@ A request is one line of JSON on a Unix socket, and so is its answer: `{"ok":tru
 | `checkpoint` | `workspace`, `view`, `note`, `by` | Saves the state of a view |
 | `checkpoints` | `workspace`, `view` | Lists the saved states of a view |
 | `log` | `workspace`, `view`, `last` | Lists what each checkpoint changed in number, who took it and when. With `last` only the newest ones |
+| `diff` | `workspace`, `view`, `with` | Lists what each of two branches changed since the checkpoint that both go back to, and the files that both changed. Compares with the parent unless `with` names another view. Both can also be checkpoints |
 | `branch` | `workspace`, `from`, `view`, `by` | Opens a new view with the state and build output of `from` |
 | `restore` | `workspace`, `checkpoint`, `view` | Opens a new view with a saved state |
 | `discard` | `workspace`, `view`, `by`, `force` | Takes a last checkpoint, then deletes the view. With `force` also when no checkpoint can hold it |
@@ -67,7 +68,7 @@ A request is one line of JSON on a Unix socket, and so is its answer: `{"ok":tru
 
 `by` is the person or agent behind the request, as the application names them.
 
-Planned: grant, diff, rebase, merge, widen, take, put aside, subscribe.
+Planned: grant, rebase, merge, widen, take, put aside, subscribe.
 
 The application mounts the folder of a view into the sandbox itself. A restore never changes a view that is in use; the application moves the agent to the new view.
 

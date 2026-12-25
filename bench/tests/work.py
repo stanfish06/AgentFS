@@ -70,11 +70,12 @@ class Worker:
 
     def new(self, kind: str) -> Path:
         """An unused path. Names can hold anything but a slash and zero."""
-        self.made += 1
-        name = (
-            kind + str(self.made) + self.random.choice(["", "", "", " x", "\n", '"', "\udce9", "é"])
-        )
-        return self.random.choice([self.folder, *self.folders]) / name
+        while True:
+            self.made += 1
+            end = self.random.choice(["", "", "", " x", "\n", '"', "\udce9", "é"])
+            path = self.random.choice([self.folder, *self.folders]) / f"{kind}{self.made}{end}"
+            if not path.exists(follow_symlinks=False):
+                return path
 
     def create(self) -> None:
         path = self.new("file")

@@ -10,6 +10,7 @@ The daemon, its command line client and the system calls below them. Read `docs/
 - `src/changes.zig`: what changed between two checkpoints of a view.
 - `src/log.zig`: the files of the change log.
 - `src/merge.zig`: what two states become together, decided without writing anything.
+- `src/diff.zig`: finds the checkpoint that two branches both go back to, and what each changed since.
 - `src/freezer.zig`: pauses sandboxes and remembers which.
 - `src/btrfs.zig`: subvolumes and snapshots.
 - `src/mount.zig`: overlay and bind mounts, used by the benchmark.

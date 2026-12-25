@@ -331,7 +331,7 @@ Evidence: median time of a list in the test VM (Linux 6.18, 8 CPUs), after the s
 | 100 | 23 ms | 72 ms | 92 ms |
 | 1,000 | 133 ms | 333 ms | 547 ms |
 
-8 agents that wrote 20 files per checkpoint were as fast with lists as without, and within 1% when they wrote without a pause. In `test_random_work`, every list turns the files of one checkpoint into those of the next.
+8 agents that wrote 20 files per checkpoint were as fast with lists as without, and within 1% when they wrote without a pause. In `test_random_work`, every list turns the files of one checkpoint into those of the next. With 17,000 files, a `diff` took 22 ms when 100 files had changed since the last checkpoint, and 252 ms when it added up 1,000 checkpoints of 20 files each.
 
 Consequences:
 
@@ -344,6 +344,7 @@ Consequences:
 decision D17
   at src/changes.zig "pub fn compare"
   at src/log.zig "pub fn write"
+  at src/diff.zig "pub fn diff"
   at bench/tests/test_changes.py "def test_random_work"
 ```
 

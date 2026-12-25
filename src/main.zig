@@ -18,6 +18,7 @@ const usage =
     \\    views WORKSPACE
     \\    checkpoints WORKSPACE VIEW
     \\    log WORKSPACE VIEW [--last N]
+    \\    diff WORKSPACE VIEW|CHECKPOINT [VIEW|CHECKPOINT]
     \\    checkpoint WORKSPACE VIEW [NOTE] [--by NAME]
     \\    branch WORKSPACE FROM_VIEW NEW_VIEW [--by NAME]
     \\    restore WORKSPACE CHECKPOINT NEW_VIEW
@@ -37,6 +38,7 @@ fn fieldsOf(op: agentfs.server.Op) struct { names: []const []const u8, required:
         .create, .views => .{ .names = &.{"workspace"}, .required = 1 },
         .checkpoints, .log, .discard => .{ .names = &.{ "workspace", "view" }, .required = 2 },
         .checkpoint => .{ .names = &.{ "workspace", "view", "note" }, .required = 2 },
+        .diff => .{ .names = &.{ "workspace", "view", "with" }, .required = 2 },
         .branch => .{ .names = &.{ "workspace", "from", "view" }, .required = 3 },
         .restore => .{ .names = &.{ "workspace", "checkpoint", "view" }, .required = 3 },
         .forget => .{ .names = &.{ "workspace", "checkpoint" }, .required = 2 },
