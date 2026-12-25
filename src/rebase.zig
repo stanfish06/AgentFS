@@ -12,6 +12,7 @@ const diff = @import("diff.zig");
 const editing = @import("edit.zig");
 const log = @import("log.zig");
 const merging = @import("merge.zig");
+const repository = @import("repository.zig");
 const steps = @import("steps.zig");
 const store = @import("store.zig");
 const sys = @import("sys.zig");
@@ -44,7 +45,7 @@ pub const Rebased = struct {
 };
 
 /// Take in the newest checkpoint of the parent, or of `onto`, which becomes the parent.
-pub fn rebase(s: *Store, arena: Allocator, workspace: []const u8, view: []const u8, onto: ?[]const u8, by: []const u8) Error!Rebased {
+pub fn rebase(s: *Store, arena: Allocator, workspace: []const u8, view: []const u8, onto: ?[]const u8, by: []const u8, trouble: *store.Trouble) Error!Rebased {
     try store.checkName(view);
     if (onto) |name| try store.checkName(name);
     const ws = try s.openWorkspace(arena, workspace);
@@ -58,7 +59,9 @@ pub fn rebase(s: *Store, arena: Allocator, workspace: []const u8, view: []const 
     defer live.close();
 
     var all: ?Rebased = null;
+    var busy_since: ?u64 = null;
     while (true) {
+        trouble.* = .{};
         s.mend(arena, ws, live) catch |err| return all orelse err;
         var states: States = .{ .store = s, .arena = arena, .ws = ws };
         defer states.close();
@@ -67,7 +70,11 @@ pub fn rebase(s: *Store, arena: Allocator, workspace: []const u8, view: []const 
         const base = try states.parse(facts.base) orelse return error.NoParent;
         const next = if (onto) |name| try states.newestOfView(name) else try states.nextFor(base);
         if (next == null or next.?.eql(base)) return all orelse .{ .base = try base.print(arena) };
-        var step = try takeIn(s, arena, ws, live, &states, next.?, by);
+        var step = takeIn(s, arena, ws, live, &states, next.?, by, trouble) catch |err| {
+            if (!isWorthWaiting(err, &busy_since)) return err;
+            waitForGit(s);
+            continue;
+        };
         if (all) |before| {
             step.paused_us += before.paused_us;
             step.merged = try std.mem.concat(arena, []const u8, &.{ before.merged, step.merged });
@@ -79,8 +86,22 @@ pub fn rebase(s: *Store, arena: Allocator, workspace: []const u8, view: []const 
     }
 }
 
+/// Most commands of git hold their locks for a short time only.
+const git_patience = 2 * std.time.ns_per_s;
+
+fn isWorthWaiting(err: Error, busy_since: *?u64) bool {
+    if (err != error.GitBusy) return false;
+    const now = sys.now();
+    if (busy_since.* == null) busy_since.* = now;
+    return now - busy_since.*.? < git_patience;
+}
+
+fn waitForGit(s: *Store) void {
+    s.io.sleep(.fromMilliseconds(100), .awake) catch {};
+}
+
 /// Bring a view to what it and a checkpoint of another view become together.
-fn takeIn(s: *Store, arena: Allocator, ws: store.Workspace, live: Live, states: *States, target: CheckpointId, by: []const u8) Error!Rebased {
+fn takeIn(s: *Store, arena: Allocator, ws: store.Workspace, live: Live, states: *States, target: CheckpointId, by: []const u8, trouble: *store.Trouble) Error!Rebased {
     const their = try states.saved(target);
     if (their.files == null) return error.UnknownCheckpoint;
     for (try states.wayBack(their)) |step| {
@@ -91,6 +112,7 @@ fn takeIn(s: *Store, arena: Allocator, ws: store.Workspace, live: Live, states: 
         .arena = arena,
         .ws = ws,
         .view = live.history.view,
+        .trouble = trouble,
         .labels = .{ .base = "", .their = try target.print(arena) },
     };
     defer tools.close();
@@ -235,13 +257,17 @@ pub const Wishes = struct {
 
 /// Write the changes of a view into its parent. Both hold the same files after that, and the
 /// view goes on from the parent's new checkpoint.
-pub fn merge(s: *Store, arena: Allocator, workspace: []const u8, view: []const u8, wishes: Wishes) Error!Merged {
+pub fn merge(s: *Store, arena: Allocator, workspace: []const u8, view: []const u8, wishes: Wishes, trouble: *store.Trouble) Error!Merged {
     try store.checkName(view);
     try store.checkTexts(wishes.note, wishes.by);
     const ws = try s.openWorkspace(arena, workspace);
     defer ws.close();
     const name = try arena.dupeSentinel(u8, view, 0);
+    var busy_since: ?u64 = null;
     while (true) {
+        // Without the locks, so other requests can go on
+        if (busy_since != null) waitForGit(s);
+        trouble.* = .{};
         const parent = try s.parentOf(arena, ws, name);
         var held = try s.locks.acquire(arena, workspace, name, parent);
         defer held.release();
@@ -249,11 +275,15 @@ pub fn merge(s: *Store, arena: Allocator, workspace: []const u8, view: []const u
         defer own.close();
         try s.mend(arena, ws, own);
         // Until now, another request could give the view a new parent
-        if (std.mem.eql(u8, parent, try s.parentOf(arena, ws, name))) return mergeInto(s, arena, ws, own, parent, wishes);
+        if (!std.mem.eql(u8, parent, try s.parentOf(arena, ws, name))) continue;
+        return mergeInto(s, arena, ws, own, parent, wishes, trouble) catch |err| {
+            if (!isWorthWaiting(err, &busy_since)) return err;
+            continue;
+        };
     }
 }
 
-fn mergeInto(s: *Store, arena: Allocator, ws: store.Workspace, own: Live, parent: [:0]const u8, wishes: Wishes) Error!Merged {
+fn mergeInto(s: *Store, arena: Allocator, ws: store.Workspace, own: Live, parent: [:0]const u8, wishes: Wishes, trouble: *store.Trouble) Error!Merged {
     // Nobody deletes a checkpoint from here on
     var reading = try s.locks.share(arena, ws.name, store.saved_lock);
     defer reading.release();
@@ -273,6 +303,7 @@ fn mergeInto(s: *Store, arena: Allocator, ws: store.Workspace, own: Live, parent
         .their = try states.unsavedState(their, try store.lastNumber(their.history.checkpoints)),
         .parent = their,
         .wishes = wishes,
+        .trouble = trouble,
     };
     const start = try states.commonStart(job.own, job.their);
     job.files = try states.open(start.at);
@@ -299,10 +330,13 @@ const Merging = struct {
     their_changes: changes.Delta = undefined,
     parent: Live,
     wishes: Wishes,
+    trouble: *store.Trouble,
     together: Merge = undefined,
     /// What it changes in the parent, and in the view
     step: []const changes.Change = &.{},
     taken_in: []const changes.Change = &.{},
+    /// Where the two still differ after that, because git runs in one of them
+    running: []const changes.Change = &.{},
 
     fn run(self: *Merging, child: *Edit) Error!Merged {
         const arena = child.arena;
@@ -343,7 +377,9 @@ const Merging = struct {
             .own = child.files,
             .their = parent.files,
         });
+        for (self.together.repositories.items) |shared| try self.checkRepository(shared, child.live.history.view);
         try self.together.combine();
+        self.running = try self.together.leaveRunning();
         self.step = try self.together.changesFrom(.their);
         self.taken_in = try self.together.changesFrom(.own);
         if (self.step.len == 0) return null;
@@ -364,13 +400,28 @@ const Merging = struct {
         return new;
     }
 
+    fn checkRepository(self: *Merging, shared: *const merging.Repository, view: []const u8) Error!void {
+        const arena = self.together.arena;
+        // In the parent, nobody would go on with it
+        if (shared.unfinished) |item| {
+            self.trouble.* = .{ .view = view, .path = try self.together.pathIn(item, .own) };
+            return error.GitUnfinished;
+        }
+        if (shared.own != null and shared.changed_by.count() > 0) {
+            try repository.checkLock(arena, &self.together, shared.own.?, .own, view, self.trouble);
+        }
+        if (shared.their != null and shared.changed_by.contains(.own)) {
+            try repository.checkLock(arena, &self.together, shared.their.?, .their, self.parent.history.view, self.trouble);
+        }
+    }
+
     /// Bring the view to the parent's new checkpoint.
     fn writeView(self: *Merging, child: *Edit, base: []const u8) Error!void {
         if (self.taken_in.len == 0) {
-            try child.saveFacts(try startFrom(child, child.before.id.number, base, &.{}, self.wishes.by));
+            try child.saveFacts(try startFrom(child, child.before.id.number, base, self.running, self.wishes.by));
             return child.finish();
         }
-        const facts = try startFrom(child, child.after.id.number, base, &.{}, self.wishes.by);
+        const facts = try startFrom(child, child.after.id.number, base, self.running, self.wishes.by);
         try child.write(&self.together, .own);
         try child.save(facts, .{ .op = .rebase, .by = self.wishes.by, .with = base });
         child.finish();

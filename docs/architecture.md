@@ -49,7 +49,7 @@ Sandboxes get a mounted folder and no other access to the store or the daemon.
 | `bench-driver` command line, used by the Python code | `bench/driver.zig` |
 | Benchmark options | `bench/src/agentfs_bench/config.py` |
 
-A request is one line of JSON on a Unix socket, and so is its answer: `{"ok":true,"result":...}` or `{"ok":false,"error":"UnknownView"}`. What an `ok` answer reports is on disk. A connection is answered in order; open several to work in parallel.
+A request is one line of JSON on a Unix socket, and so is its answer: `{"ok":true,"result":...}` or `{"ok":false,"error":"UnknownView"}`. An error can also name the `view`, the `path` or the `folders` that it is about. What an `ok` answer reports is on disk. A connection is answered in order; open several to work in parallel.
 
 | `op` | Fields | Does |
 | --- | --- | --- |
@@ -197,6 +197,8 @@ Planned events: merge finished, merge conflict, checkpoint, quota near and reach
 - A merge writes the parent first. When only the child fails after that, the parent keeps the changes and the child stays as it was. The answer then has `"taken_in":null`, and a rebase brings the rest.
 - When the files cannot be brought back, the sandboxes stay paused and requests for this view answer `HalfWritten`. Each of them tries again first. `discard` with `force` gives up the half written files and keeps the checkpoint.
 - `forget` works on a full disk, and so makes room.
+- A git command holds a lock file in the repository that it changes. A rebase or merge that has to write into this repository waits for up to 2 seconds. After that it answers `GitBusy` with the view and the path of the lock. When git was killed, its lock stays until somebody deletes it.
+- `merge` answers `GitUnfinished` while the view is in the middle of a merge, a rebase or the like of git. In the parent, nobody would go on with it.
 - A merge program that fails, takes too long or leaves no file makes the file a conflict, with the reason in its `message`. `git` has to be in the `PATH` of the daemon, or all text ends there.
 - When a sandbox does not freeze within 2 seconds, the checkpoint fails and every sandbox goes on. A process that waits for a dead disk does this.
 - When the daemon dies, a sandbox can be left frozen. The daemon notes what it freezes before it does so, and thaws it at the next start. The service manager has to restart it.

@@ -61,11 +61,24 @@ pub const Error = freezer.Error || changes.Error || error{
     OpenConflicts,
     /// The parent has changes that the view has to take in before it can be merged
     RebaseFirst,
+    /// A git command runs in the view or its parent, or left a lock behind when it was killed
+    GitBusy,
+    /// The view is in the middle of a merge, a rebase or the like of git. It has to be done or
+    /// given up first.
+    GitUnfinished,
     UnknownConflict,
     /// A request could neither finish writing into the view nor go back, because the disk is
     /// full. Its sandboxes stand still, and the next request for the view tries again.
     HalfWritten,
     CorruptMetadata,
+};
+
+/// What there is to say about an error, for the one who has to do something about it
+pub const Trouble = struct {
+    view: ?[]const u8 = null,
+    /// In the view
+    path: ?[]const u8 = null,
+    folders: ?[]const []const u8 = null,
 };
 
 const Policy = struct { build: []const [:0]const u8, merge: []const steps.Rule = &.{} };

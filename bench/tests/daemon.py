@@ -32,14 +32,27 @@ class Refused(Exception):
     def __init__(self, answer: dict[str, Any]) -> None:
         super().__init__(answer["error"])
         self.view: str | None = answer.get("view")
+        self.path: str | None = answer.get("path")
         self.folders: list[str] = answer.get("folders", [])
 
 
-def refused(call: Callable[[], object]) -> str:
+def refusal(call: Callable[[], object]) -> Refused:
     """The error that a request has to end with."""
     with pytest.raises(Refused) as caught:
         call()
-    return str(caught.value)
+    return caught.value
+
+
+def refused(call: Callable[[], object]) -> str:
+    """Its name."""
+    return str(refusal(call))
+
+
+def wait_for(path: Path) -> None:
+    deadline = time.monotonic() + 10
+    while not path.exists():
+        assert time.monotonic() < deadline, f"no {path}"
+        time.sleep(0.005)
 
 
 def delete_subvolumes(folder: Path) -> None:

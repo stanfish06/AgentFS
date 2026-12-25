@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from .daemon import AGENT, REAL_ROOT, Daemon, Sandbox, refused
+from .daemon import AGENT, REAL_ROOT, Daemon, Sandbox, refused, wait_for
 from .work import lines, look, look_at, write
 
 if not REAL_ROOT:
@@ -231,13 +231,6 @@ def test_links_left_by_a_program(daemon: Daemon) -> None:
     conflict = by_path(daemon.call("rebase", view="child"))["a"]
     assert conflict["message"] == "the program left no file" and not conflict["merged"]
     assert (child / "a").read_text() == "own\n"
-
-
-def wait_for(path: Path) -> None:
-    deadline = time.monotonic() + 10
-    while not path.exists():
-        assert time.monotonic() < deadline, f"no {path}"
-        time.sleep(0.005)
 
 
 def rebase_with_changes(daemon: Daemon, changes: list[str]) -> dict[str, Any]:

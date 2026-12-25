@@ -77,6 +77,8 @@ pub const Repository = struct {
     changed_by: std.EnumSet(Side) = .empty,
     /// Who wrote files that are made from the objects
     derived_by: std.EnumSet(Side) = .empty,
+    /// Says that `own` began a merge, a rebase or the like and is in the middle of it
+    unfinished: ?*Item = null,
 
     pub fn isShared(self: *const Repository) bool {
         return self.changed_by.count() == 2 and (self.own != null or self.their != null);
@@ -297,9 +299,12 @@ pub const Merge = struct {
             const path = if (item == folder) "" else (try self.pathIn(item, state))[(try self.pathIn(folder, state)).len + 1 ..];
             item.repository, item.part = .{ shared, repository.partOf(path) };
             switch (item.part) {
-                .state => shared.changed_by.insert(side),
+                .state => {
+                    shared.changed_by.insert(side);
+                    if (state == .own and repository.isUnfinished(path)) shared.unfinished = item;
+                },
                 .derived => shared.derived_by.insert(side),
-                .object, .other => {},
+                .object, .running, .other => {},
             }
         };
     }
@@ -352,7 +357,8 @@ pub const Merge = struct {
 
     /// Decide about an item in a repository. Returns false for a file like any other.
     fn decideInRepository(item: *Item, shared: *const Repository) bool {
-        if (shared.isShared()) {
+        // Git that runs in another view says nothing about this one
+        if (shared.isShared() or item.part == .running) {
             item.result = item.own;
             return true;
         }
@@ -361,6 +367,16 @@ pub const Merge = struct {
         item.result = item.placeIn(side.state());
         item.content, item.attributes = .{ side, side };
         return true;
+    }
+
+    /// Take the files out that are there while a git command runs. In a merge, each side keeps
+    /// its own. Returns what turns those of `their` into those of `own`.
+    pub fn leaveRunning(self: *Merge) Error![]const changes.Change {
+        var running, var others = .{ @as(std.ArrayList(*Item), .empty), @as(std.ArrayList(*Item), .empty) };
+        for (self.items.items) |item| try (if (item.part == .running) &running else &others).append(self.arena, item);
+        self.items = running;
+        defer self.items = others;
+        return self.changesFrom(.their);
     }
 
     fn decideRepository(shared: *const Repository) void {
@@ -482,6 +498,11 @@ pub const Merge = struct {
         const folder = place.folder.real();
         if (folder.left_out) return self.refuse(item, .name_taken);
         if (folder != self.root and folder.result == null) {
+            // It is about a repository that is gone
+            if (item.part == .running) {
+                item.result = null;
+                return;
+            }
             // Deleted by one side, but the other put something into it
             const side: Side = if (folder.own != null) .own else .their;
             folder.result = if (side == .own) folder.own else folder.their;

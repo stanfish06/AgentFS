@@ -183,27 +183,31 @@ pub const Server = struct {
 
     fn respond(self: *Server, arena: std.mem.Allocator, request: Request) ![]const u8 {
         var out: std.Io.Writer.Allocating = .init(arena);
-        self.run(arena, request, &out.writer) catch |err| {
+        var trouble: store.Trouble = .{};
+        self.run(arena, request, &out.writer, &trouble) catch |err| {
             if (err == error.WriteFailed) return err;
             std.log.warn("{t} {s}: {t}", .{ request.op, request.workspace orelse "", err });
-            if (err != error.NestedSubvolume) {
-                try writeError(&out.writer, @errorName(err));
-                return out.written();
-            }
             // Say which folders, so an agent can move their files and delete them
-            const Stray = struct { view: ?[]const u8 = null, folders: []const []const u8 = &.{} };
-            const stray: Stray = for (try self.savedBy(arena, request)) |view| {
+            if (err == error.NestedSubvolume) for (try self.savedBy(arena, request)) |view| {
                 const folders = self.store.strayFolders(arena, request.workspace.?, view) catch continue;
-                if (folders.len > 0) break .{ .view = view, .folders = folders };
-            } else .{};
-            try std.json.Stringify.value(.{ .ok = false, .@"error" = @errorName(err), .view = stray.view, .folders = stray.folders }, .{}, &out.writer);
+                if (folders.len == 0) continue;
+                trouble = .{ .view = view, .folders = folders };
+                break;
+            };
+            try std.json.Stringify.value(.{
+                .ok = false,
+                .@"error" = @errorName(err),
+                .view = trouble.view,
+                .path = trouble.path,
+                .folders = trouble.folders,
+            }, .{ .emit_null_optional_fields = false }, &out.writer);
             try out.writer.writeByte('\n');
         };
         return out.written();
     }
 
     /// Nothing is written before the operation has succeeded.
-    fn run(self: *Server, arena: std.mem.Allocator, request: Request, out: *std.Io.Writer) Error!void {
+    fn run(self: *Server, arena: std.mem.Allocator, request: Request, out: *std.Io.Writer, trouble: *store.Trouble) Error!void {
         const s = self.store;
         if (request.op == .workspaces) return writeResult(out, try s.listWorkspaces(arena));
         const workspace = try need(request.workspace);
@@ -224,12 +228,12 @@ pub const Server = struct {
                 .note = request.note,
             })),
             .branch => try writeResult(out, try s.branch(arena, workspace, try need(request.from), try need(request.view), request.by)),
-            .rebase => try writeResult(out, try rebase.rebase(s, arena, workspace, try need(request.view), request.onto, request.by)),
+            .rebase => try writeResult(out, try rebase.rebase(s, arena, workspace, try need(request.view), request.onto, request.by, trouble)),
             .merge => try writeResult(out, try rebase.merge(s, arena, workspace, try need(request.view), .{
                 .by = request.by,
                 .note = request.note,
                 .strict = request.strict,
-            })),
+            }, trouble)),
             .conflicts => try writeResult(out, try conflicts.read(s, arena, workspace, try need(request.view))),
             .resolve => try writeResult(out, try conflicts.resolve(s, arena, workspace, try need(request.view), request.path)),
             .restore => try writeResult(out, try s.restore(arena, workspace, try need(request.checkpoint), try need(request.view))),
@@ -250,10 +254,6 @@ fn writeResult(out: *std.Io.Writer, result: anytype) Error!void {
     try out.writeAll("{\"ok\":true,\"result\":");
     try std.json.Stringify.value(result, .{}, out);
     try out.writeAll("}\n");
-}
-
-fn writeError(out: *std.Io.Writer, name: []const u8) !void {
-    try out.print("{{\"ok\":false,\"error\":\"{s}\"}}\n", .{name});
 }
 
 pub fn send(fd: linux.fd_t, bytes: []const u8) sys.Error!void {

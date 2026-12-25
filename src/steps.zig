@@ -8,6 +8,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const changes = @import("changes.zig");
 const merging = @import("merge.zig");
+const repository = @import("repository.zig");
 const runner = @import("runner.zig");
 const store = @import("store.zig");
 const sys = @import("sys.zig");
@@ -62,6 +63,7 @@ pub const Steps = struct {
     arena: Allocator,
     ws: store.Workspace,
     view: [:0]const u8,
+    trouble: *store.Trouble,
     /// What the programs call the versions
     labels: struct { base: []const u8, their: []const u8 },
     /// Holds a folder for each round, and that one a folder for each file
@@ -97,6 +99,9 @@ pub const Steps = struct {
     pub fn apply(self: *Steps, merge: *Merge, is_last: bool) Error!bool {
         self.waiting.clearRetainingCapacity();
         self.merged.clearRetainingCapacity();
+        for (merge.repositories.items) |shared| if (shared.own != null and shared.changed_by.contains(.their)) {
+            try repository.checkLock(self.arena, merge, shared.own.?, .own, self.view, self.trouble);
+        };
         try merge.combine();
         for (merge.items.items) |item| {
             if (item.kind != .file or item.base == null or !item.clash.contains(.content)) continue;
