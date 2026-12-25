@@ -1,12 +1,14 @@
 //! Merge steps (D13): programs that make one file out of two versions.
 //!
-//! A rebase needs them when both sides changed the content of a file. They run while the
-//! sandboxes go on working, on copies in `steps/VIEW`. What a program made counts as long as
-//! nobody changed the file in the view meanwhile. `runner.zig` starts the programs.
+//! A rebase needs them when both sides changed the content of a file, or a git repository
+//! (D12). They run while the sandboxes go on working, on copies in `steps/VIEW`. What a
+//! program made counts as long as nobody changed the file in the view meanwhile.
+//! `runner.zig` starts the programs.
 
 const std = @import("std");
 const linux = std.os.linux;
 const changes = @import("changes.zig");
+const git = @import("git.zig");
 const merging = @import("merge.zig");
 const repository = @import("repository.zig");
 const runner = @import("runner.zig");
@@ -32,7 +34,7 @@ pub const Rule = struct {
 };
 
 /// For text that no other rule is about
-const by_lines: Rule = .{
+pub const by_lines: Rule = .{
     .path = "*",
     .run = &.{ "git", "merge-file", "--quiet", "-L", "%X", "-L", "%S", "-L", "%Y", "%A", "%O", "%B" },
 };
@@ -69,17 +71,26 @@ pub const Steps = struct {
     /// Holds a folder for each round, and that one a folder for each file
     folder: linux.fd_t = -1,
     rounds: usize = 0,
-    /// Files that a program has to see
+    /// Files that a program has to see, and repositories that git has to see
     waiting: std.ArrayList(File) = .empty,
+    waiting_repositories: std.ArrayList(Repository) = .empty,
     /// What the programs made, by path in the view
     done: std.StringHashMapUnmanaged(*Done) = .empty,
-    /// The files that the last `apply` put together, as the view names them
+    done_repositories: std.StringHashMapUnmanaged(*DoneRepository) = .empty,
+    /// The files and repositories that the last `apply` put together, as the view names them
     merged: std.ArrayList([]const u8) = .empty,
 
     /// Where the three states have a file
     const Paths = struct { base: [:0]const u8, own: [:0]const u8, their: [:0]const u8 };
     const File = struct { rule: Rule, paths: Paths };
     const Done = struct { paths: Paths, step: merging.Step };
+    const Repository = struct { paths: repository.Paths };
+    const DoneRepository = struct {
+        paths: repository.Paths,
+        outcome: merging.Outcome,
+        /// Whether git came to an end
+        is_done: bool = false,
+    };
 
     pub fn close(self: *Steps) void {
         if (self.folder < 0) return;
@@ -98,10 +109,14 @@ pub const Steps = struct {
     /// they are.
     pub fn apply(self: *Steps, merge: *Merge, is_last: bool) Error!bool {
         self.waiting.clearRetainingCapacity();
+        self.waiting_repositories.clearRetainingCapacity();
         self.merged.clearRetainingCapacity();
-        for (merge.repositories.items) |shared| if (shared.own != null and shared.changed_by.contains(.their)) {
-            try repository.checkLock(self.arena, merge, shared.own.?, .own, self.view, self.trouble);
-        };
+        for (merge.repositories.items) |shared| {
+            if (shared.own != null and shared.changed_by.contains(.their)) {
+                try repository.checkLock(self.arena, merge, shared.own.?, .own, self.view, self.trouble);
+            }
+            if (shared.isMergeable()) try self.applyRepository(merge, shared, is_last);
+        }
         try merge.combine();
         for (merge.items.items) |item| {
             if (item.kind != .file or item.base == null or !item.clash.contains(.content)) continue;
@@ -117,10 +132,29 @@ pub const Steps = struct {
                 if (is_last) item.step = &too_late else try self.waiting.append(self.arena, .{ .rule = rule, .paths = paths });
             }
         }
-        return self.waiting.items.len == 0;
+        return self.waiting.items.len + self.waiting_repositories.items.len == 0;
     }
 
     const too_late: merging.Step = .{ .files = -1, .message = "the file changed again and again while its program ran" };
+
+    fn applyRepository(self: *Steps, merge: *Merge, shared: *merging.Repository, is_last: bool) Error!void {
+        const paths: repository.Paths = .{
+            .base = if (shared.own.?.base == null) null else try merge.pathIn(shared.own.?, .base),
+            .own = try merge.pathIn(shared.own.?, .own),
+            .their = try merge.pathIn(shared.their.?, .their),
+        };
+        if (self.done_repositories.get(paths.own)) |known| if (std.mem.eql(u8, known.paths.their, paths.their)) {
+            shared.outcome = &known.outcome;
+            if (known.outcome.step.is_merged and known.outcome.files.len > 0) try self.merged.append(self.arena, paths.own);
+            return;
+        };
+        // Without the commits of the parent, the repository would be behind the files
+        if (is_last) {
+            self.trouble.* = .{ .view = self.view, .path = paths.own, .message = "the repository changed again and again while it was merged" };
+            return error.GitBusy;
+        }
+        try self.waiting_repositories.append(self.arena, .{ .paths = paths });
+    }
 
     fn find(self: *const Steps, paths: Paths) ?*const merging.Step {
         const done = self.done.get(paths.own) orelse return null;
@@ -132,29 +166,23 @@ pub const Steps = struct {
     /// Drop the results for files that changed in the view since the programs saw them. The
     /// other two states stay as they are during a rebase.
     pub fn forget(self: *Steps, changed: *const changes.Delta) Error!void {
-        for (try changed.list()) |change| _ = self.done.remove(change.was orelse change.path);
+        for (try changed.list()) |change| {
+            const path = change.was orelse change.path;
+            _ = self.done.remove(path);
+            if (std.mem.find(u8, path, ".git") == null) continue;
+            var folder: ?[]const u8 = path;
+            while (folder) |name| : (folder = std.fs.path.dirname(name)) _ = self.done_repositories.remove(name);
+        }
     }
 
     fn ruleFor(self: *const Steps, merge: *Merge, item: *Item, path: []const u8) Error!?Rule {
-        // A repository is one unit (D12)
-        var parts = std.mem.splitScalar(u8, path, '/');
-        while (parts.next()) |part| if (std.mem.eql(u8, part, ".git")) return null;
-        for (self.ws.merge) |rule| {
-            if (matches(rule.path, path)) return if (rule.run.len > 0) rule else null;
-        }
+        if (findRule(self.ws.merge, path)) |rule| return if (rule.run.len > 0) rule else null;
         for ([_]merging.State{ .base, .own, .their }) |state| {
             const file = try merge.open(item, state) orelse return null;
             defer file.close();
             if (!try isText(file.folder, file.name)) return null;
         }
         return by_lines;
-    }
-
-    fn isText(folder: linux.fd_t, name: [:0]const u8) Error!bool {
-        const fd = try sys.openFile(folder, name);
-        defer sys.close(fd);
-        var buffer: [text_start]u8 = undefined;
-        return std.mem.findScalar(u8, buffer[0..try sys.readAll(fd, &buffer)], 0) == null;
     }
 
     // --- the programs ---
@@ -175,10 +203,10 @@ pub const Steps = struct {
         const folder = try sys.openDirAt(self.folder, round);
         defer sys.close(folder);
 
-        const jobs = try self.arena.alloc(runner.Job, self.waiting.items.len);
-        const results = try self.arena.alloc(Done, jobs.len);
-        for (self.waiting.items, jobs, results, 0..) |file, *job, *result, index| {
-            const name = try std.fmt.allocPrintSentinel(self.arena, "{d}", .{index}, 0);
+        var jobs: std.ArrayList(runner.Job) = .empty;
+        var results: std.ArrayList(union(enum) { file: *Done, repository: *DoneRepository }) = .empty;
+        for (self.waiting.items) |file| {
+            const name = try std.fmt.allocPrintSentinel(self.arena, "{d}", .{jobs.items.len}, 0);
             try sys.makeDir(folder, name);
             const own = try sys.openDirAt(folder, name);
             defer sys.close(own);
@@ -189,11 +217,35 @@ pub const Steps = struct {
                 try giveAway(own, version);
             }
             try giveAway(folder, name);
-            job.* = .{ .run = try self.fill(file), .seconds = file.rule.seconds };
-            result.* = .{ .paths = file.paths, .step = .{ .files = self.folder, .message = "the program did not run" } };
-            try self.done.put(self.arena, file.paths.own, result);
+            const done = try self.arena.create(Done);
+            done.* = .{ .paths = file.paths, .step = .{ .files = self.folder, .message = "the program did not run" } };
+            try self.done.put(self.arena, file.paths.own, done);
+            try jobs.append(self.arena, .{ .run = try self.fill(file), .seconds = file.rule.seconds });
+            try results.append(self.arena, .{ .file = done });
         }
-        try store.writeFile(folder, runner.jobs_name, try store.toJson(self.arena, jobs));
+        for (self.waiting_repositories.items) |waiting| {
+            const done = try self.arena.create(DoneRepository);
+            done.* = .{ .paths = waiting.paths, .outcome = .{ .step = .{ .files = self.folder, .message = "git did not run" } } };
+            try self.done_repositories.put(self.arena, waiting.paths.own, done);
+            const name = try std.fmt.allocPrintSentinel(self.arena, "{d}", .{jobs.items.len}, 0);
+            try sys.makeDir(folder, name);
+            const own = try sys.openDirAt(folder, name);
+            defer sys.close(own);
+            if (try repository.layOut(self.arena, self.store.locks.gpa, own, files, waiting.paths, .{
+                .base = self.labels.base,
+                .own = self.view,
+                .their = self.labels.their,
+                .path = waiting.paths.own,
+                .rules = self.ws.merge,
+            })) |reason| {
+                done.outcome.step.message = reason;
+                return self.expectDone(done);
+            }
+            try giveAway(folder, name);
+            try jobs.append(self.arena, .{ .run = &.{ runner.own_program, git.merge_command }, .seconds = git.max_seconds });
+            try results.append(self.arena, .{ .repository = done });
+        }
+        try store.writeFile(folder, runner.jobs_name, try store.toJson(self.arena, jobs.items));
         try giveAway(folder, runner.jobs_name);
         try sys.changeOwner(folder, runner.nobody, runner.nobody);
 
@@ -204,46 +256,40 @@ pub const Steps = struct {
         var lines = std.mem.tokenizeScalar(u8, output, '\n');
         while (lines.next()) |line| {
             const result = std.json.parseFromSliceLeaky(runner.Result, self.arena, line, .{}) catch continue;
-            if (result.job < jobs.len) try self.read(folder, round, result, files, &results[result.job]);
+            if (result.job >= results.items.len) continue;
+            switch (results.items[result.job]) {
+                .file => |done| try self.read(folder, round, result, files, done),
+                .repository => |done| try self.readRepository(folder, round, result, files, done),
+            }
         }
+        for (results.items) |result| if (result == .repository) try self.expectDone(result.repository);
+    }
+
+    /// Nobody would find the commits of the parent when git has not merged them. So the rebase
+    /// does not happen.
+    fn expectDone(self: *Steps, done: *const DoneRepository) Error!void {
+        if (done.is_done) return;
+        self.trouble.* = .{ .view = self.view, .path = done.paths.own, .message = done.outcome.step.message };
+        return error.GitFailed;
     }
 
     fn giveAway(folder: linux.fd_t, name: [:0]const u8) Error!void {
         _ = try sys.check(linux.fchownat(folder, name, runner.nobody, runner.nobody, linux.AT.SYMLINK_NOFOLLOW));
     }
 
-    /// Put the names and labels into a command.
     fn fill(self: *const Steps, file: File) Error![]const []const u8 {
-        const run_parts = try self.arena.alloc([]const u8, file.rule.run.len);
-        for (file.rule.run, run_parts) |part, *result| {
-            var text: std.ArrayList(u8) = .empty;
-            var at: usize = 0;
-            while (at < part.len) : (at += 1) {
-                const value: ?[]const u8 = if (part[at] != '%' or at + 1 == part.len) null else switch (part[at + 1]) {
-                    'O' => "base",
-                    'A' => "own",
-                    'B' => "their",
-                    'L' => marker_size,
-                    'P' => file.paths.own,
-                    'S' => self.labels.base,
-                    'X' => self.view,
-                    'Y' => self.labels.their,
-                    '%' => "%",
-                    else => null,
-                };
-                try text.appendSlice(self.arena, value orelse part[at..][0..1]);
-                if (value != null) at += 1;
-            }
-            result.* = text.items;
-        }
-        return run_parts;
+        return fillIn(self.arena, file.rule.run, .{
+            .path = file.paths.own,
+            .labels = .{ self.labels.base, self.view, self.labels.their },
+        });
     }
 
     /// Let the runner work through the jobs in `folder`. Returns what it says about them.
     fn start(self: *Steps, folder: linux.fd_t) ![]const u8 {
         const io = self.store.io;
+        const command: []const []const u8 = &.{ "/proc/self/exe", runner.command, runner.with_program };
         var child = try std.process.spawn(io, .{
-            .argv = &.{ "/proc/self/exe", runner.command },
+            .argv = command[0..if (self.waiting_repositories.items.len > 0) 3 else 2],
             .cwd = .{ .dir = .{ .handle = folder } },
             .stdin = .ignore,
             .stdout = .pipe,
@@ -260,10 +306,8 @@ pub const Steps = struct {
         return output.items;
     }
 
-    /// Look at what a program left. All programs have ended by now, but they can have put
-    /// anything in the place of their files.
-    fn read(self: *Steps, folder: linux.fd_t, round: []const u8, result: runner.Result, files: merging.Files, done: *Done) Error!void {
-        const step = &done.step;
+    /// Read what a program said. Returns its exit code if it came to an end.
+    fn readEnd(self: *Steps, folder: linux.fd_t, result: runner.Result, step: *merging.Step) Error!?u8 {
         const said = try self.readMessage(folder, result.job);
         // git ends with 128 when it gives up, and a shell adds 128 to the number of a signal
         const crashed = result.code == null or result.code.? >= 128;
@@ -272,14 +316,38 @@ pub const Steps = struct {
             if (said.len > 0) "\n" else "",
             said,
         });
-        if (crashed) return;
+        return if (crashed) null else result.code;
+    }
+
+    fn readRepository(self: *Steps, folder: linux.fd_t, round: []const u8, result: runner.Result, files: merging.Files, done: *DoneRepository) Error!void {
+        const outcome = &done.outcome;
+        const code = try self.readEnd(folder, result, &outcome.step) orelse return;
+        if (code == git.failed) return;
+        if (code == git.unfinished or code == git.unfinished_in_parent) {
+            const parent = self.labels.their[0..std.mem.findScalar(u8, self.labels.their, '@').?];
+            const view: []const u8, const path = if (code == git.unfinished) .{ self.view, done.paths.own } else .{ parent, done.paths.their };
+            self.trouble.* = .{ .view = view, .path = path, .message = outcome.step.message };
+            return error.GitUnfinished;
+        }
+        done.is_done = true;
+        outcome.step.is_merged = code == 0;
+        const name = try std.fmt.allocPrintSentinel(self.arena, "{d}", .{result.job}, 0);
+        const path = try std.fmt.allocPrintSentinel(self.arena, "{s}/{s}/own", .{ round, name }, 0);
+        outcome.files = try repository.readBack(self.arena, self.store.locks.gpa, self.folder, path, files, done.paths);
+    }
+
+    /// Look at what a program left. All programs have ended by now, but they can have put
+    /// anything in the place of their files.
+    fn read(self: *Steps, folder: linux.fd_t, round: []const u8, result: runner.Result, files: merging.Files, done: *Done) Error!void {
+        const step = &done.step;
+        const code = try self.readEnd(folder, result, step) orelse return;
         const path = try std.fmt.allocPrintSentinel(self.arena, "{s}/{d}/own", .{ round, result.job }, 0);
         const made = Merge.openIn(self.arena, self.folder, path) catch |err| return noResult(step, err);
         defer made.close();
         const found = sys.stat(made.folder, made.name) catch |err| return noResult(step, err);
         if (found.mode & linux.S.IFMT != linux.S.IFREG) return noResult(step, error.NotFound);
         step.path = path;
-        step.is_merged = result.code == 0;
+        step.is_merged = code == 0;
         inline for (.{ merging.Side.own, merging.Side.their }) |side| {
             const file = try Merge.openIn(self.arena, @field(files, @tagName(side)).?, @field(done.paths, @tagName(side)));
             defer file.close();
@@ -306,6 +374,57 @@ pub const Steps = struct {
         return if (std.unicode.utf8ValidateSlice(text)) text else try std.fmt.allocPrint(self.arena, "{f}", .{std.ascii.hexEscape(text, .lower)});
     }
 };
+
+// --- rules ---
+
+/// The rule of a workspace for a path, if it has one.
+pub fn findRule(rules: []const Rule, path: []const u8) ?Rule {
+    return for (rules) |rule| {
+        if (matches(rule.path, path)) break rule;
+    } else null;
+}
+
+pub fn isText(folder: linux.fd_t, name: [:0]const u8) Error!bool {
+    const fd = try sys.openFile(folder, name);
+    defer sys.close(fd);
+    var buffer: [text_start]u8 = undefined;
+    return std.mem.findScalar(u8, buffer[0..try sys.readAll(fd, &buffer)], 0) == null;
+}
+
+/// What the placeholders in a command stand for
+pub const Values = struct {
+    /// The files with the common start and the two versions
+    files: [3][]const u8 = .{ "base", "own", "their" },
+    path: []const u8,
+    /// Names for the three
+    labels: [3][]const u8,
+};
+
+pub fn fillIn(arena: Allocator, run: []const []const u8, values: Values) Error![]const []const u8 {
+    const filled = try arena.alloc([]const u8, run.len);
+    for (run, filled) |part, *result| {
+        var text: std.ArrayList(u8) = .empty;
+        var at: usize = 0;
+        while (at < part.len) : (at += 1) {
+            const value: ?[]const u8 = if (part[at] != '%' or at + 1 == part.len) null else switch (part[at + 1]) {
+                'O' => values.files[0],
+                'A' => values.files[1],
+                'B' => values.files[2],
+                'L' => marker_size,
+                'P' => values.path,
+                'S' => values.labels[0],
+                'X' => values.labels[1],
+                'Y' => values.labels[2],
+                '%' => "%",
+                else => null,
+            };
+            try text.appendSlice(arena, value orelse part[at..][0..1]);
+            if (value != null) at += 1;
+        }
+        result.* = text.items;
+    }
+    return filled;
+}
 
 /// Whether a rule with this pattern is about a file.
 fn matches(rule: []const u8, path: []const u8) bool {

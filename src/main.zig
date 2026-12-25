@@ -200,9 +200,15 @@ fn call(init: std.process.Init, args: Arguments, socket: [:0]const u8) !u8 {
 
 fn run(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
-    const args = try Arguments.parse(arena, (try init.minimal.args.toSlice(arena))[1..]);
+    const words = (try init.minimal.args.toSlice(arena))[1..];
+    // The daemon starts these
+    if (words.len > 0) {
+        if (std.mem.eql(u8, words[0], agentfs.runner.command)) return agentfs.runner.run(init, words[1..]);
+        if (std.mem.eql(u8, words[0], agentfs.git.merge_command)) return agentfs.git.run(init);
+        if (std.mem.eql(u8, words[0], agentfs.git.content_command)) return agentfs.git.mergeContent(init, words[1..]);
+    }
+    const args = try Arguments.parse(arena, words);
     if (args.positional.len == 0) return error.Usage;
-    if (std.mem.eql(u8, args.positional[0], agentfs.runner.command)) return agentfs.runner.run(init);
     const socket = args.get("socket") orelse
         if (init.environ_map.get("AGENTFS_SOCKET")) |path| try arena.dupeSentinel(u8, path, 0) else default_socket;
     if (!std.mem.eql(u8, args.positional[0], "serve")) return call(init, args, socket);

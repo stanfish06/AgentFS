@@ -448,7 +448,7 @@ fn open(arena: Allocator, root: linux.fd_t, node: *const Node, side: Side) Error
     };
 }
 
-fn kindOf(mode: u16) Kind {
+pub fn kindOf(mode: u16) Kind {
     return switch (mode & linux.S.IFMT) {
         linux.S.IFREG => .file,
         linux.S.IFDIR => .folder,

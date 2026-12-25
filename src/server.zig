@@ -200,6 +200,7 @@ pub const Server = struct {
                 .view = trouble.view,
                 .path = trouble.path,
                 .folders = trouble.folders,
+                .message = trouble.message,
             }, .{ .emit_null_optional_fields = false }, &out.writer);
             try out.writer.writeByte('\n');
         };

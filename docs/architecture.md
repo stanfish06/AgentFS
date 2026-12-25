@@ -49,7 +49,7 @@ Sandboxes get a mounted folder and no other access to the store or the daemon.
 | `bench-driver` command line, used by the Python code | `bench/driver.zig` |
 | Benchmark options | `bench/src/agentfs_bench/config.py` |
 
-A request is one line of JSON on a Unix socket, and so is its answer: `{"ok":true,"result":...}` or `{"ok":false,"error":"UnknownView"}`. An error can also name the `view`, the `path` or the `folders` that it is about. What an `ok` answer reports is on disk. A connection is answered in order; open several to work in parallel.
+A request is one line of JSON on a Unix socket, and so is its answer: `{"ok":true,"result":...}` or `{"ok":false,"error":"UnknownView"}`. An error can also name the `view`, the `path` or the `folders` that it is about, and give the reason in `message`. What an `ok` answer reports is on disk. A connection is answered in order; open several to work in parallel.
 
 | `op` | Fields | Does |
 | --- | --- | --- |
@@ -125,7 +125,7 @@ sequenceDiagram
     application->>daemon: rebase child
     daemon->>btrfs: list the changes of both since the base
     daemon->>child: freeze, checkpoint
-    opt both changed the content of a file
+    opt both changed the content of a file, or a git repository
         daemon->>child: thaw
         daemon->>merge programs: base, own, their
         merge programs->>daemon: merged files
@@ -140,9 +140,9 @@ sequenceDiagram
 
 A file has a place, a content and attributes. A part that one side changed is taken from that side (D18). When both changed the content, a program tries to merge it (D13): the one that the first fitting rule of the workspace names, or `git merge-file` for text. Where that fails, or both changed the place or the attributes, the child keeps its own version and the file is a conflict. The next rebase or merge waits until each conflict is settled. Planned: programs that merge JSON, YAML and TOML by keys and CSV by rows (D13).
 
-The files of a git repository only fit together as a whole. When both sides changed its references, index or settings, the child keeps its own repository, and `.git` is a conflict. Planned: git merges it (D12).
+When both sides changed a git repository, git merges it as a whole (D12). `.git` is then one of the merged files, or a conflict when the commits clash. `docs/repositories.md` says what comes out and what to do.
 
-The sandboxes go on while the programs run. A file that changes meanwhile is merged again, at most three times in one rebase.
+The sandboxes go on while the programs run. What changes meanwhile is merged again, at most three times in one rebase. After that a file is a conflict, and a repository ends the rebase with `GitBusy`.
 
 Only what the parent has saved comes along. A file with new content is a new file, so a program that has the old one open keeps it, as after `git pull`. Build folders stay as they are. One whose place changes is dropped, and the next build makes it again.
 
@@ -166,7 +166,7 @@ sequenceDiagram
 
 After a merge both hold the same files, apart from build folders, and the parent's new checkpoint is the base of the child. D11 explains why the child takes in the parent first when files clash, and D18 when they do.
 
-The answer `RebaseFirst` means that somebody has to look at the result in the child before the parent gets it. Examples are a file that both changed, one that got new content on one side and new permissions on the other, and a folder that one side deleted and the other put a file into. What the parent had not saved is saved then, so that the rebase sees it.
+The answer `RebaseFirst` means that somebody has to look at the result in the child before the parent gets it. Examples are a file or git repository that both changed, a file that got new content on one side and new permissions on the other, and a folder that one side deleted and the other put a file into. What the parent had not saved is saved then, so that the rebase sees it.
 
 ## Security and permissions
 
@@ -179,6 +179,8 @@ The daemon runs as root, because it freezes sandboxes, deletes nested subvolumes
 An agent that creates a subvolume inside a view would lose its files from every checkpoint, because btrfs leaves nested subvolumes out. The daemon refuses the checkpoint with `NestedSubvolume` instead and names up to 10 of the folders. The same happens after a build folder is renamed. Delete the folder or move its files into an ordinary one; `discard` with `force` gives them up.
 
 A merge program reads what agents wrote. It runs as the user `nobody`, without network, and sees no other process. It can write to its copies and to `/tmp`, which is empty at the start. All else is read-only. It gets 10 seconds unless its rule says otherwise, and all programs of one round get 120.
+
+Git repositories are merged in the same way, by a copy of the daemon's program in `/tmp` that starts git. git gets its settings from the daemon and finds no hooks, because those of the repository could start any program.
 
 The daemon can only pause what it knows. The application has to:
 
@@ -197,9 +199,8 @@ Planned events: merge finished, merge conflict, checkpoint, quota near and reach
 - A merge writes the parent first. When only the child fails after that, the parent keeps the changes and the child stays as it was. The answer then has `"taken_in":null`, and a rebase brings the rest.
 - When the files cannot be brought back, the sandboxes stay paused and requests for this view answer `HalfWritten`. Each of them tries again first. `discard` with `force` gives up the half written files and keeps the checkpoint.
 - `forget` works on a full disk, and so makes room.
-- A git command holds a lock file in the repository that it changes. A rebase or merge that has to write into this repository waits for up to 2 seconds. After that it answers `GitBusy` with the view and the path of the lock. When git was killed, its lock stays until somebody deletes it.
-- `merge` answers `GitUnfinished` while the view is in the middle of a merge, a rebase or the like of git. In the parent, nobody would go on with it.
-- A merge program that fails, takes too long or leaves no file makes the file a conflict, with the reason in its `message`. `git` has to be in the `PATH` of the daemon, or all text ends there.
+- A rebase or merge that would write into a repository where git is at work waits for up to 2 seconds. `GitBusy`, `GitUnfinished` and `GitFailed` leave both views as they were, and `docs/repositories.md` has the way out of each.
+- A merge program that fails, takes too long or leaves no file makes the file a conflict, with the reason in its `message`. `git` has to be in the `PATH` of the daemon, or all text ends there and repositories answer `GitFailed`.
 - When a sandbox does not freeze within 2 seconds, the checkpoint fails and every sandbox goes on. A process that waits for a dead disk does this.
 - When the daemon dies, a sandbox can be left frozen. The daemon notes what it freezes before it does so, and thaws it at the next start. The service manager has to restart it.
 - The next start deletes unfinished views and gives a checkpoint its number when a crash came before that. A workspace with a fault is logged and the others are served.

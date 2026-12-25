@@ -63,9 +63,11 @@ pub const Error = freezer.Error || changes.Error || error{
     RebaseFirst,
     /// A git command runs in the view or its parent, or left a lock behind when it was killed
     GitBusy,
-    /// The view is in the middle of a merge, a rebase or the like of git. It has to be done or
-    /// given up first.
+    /// The view or its parent is in the middle of a merge, a rebase or the like of git. It has
+    /// to be done or given up before the commits of the two can come together.
     GitUnfinished,
+    /// Git could not merge a repository, and nothing was written
+    GitFailed,
     UnknownConflict,
     /// A request could neither finish writing into the view nor go back, because the disk is
     /// full. Its sandboxes stand still, and the next request for the view tries again.
@@ -79,6 +81,8 @@ pub const Trouble = struct {
     /// In the view
     path: ?[]const u8 = null,
     folders: ?[]const []const u8 = null,
+    /// What git said
+    message: ?[]const u8 = null,
 };
 
 const Policy = struct { build: []const [:0]const u8, merge: []const steps.Rule = &.{} };

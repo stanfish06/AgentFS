@@ -10,6 +10,8 @@ const linux = std.os.linux;
 const sys = @import("sys.zig");
 
 pub const command = "run-steps";
+/// Argument of the command when a job needs `own_program`
+pub const with_program = "with-program";
 /// The user and group nobody
 pub const nobody = 65534;
 /// The file with the list of jobs
@@ -18,6 +20,8 @@ pub const jobs_name = "jobs";
 /// Where the programs find the folder. Its real path leads through folders that only root
 /// can enter, and git for one wants to look at the path it is in.
 const work = "/tmp/work";
+/// This program, for jobs that the daemon does itself
+pub const own_program = "/tmp/agentfs";
 
 const max_at_once = 8;
 /// For all jobs together
@@ -43,8 +47,8 @@ pub const Result = struct {
     failure: []const u8 = "",
 };
 
-pub fn run(init: std.process.Init) !u8 {
-    if (try isolate()) |code| return code;
+pub fn run(init: std.process.Init, arguments: []const [:0]const u8) !u8 {
+    if (try isolate(arguments.len > 0)) |code| return code;
     const arena = init.arena.allocator();
     const text = try std.Io.Dir.cwd().readFileAlloc(init.io, jobs_name, arena, .unlimited);
     var environ: std.process.Environ.Map = .init(arena);
@@ -76,10 +80,11 @@ pub fn run(init: std.process.Init) !u8 {
 
 /// Go on as a process without rights. The process from before only waits for it, and gets
 /// its exit code here.
-fn isolate() !?u8 {
+fn isolate(needs_program: bool) !?u8 {
     // Threads of the daemon block some signals, and that is inherited
     _ = try sys.check(linux.sigprocmask(linux.SIG.SETMASK, &linux.sigemptyset(), null));
     try dieWithParent();
+    const program: linux.fd_t = @intCast(try sys.check(linux.open("/proc/self/exe", .{ .CLOEXEC = true }, 0)));
     _ = try sys.check(linux.unshare(linux.CLONE.NEWNS | linux.CLONE.NEWNET | linux.CLONE.NEWIPC | linux.CLONE.NEWPID));
     const pid: linux.pid_t = @intCast(try sys.check(linux.fork()));
     if (pid != 0) {
@@ -94,9 +99,12 @@ fn isolate() !?u8 {
     const options = "size=1g,mode=1777";
     _ = try sys.check(linux.mount("tmpfs", "/tmp", "tmpfs", linux.MS.NOSUID | linux.MS.NODEV, @intFromPtr(options)));
     _ = try sys.check(linux.mount("proc", "/proc", "proc", linux.MS.NOSUID | linux.MS.NODEV | linux.MS.NOEXEC, 0));
+    _ = linux.syscall1(.umask, 0o022);
     _ = try sys.check(linux.mkdir(work, 0o755));
     _ = try sys.check(linux.mount(".", work, null, linux.MS.BIND, 0));
     try setMounts(work, 0, .{ .clear = read_only });
+    // It takes longer than most merges of one file
+    if (needs_program) try copyProgram(program);
     _ = try sys.check(linux.chdir(work));
     for (limits) |limit| _ = try sys.check(linux.setrlimit(limit[0], &.{ .cur = limit[1], .max = limit[1] }));
     _ = try sys.check(linux.setgroups(0, &[_]linux.gid_t{}));
@@ -114,6 +122,13 @@ const read_only = 0x1;
 
 fn setMounts(path: [:0]const u8, flags: u32, attributes: MountAttributes) !void {
     _ = try sys.check(linux.syscall5(.mount_setattr, @as(usize, @bitCast(@as(isize, linux.AT.FDCWD))), @intFromPtr(path.ptr), flags, @intFromPtr(&attributes), @sizeOf(MountAttributes)));
+}
+
+/// An upgrade can have deleted the file of the running daemon, and such a file cannot be mounted.
+fn copyProgram(program: linux.fd_t) !void {
+    const copy: linux.fd_t = @intCast(try sys.check(linux.open(own_program, .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, 0o755)));
+    defer sys.close(copy);
+    while (try sys.check(linux.sendfile(copy, program, null, 1 << 30)) > 0) {}
 }
 
 /// So the programs do not outlive the daemon.

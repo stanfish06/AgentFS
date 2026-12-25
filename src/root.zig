@@ -6,6 +6,7 @@ pub const conflicts = @import("conflicts.zig");
 pub const diff = @import("diff.zig");
 pub const edit = @import("edit.zig");
 pub const freezer = @import("freezer.zig");
+pub const git = @import("git.zig");
 pub const log = @import("log.zig");
 pub const merge = @import("merge.zig");
 pub const mount = @import("mount.zig");
@@ -25,6 +26,7 @@ test {
     _ = diff;
     _ = edit;
     _ = freezer;
+    _ = git;
     _ = log;
     _ = merge;
     _ = mount;

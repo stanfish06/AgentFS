@@ -1,15 +1,22 @@
 //! Git repositories in a view (D12).
 //!
 //! The references, the index and the objects in a `.git` folder only fit together as a whole.
+//! When both sides of a rebase changed a repository, git merges it. It works on copies, like
+//! any merge program: `layOut` makes them for `git.zig`, and `readBack` finds out what git
+//! changed.
 
 const std = @import("std");
 const linux = std.os.linux;
+const changes = @import("changes.zig");
 const merging = @import("merge.zig");
+const runner = @import("runner.zig");
+const steps = @import("steps.zig");
 const store = @import("store.zig");
 const sys = @import("sys.zig");
 
 const Allocator = std.mem.Allocator;
 const Error = store.Error;
+const Outcome = merging.Outcome;
 
 /// What a file in a repository is for git
 pub const Part = enum {
@@ -125,6 +132,194 @@ fn findLock(lock: *?[]const u8, folder: linux.fd_t, name: [:0]const u8, path: [:
         if (std.mem.startsWith(u8, path, start)) return (try sys.stat(folder, name)).is_dir;
     }
     return false;
+}
+
+// --- for git ---
+
+/// Where the three states have it. The first one can lack it.
+pub const Paths = struct { base: ?[:0]const u8, own: [:0]const u8, their: [:0]const u8 };
+
+/// What `git.zig` has to know, as JSON in the file `task`
+pub const Task = struct {
+    /// The last common checkpoint, the view, and the checkpoint of its parent that is merged
+    base: []const u8,
+    own: []const u8,
+    their: []const u8,
+    /// Of the repository, in the view
+    path: []const u8,
+    rules: []const steps.Rule,
+};
+pub const task_name = "task";
+
+/// The folder in the view with the files of the repository in `path`, or null when it has none,
+/// like `project.git`. `worktree` is the setting `core.worktree`, which a submodule has.
+pub fn projectOf(arena: Allocator, path: []const u8, worktree: ?[]const u8) Allocator.Error!?[]const u8 {
+    if (worktree) |folder| return (try std.fs.path.resolvePosix(arena, &.{ "/", path, folder }))[1..];
+    return if (std.mem.eql(u8, std.fs.path.basename(path), ".git")) std.fs.path.dirname(path) orelse "" else null;
+}
+
+/// Copy what git needs of the three states into `folder`. It has them in `base`, `own` and
+/// `their`, and the objects of both sides together in `objects`. Returns why it cannot, when a
+/// repository has something in it that git would not make.
+pub fn layOut(arena: Allocator, gpa: Allocator, folder: linux.fd_t, files: merging.Files, paths: Paths, task: Task) Error!?[]const u8 {
+    var copier: Copier = .{ .arena = arena, .gpa = gpa, .to = folder };
+    for ([_][:0]const u8{ "objects", "base", "own", "their" }) |name| try copier.makeFolder(name);
+    inline for (.{ "base", "own", "their" }, .{ task.base, task.own, task.their }) |version, state| {
+        const path: ?[:0]const u8 = @field(paths, version);
+        if (path != null and @field(files, version) != null) {
+            const from = try sys.openBeneath(@field(files, version).?, path.?);
+            defer sys.close(from);
+            copier.version = version;
+            walk(arena, from, &copier, Copier.copy) catch |err| switch (err) {
+                error.OutOfMemory, error.NoSpace => return err,
+                else => return try std.fmt.allocPrint(arena, "cannot read {s} in {s}: {t}", .{ copier.path, state, err }),
+            };
+        }
+    }
+    try store.writeFile(folder, task_name, try store.toJson(arena, task));
+    try copier.giveAway(task_name);
+    return null;
+}
+
+const Copier = struct {
+    arena: Allocator,
+    gpa: Allocator,
+    to: linux.fd_t,
+    version: []const u8 = "",
+    /// What it looked at last
+    path: []const u8 = "",
+
+    fn copy(self: *Copier, from: linux.fd_t, name: [:0]const u8, path: [:0]const u8) Error!bool {
+        self.path = path;
+        // Objects of both sides come together
+        const start = switch (partOf(path)) {
+            .state => self.version,
+            .object => if (std.mem.eql(u8, self.version, "base")) return false else "",
+            .derived, .running, .other => return false,
+        };
+        const is_object = partOf(path) == .object;
+        const target = try joined(self.arena, start, path);
+        switch ((try sys.stat(from, name)).mode & linux.S.IFMT) {
+            linux.S.IFDIR => {
+                try self.makeFolder(target);
+                return true;
+            },
+            linux.S.IFREG => {
+                // It can be unfinished, or the other side has the same
+                if (is_object and (std.mem.startsWith(u8, name, "tmp_") or !try store.isGone(self.to, target))) return false;
+                try sys.copy(self.gpa, from, name, self.to, target);
+                try self.giveAway(target);
+            },
+            // git would follow it to a file of the host
+            linux.S.IFLNK => return error.SymbolicLink,
+            else => {},
+        }
+        return false;
+    }
+
+    fn makeFolder(self: *Copier, path: [:0]const u8) Error!void {
+        sys.makeDir(self.to, path) catch |err| return if (err == error.AlreadyExists) {} else err;
+        try self.giveAway(path);
+    }
+
+    fn giveAway(self: *Copier, path: [:0]const u8) Error!void {
+        _ = try sys.check(linux.fchownat(self.to, path, runner.nobody, runner.nobody, linux.AT.SYMLINK_NOFOLLOW));
+    }
+};
+
+/// Find out what git changed in `own`, which is in `path` in `folder` now. What is gone comes
+/// first, because something of another kind can be in its place.
+pub fn readBack(arena: Allocator, gpa: Allocator, folder: linux.fd_t, path: [:0]const u8, files: merging.Files, paths: Paths) Error![]const Outcome.Made {
+    const made = try sys.openBeneath(folder, path);
+    defer sys.close(made);
+    const own = try sys.openBeneath(files.own.?, paths.own);
+    defer sys.close(own);
+    const their = try sys.openBeneath(files.their.?, paths.their);
+    defer sys.close(their);
+    var reader: Reader = .{ .arena = arena, .gpa = gpa, .folder = folder, .path = path, .made = made, .own = own, .their = their, .owner = try sys.stat(own, "") };
+    try walk(arena, own, &reader, Reader.findDeleted);
+    try walk(arena, made, &reader, Reader.findMade);
+    return reader.found.items;
+}
+
+const Reader = struct {
+    arena: Allocator,
+    gpa: Allocator,
+    folder: linux.fd_t,
+    path: []const u8,
+    made: linux.fd_t,
+    own: linux.fd_t,
+    their: linux.fd_t,
+    owner: sys.Stat,
+    found: std.ArrayList(Outcome.Made) = .empty,
+
+    fn findDeleted(self: *Reader, folder: linux.fd_t, name: [:0]const u8, path: [:0]const u8) Error!bool {
+        if (partOf(path) != .state) return false;
+        const kind = try kindOf(folder, name) orelse return false;
+        if (try self.kindIn(self.made, path) != kind) try self.found.append(self.arena, .{ .path = path, .kind = kind, .change = .deleted });
+        return kind == .folder;
+    }
+
+    fn findMade(self: *Reader, folder: linux.fd_t, name: [:0]const u8, path: [:0]const u8) Error!bool {
+        const part = partOf(path);
+        if ((part != .state and part != .object) or std.mem.startsWith(u8, name, "tmp_obj_")) return false;
+        const kind = try kindOf(folder, name) orelse return false;
+        const is_there = try self.kindIn(self.own, path) == kind;
+        if (is_there and (kind == .folder or part == .object or try self.isSame(folder, name, self.own, path))) return kind == .folder;
+        const is_same = kind == .file and try self.kindIn(self.their, path) == .file and try self.isSame(folder, name, self.their, path);
+        try self.found.append(self.arena, .{
+            .path = path,
+            .kind = kind,
+            .change = if (is_there) .changed else .added,
+            .step = .{
+                .files = self.folder,
+                .path = try joined(self.arena, self.path, path),
+                .is_merged = true,
+                .same_as = if (is_same) .their else null,
+            },
+        });
+        _ = try sys.check(linux.fchownat(folder, name, self.owner.uid, self.owner.gid, linux.AT.SYMLINK_NOFOLLOW));
+        return kind == .folder;
+    }
+
+    fn isSame(self: *Reader, folder: linux.fd_t, name: [:0]const u8, state: linux.fd_t, path: [:0]const u8) Error!bool {
+        const other = try merging.Merge.openIn(self.arena, state, path);
+        defer other.close();
+        return sys.sameContent(self.gpa, folder, name, other.folder, other.name);
+    }
+
+    fn kindIn(self: *Reader, state: linux.fd_t, path: [:0]const u8) Error!?changes.Kind {
+        const at = merging.Merge.openIn(self.arena, state, path) catch |err| return if (isAbsence(err)) null else err;
+        defer at.close();
+        return kindOf(at.folder, at.name);
+    }
+
+    /// Null when git would not make it.
+    fn kindOf(folder: linux.fd_t, name: [:0]const u8) Error!?changes.Kind {
+        const found = sys.stat(folder, name) catch |err| return if (err == error.NotFound) null else err;
+        const kind = changes.kindOf(found.mode);
+        return if (kind == .file or kind == .folder) kind else null;
+    }
+};
+
+fn isAbsence(err: Error) bool {
+    return switch (err) {
+        error.NotFound, error.NotDirectory, error.SymbolicLink, error.CrossDevice => true,
+        else => false,
+    };
+}
+
+test projectOf {
+    var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer scratch.deinit();
+    const cases = [_]struct { []const u8, ?[]const u8, ?[]const u8 }{
+        .{ ".git", null, "" },
+        .{ "a/b/.git", null, "a/b" },
+        .{ "a/remote.git", null, null },
+        .{ "a/.git/modules/lib/x", "../../../../vendor/x", "a/vendor/x" },
+        .{ ".git/modules/x", "../../../../../../x", "x" },
+    };
+    for (cases) |case| try std.testing.expectEqualDeep(case[2], try projectOf(scratch.allocator(), case[0], case[1]));
 }
 
 test partOf {

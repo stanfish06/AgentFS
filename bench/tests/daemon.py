@@ -34,6 +34,7 @@ class Refused(Exception):
         self.view: str | None = answer.get("view")
         self.path: str | None = answer.get("path")
         self.folders: list[str] = answer.get("folders", [])
+        self.message: str = answer.get("message", "")
 
 
 def refusal(call: Callable[[], object]) -> Refused:
@@ -66,6 +67,7 @@ class Daemon:
     def __init__(self, folder: Path) -> None:
         self.store = folder / "store"
         self.store.mkdir()
+        self.program = AGENTFS
         self.socket = Path(f"/run/agentfs-test-{os.getpid()}.sock")
         self.log = folder / "daemon.log"
         self._local = threading.local()
@@ -73,7 +75,7 @@ class Daemon:
 
     def launch(self) -> None:
         """Start the process without waiting until it answers."""
-        command = [AGENTFS, "serve", "--store", self.store, "--socket", self.socket]
+        command = [self.program, "serve", "--store", self.store, "--socket", self.socket]
         # A killed daemon leaves its socket file
         self.socket.unlink(missing_ok=True)
         with self.log.open("a") as log:

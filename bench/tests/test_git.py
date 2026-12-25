@@ -1,6 +1,9 @@
-"""Git repositories in views, which a rebase never mixes (D12)."""
+"""Git repositories in views: git merges them during a rebase (D12)."""
 
+import os
 import shutil
+import stat
+import subprocess
 import threading
 from pathlib import Path
 from typing import Any
@@ -8,7 +11,7 @@ from typing import Any
 import pytest
 
 from .daemon import AGENT, REAL_ROOT, Daemon, refusal, wait_for
-from .repositories import can_git, commit, git, read_state, start
+from .repositories import can_git, commit, git, make_project, read_state, start
 from .work import lines, write
 
 if not REAL_ROOT:
@@ -20,22 +23,31 @@ def rebase(daemon: Daemon) -> Any:
     return daemon.call("rebase", view="child")
 
 
+def about_git(answer: dict[str, Any]) -> dict[str, Any]:
+    """The conflict in the repository."""
+    (conflict,) = [each for each in answer["conflicts"] if each["path"] == ".git"]
+    assert not conflict["merged"]
+    return conflict
+
+
+def is_whole(view: Path) -> bool:
+    return git(view, "fsck", "--full", "--no-dangling", "--no-progress") == ""
+
+
 def test_commits_of_both(daemon: Daemon) -> None:
     child, main = start(daemon), daemon.view()
     own = commit(child, "own", {"a": lines(l3="child"), "new": "child\n"})
-    commit(main, "their", {"a": lines(l15="main"), "other": "main\n"})
-    before = read_state(child)
+    their = commit(main, "their", {"a": lines(l15="main"), "other": "main\n"})
     answer = rebase(daemon)
-    assert answer["merged"] == ["a"]
-    (conflict,) = answer["conflicts"]
-    assert (conflict["path"], conflict["reasons"]) == (".git", ["content"])
-    # The files are merged, the repository is the one of the view
-    assert (child / "a").read_text() == lines(l3="child", l15="main")
-    after = read_state(child)
-    assert (after.commit, after.references, after.staged) == (own, before.references, before.staged)
-    daemon.call("resolve", view="child")
-    daemon.call("merge", view="child")
+    assert answer["merged"] == [".git", "a"] and not answer["conflicts"]
+    assert git(child, "status", "--porcelain") == ""
+    assert git(child, "log", "-1", "--format=%P|%s|%an|%ce") == (
+        f"{own} {their}|Merge branch 'main' of main@2|Agent|agent@localhost"
+    )
+    assert git(child, "show", "HEAD:a") + "\n" == lines(l3="child", l15="main")
+    assert daemon.call("merge", view="child")
     assert read_state(main) == read_state(child)
+    assert not daemon.leftovers()
 
 
 def test_locks(daemon: Daemon) -> None:
@@ -106,6 +118,89 @@ def test_unfinished_merge(daemon: Daemon) -> None:
     error = refusal(lambda: daemon.call("merge", view="child"))
     assert (str(error), error.view, error.path) == ("GitUnfinished", "child", ".git/MERGE_HEAD")
 
+    commit(main, "their", {"b": lines(l3="main")})
+    before = read_state(child)
+    error = refusal(lambda: rebase(daemon))
+    assert (str(error), error.view, error.path) == ("GitUnfinished", "child", ".git")
+    assert "MERGE_HEAD" in error.message and read_state(child) == before
+    git(child, "merge", "--abort")
+    assert rebase(daemon)["merged"] == [".git"]
+
+
+def test_unfinished_merge_in_the_parent(daemon: Daemon) -> None:
+    """The view cannot take it over, and without it the parent would lose it in a merge."""
+    child, main = start(daemon), daemon.view()
+    commit(child, "own", {"b": lines(l3="child")})
+    leave_merge(main)
+    before = read_state(child)
+    error = refusal(lambda: rebase(daemon))
+    assert (str(error), error.view, error.path) == ("GitUnfinished", "main", ".git")
+    assert "MERGE_HEAD" in error.message and read_state(child) == before
+    git(main, "add", "a")
+    git(main, "commit", "--quiet", "--no-edit")
+    assert rebase(daemon)["merged"] == [".git"]
+
+
+def test_submodule(daemon: Daemon) -> None:
+    """Its repository is in `.git/modules`, and its files are elsewhere."""
+    child, main = start(daemon), daemon.view()
+    write(main, {"lib/x": lines(), "lib/y": lines(), ".gitmodules": GITMODULES})
+    for path in (main / "lib", main / "lib/x", main / "lib/y", main / ".gitmodules"):
+        os.chown(path, AGENT, AGENT)
+    git(main, "-C", "lib", "init", "--quiet", "--initial-branch", "main")
+    commit_in_lib(main, {})
+    git(main, "add", "--all")
+    git(main, "submodule", "absorbgitdirs")
+    commit(main, "with lib")
+    # Rules name the files as they are in the view
+    daemon.call("rules", rules=[{"path": "lib/y", "run": ["cp", "%B", "%A"]}])
+    rebase(daemon)
+    for view, line in ((child, "l3"), (main, "l15")):
+        commit_in_lib(view, {"x": lines(**{line: view.name}), "y": lines(l3=view.name)})
+    answer = rebase(daemon)
+    assert answer["merged"] == [".git/modules/lib", "lib/x"] and not answer["conflicts"]
+    assert (child / "lib/x").read_text() == lines(l3="child", l15="main")
+    assert (child / "lib/y").read_text() == lines(l3="main")
+    assert git(child, "-C", "lib", "status", "--porcelain") == ""
+    assert git(child, "-C", "lib", "show", "--no-patch", "--format=%s") == (
+        "Merge branch 'main' of main@3"
+    )
+
+
+GITMODULES = '[submodule "lib"]\n\tpath = lib\n\turl = ./lib\n'
+
+
+def commit_in_lib(view: Path, files: dict[str, str]) -> None:
+    write(view / "lib", files)
+    git(view, "-C", "lib", "add", "--all")
+    git(view, "-C", "lib", "commit", "--quiet", "--message", view.name)
+
+
+def test_maintenance(daemon: Daemon) -> None:
+    """Git makes files to find objects faster. Those of one side are about its objects."""
+    main = make_project(daemon, {"a": lines(), "b": lines()})
+    git(main, "maintenance", "run", "--quiet")
+    child = daemon.branch("child")
+    for number in range(8):
+        commit(child, f"own {number}", {f"new {number}": "child\n"})
+    commit(main, "their", {"a": lines(l3="main")})
+    for view in (child, main):
+        git(view, "maintenance", "run", "--quiet")
+        assert is_whole(view)
+    assert rebase(daemon)["merged"] == [".git"] and is_whole(child)
+    daemon.call("merge", view="child")
+    assert read_state(main) == read_state(child) and is_whole(main)
+    git(main, "multi-pack-index", "verify")
+
+
+def test_object_packed_in_two_ways(daemon: Daemon) -> None:
+    child, main = start(daemon), daemon.view()
+    git(child, "config", "core.looseCompression", "0")
+    for view in (child, main):
+        commit(view, view.name, {"new": lines()})
+    answer = rebase(daemon)
+    assert answer["merged"] == [".git"] and not answer["conflicts"]
+
 
 def test_repository_on_one_side(daemon: Daemon) -> None:
     daemon.call("create", uid=AGENT, gid=AGENT)
@@ -119,3 +214,138 @@ def test_repository_on_one_side(daemon: Daemon) -> None:
     commit(main, "their", {"a": lines(l3="main")})
     (conflict,) = rebase(daemon)["conflicts"]
     assert (conflict["path"], conflict["reasons"]) == (".git", ["deleted_by_own"])
+
+
+def test_repository_from_each_side(daemon: Daemon) -> None:
+    daemon.call("create", uid=AGENT, gid=AGENT)
+    child, main = daemon.branch("child"), daemon.view()
+    for view in (child, main):
+        git(view, "init", "--quiet", "--initial-branch", "main")
+        commit(view, view.name, {"both": lines(), view.name: lines()})
+    answer = rebase(daemon)
+    assert not answer["conflicts"]
+    assert git(child, "status", "--porcelain") == ""
+    assert git(child, "ls-files").split() == ["both", "child", "main"] and is_whole(child)
+
+
+def test_first_commit_of_the_parent(daemon: Daemon) -> None:
+    """The view has a repository without a commit."""
+    daemon.call("create", uid=AGENT, gid=AGENT)
+    child, main = daemon.branch("child"), daemon.view()
+    for view in (child, main):
+        git(view, "init", "--quiet", "--initial-branch", "main")
+    write(child, {"own": lines()})
+    git(child, "add", "own")
+    their = commit(main, "first", {"a": lines()})
+    assert not rebase(daemon)["conflicts"]
+    assert git(child, "rev-parse", "main") == their
+    assert git(child, "status", "--porcelain") == "A  own"
+
+
+def test_undone_first_commit(daemon: Daemon) -> None:
+    """What the view took out of the index after that stays out."""
+    child, main = start(daemon), daemon.view()
+    git(child, "update-ref", "-d", "HEAD")
+    git(child, "rm", "--quiet", "--cached", "b")
+    commit(main, "their", {"c": lines()})
+    assert not rebase(daemon)["conflicts"]
+    assert (read_state(child).staged or {}).keys() == {"a", "c"}
+
+
+def test_repository_in_a_repository(daemon: Daemon) -> None:
+    child, main = start(daemon), daemon.view()
+    # Like a submodule, but each side goes on with it
+    write(main, {"lib/x": lines()})
+    for path in (main / "lib", main / "lib/x"):
+        os.chown(path, AGENT, AGENT)
+    git(main / "lib", "init", "--quiet", "--initial-branch", "main")
+    commit(main / "lib", "first")
+    commit(main, "with lib")
+    rebase(daemon)
+    for view, line in ((child, "l3"), (main, "l15")):
+        commit(view / "lib", view.name, {"x": lines(**{line: view.name})})
+        commit(view, view.name)
+    assert "lib" in about_git(rebase(daemon))["message"]
+    # Both repositories are whole, and the inner one is merged
+    assert git(child / "lib", "status", "--porcelain") == ""
+    assert (child / "lib/x").read_text() == lines(l3="child", l15="main")
+    git(child, "add", "--all")
+    git(child, "commit", "--quiet", "--no-edit")
+    assert git(child, "status", "--porcelain") == ""
+    daemon.call("resolve", view="child")
+    daemon.call("merge", view="child")
+    assert read_state(main) == read_state(child)
+
+
+def test_repository_that_git_cannot_read(daemon: Daemon) -> None:
+    child, main = start(daemon), daemon.view()
+    commit(main, "their", {"b": lines(l3="main")})
+    (child / ".git/HEAD").write_text("nothing\n")
+    error = refusal(lambda: rebase(daemon))
+    assert (str(error), error.view, error.path) == ("GitFailed", "child", ".git")
+    assert error.message.startswith("git ") and "in child" in error.message
+    assert (child / "b").read_text() == lines()
+    assert (child / ".git/HEAD").read_text() == "nothing\n"
+
+
+@pytest.mark.parametrize("name", ["config", "objects", "packed-refs", "shallow"])
+def test_links_out_of_a_repository(daemon: Daemon, name: str) -> None:
+    """Git would follow them to files of the host."""
+    child, main = start(daemon), daemon.view()
+    commit(child, "own", {"a": lines(l3="child")})
+    commit(main, "their", {"b": lines(l3="main")})
+    place = child / ".git" / name
+    if place.is_dir():
+        place.rename(child / "elsewhere")
+        place.symlink_to("../elsewhere")
+    else:
+        place.unlink(missing_ok=True)
+        place.symlink_to("/etc/passwd")
+    error = refusal(lambda: rebase(daemon))
+    assert (str(error), error.view, error.path) == ("GitFailed", "child", ".git")
+    assert error.message == f"cannot read {name} in child: SymbolicLink"
+    assert place.is_symlink() and (child / "b").read_text() == lines()
+
+
+def test_deep_folders(daemon: Daemon) -> None:
+    """An agent decides how deep the folders in a repository are."""
+    main = make_project(daemon, {"a": lines(), "b": lines()})
+    # Almost as deep as a path can say. btrfs would need a minute to list so many new ones, so
+    # they are there before the first checkpoint.
+    subprocess.run(["mkdir", "-p", main / ".git/refs" / "/".join(["x"] * 1900)], check=True)
+    child = daemon.branch("child")
+    commit(child, "own", {"a": lines(l3="child")})
+    commit(main, "their", {"b": lines(l3="main")})
+    assert rebase(daemon)["merged"] == [".git"]
+    daemon.call("merge", view="child")
+    assert read_state(main) == read_state(child)
+
+
+def test_replaced_program(daemon: Daemon) -> None:
+    """Somebody installs another version of the daemon while it runs. It goes on with its own."""
+    program = daemon.store.parent / "agentfs"
+    shutil.copy2(daemon.program, program)
+    daemon.stop()
+    daemon.program = program
+    daemon.start()
+    program.unlink()
+    program.write_text("another version")
+    child, main = start(daemon), daemon.view()
+    commit(child, "own", {"a": lines(l3="child")})
+    commit(main, "their", {"a": lines(l15="main")})
+    assert rebase(daemon)["merged"] == [".git", "a"]
+
+
+def test_owners(daemon: Daemon) -> None:
+    child, main = start(daemon), daemon.view()
+    commit(child, "own", {"a": lines(l3="child")})
+    commit(main, "their", {"a": lines(l15="main")})
+    git(main, "branch", "other")
+    rebase(daemon)
+    for here, folders, files in child.walk():
+        for path in (here / name for name in folders + files):
+            info = path.stat()
+            assert (info.st_uid, info.st_gid) == (AGENT, AGENT), path
+            is_object = "objects" in path.parts and path.is_file()
+            expected = 0o755 if path.is_dir() else 0o444 if is_object else 0o644
+            assert stat.S_IMODE(info.st_mode) == expected or "hooks" in path.parts, path

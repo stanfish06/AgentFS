@@ -7,7 +7,7 @@
 //! reported as a clash.
 //!
 //! The files of a git repository only fit together as a whole. When both sides changed one,
-//! `own` keeps all of its version (D12).
+//! git decides about it (D12).
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -68,23 +68,45 @@ pub const Step = struct {
     message: []const u8 = "",
 };
 
+/// What git made of a repository
+pub const Outcome = struct {
+    /// Whether it decided everything, and what it said
+    step: Step,
+    /// The files that differ from `own`, each folder before what is in it
+    files: []const Made = &.{},
+
+    pub const Made = struct {
+        /// Path in the folder of the repository
+        path: []const u8,
+        kind: changes.Kind = .file,
+        change: enum { added, changed, deleted },
+        step: Step = .{ .files = -1 },
+    };
+};
+
 /// A git repository with changes
 pub const Repository = struct {
     /// Its folder on each side. Two items when both sides made it.
     own: ?*Item = null,
     their: ?*Item = null,
-    /// Who changed its state
+    /// Who changed what git has to merge
     changed_by: std.EnumSet(Side) = .empty,
     /// Who wrote files that are made from the objects
     derived_by: std.EnumSet(Side) = .empty,
     /// Says that `own` began a merge, a rebase or the like and is in the middle of it
     unfinished: ?*Item = null,
+    outcome: ?*const Outcome = null,
 
     pub fn isShared(self: *const Repository) bool {
         return self.changed_by.count() == 2 and (self.own != null or self.their != null);
     }
 
-    /// The side whose derived files the result gets
+    /// Whether both sides still have it
+    pub fn isMergeable(self: *const Repository) bool {
+        return self.isShared() and self.own != null and self.their != null;
+    }
+
+    /// The side whose derived files the result gets. Its objects are all there.
     fn derivedFrom(self: *const Repository) Side {
         return if (self.derived_by.contains(.their) and !self.derived_by.contains(.own)) .their else .own;
     }
@@ -182,7 +204,8 @@ pub const Item = struct {
         self.step = step;
         if (!step.is_merged) return;
         self.clash.remove(.content);
-        if (step.same_as) |side| self.content, self.step = .{ side, null };
+        const side = step.same_as orelse return;
+        if (self.placeIn(side.state()) != null) self.content, self.step = .{ side, null };
     }
 
     fn isMadeByStep(self: *const Item) bool {
@@ -233,7 +256,7 @@ pub const Merge = struct {
 
     pub fn combine(self: *Merge) Error!void {
         for (self.items.items) |item| try self.decide(item);
-        for (self.repositories.items) |shared| decideRepository(shared);
+        for (self.repositories.items) |shared| try self.decideRepository(shared);
         try self.waiting.appendSlice(self.arena, self.items.items);
         while (true) {
             while (self.waiting.pop()) |item| try self.put(item);
@@ -357,15 +380,36 @@ pub const Merge = struct {
 
     /// Decide about an item in a repository. Returns false for a file like any other.
     fn decideInRepository(item: *Item, shared: *const Repository) bool {
+        const is_refused = shared.isShared() and !shared.isMergeable();
         // Git that runs in another view says nothing about this one
-        if (shared.isShared() or item.part == .running) {
+        if (is_refused or item.part == .running) {
             item.result = item.own;
             return true;
         }
-        if (item.part != .derived) return false;
-        const side = shared.derivedFrom();
-        item.result = item.placeIn(side.state());
-        item.content, item.attributes = .{ side, side };
+        switch (item.part) {
+            .running => unreachable,
+            .other => return false,
+            .state => {
+                if (!shared.isShared()) return false;
+                item.result = item.own;
+            },
+            .derived => {
+                const side = shared.derivedFrom();
+                item.result = item.placeIn(side.state());
+                item.content, item.attributes = .{ side, side };
+            },
+            .object => {
+                if (!shared.isShared()) return false;
+                // The result can need those of both sides, also one that a side deleted
+                if (item.own == null and (item.base == null or item.kind != .folder)) {
+                    item.result = item.their;
+                    item.content, item.attributes = .{ .their, .their };
+                } else {
+                    item.result = item.own;
+                    item.alike = .{ .content = true, .attributes = true };
+                }
+            },
+        }
         return true;
     }
 
@@ -379,10 +423,71 @@ pub const Merge = struct {
         return self.changesFrom(.their);
     }
 
-    fn decideRepository(shared: *const Repository) void {
+    fn decideRepository(self: *Merge, shared: *Repository) Error!void {
         if (!shared.isShared()) return;
-        const folder = shared.own orelse shared.their.?;
-        folder.clash.insert(if (shared.own == null) .deleted_by_own else if (shared.their == null) .deleted_by_their else .content);
+        if (!shared.isMergeable()) {
+            const folder = shared.own orelse shared.their.?;
+            return folder.clash.insert(if (shared.own == null) .deleted_by_own else .deleted_by_their);
+        }
+        const folder = shared.own.?;
+        const outcome = shared.outcome orelse return folder.clash.insert(.content);
+        folder.step = &outcome.step;
+        if (!outcome.step.is_merged) folder.clash.insert(.content);
+        var own = try self.itemsIn(folder, .own);
+        const their = try self.itemsIn(shared.their.?, .their);
+        for (outcome.files) |*made| {
+            const item = own.get(made.path) orelse item: {
+                const holder = try self.folderIn(folder, &own, std.fs.path.dirname(made.path) orelse "");
+                const name = std.fs.path.basename(made.path);
+                if (made.change != .added) break :item try self.at(holder, name);
+                const same = if (their.get(made.path)) |item| item.kind == made.kind else false;
+                const item = if (same) their.get(made.path).? else try self.add();
+                item.result = .{ .folder = holder, .name = name };
+                break :item item;
+            };
+            item.kind, item.part, item.repository = .{ made.kind, repository.partOf(made.path), shared };
+            if (made.change == .deleted) {
+                item.result = null;
+                // Something of another kind can come in its place
+                _ = own.remove(made.path);
+                continue;
+            }
+            try own.put(self.arena, made.path, item);
+            if (item.result == null) item.result = item.own;
+            item.useStep(&made.step);
+            if (item.own == null and item.step == null) item.attributes = .their;
+        }
+    }
+
+    /// The items in a folder, by their path in it.
+    fn itemsIn(self: *Merge, folder: *Item, state: State) Error!std.StringHashMapUnmanaged(*Item) {
+        var found: std.StringHashMapUnmanaged(*Item) = .empty;
+        const start = if (folder == self.root) 0 else (try self.pathIn(folder, state)).len + 1;
+        for (self.items.items) |item| {
+            var place = item.placeIn(state);
+            while (place) |here| : (place = here.folder.placeIn(state)) {
+                if (here.folder == folder) break;
+            } else continue;
+            try found.put(self.arena, (try self.pathIn(item, state))[start..], item);
+        }
+        return found;
+    }
+
+    /// A folder below `top` that `own` has. When nobody changed it, it has no item so far.
+    fn folderIn(self: *Merge, top: *Item, known: *std.StringHashMapUnmanaged(*Item), path: []const u8) Error!*Item {
+        var holder = top;
+        var start: usize = 0;
+        while (start < path.len) {
+            const end = std.mem.findScalarPos(u8, path, start, '/') orelse path.len;
+            holder = known.get(path[0..end]) orelse item: {
+                const item = try self.at(holder, path[start..end]);
+                item.result = item.own;
+                try known.put(self.arena, path[0..end], item);
+                break :item item;
+            };
+            start = end + 1;
+        }
+        return holder;
     }
 
     // --- one file ---
@@ -445,6 +550,13 @@ pub const Merge = struct {
     pub fn openContent(self: *Merge, item: *Item) Error!?Opened {
         if (item.isMadeByStep()) return try openIn(self.arena, item.step.?.files, item.step.?.path.?);
         return self.open(item, item.content.state());
+    }
+
+    /// Open the folder with the file whose attributes an item gets.
+    pub fn openAttributes(self: *Merge, item: *Item) Error!?Opened {
+        // Git can make a file that `own` does not have
+        if (item.own == null and item.attributes == .own and item.isMadeByStep()) return try openIn(self.arena, item.step.?.files, item.step.?.path.?);
+        return self.open(item, item.attributes.state());
     }
 
     /// Whether one side did something to a file that the other side deleted.

@@ -217,17 +217,34 @@ Consequences: Programs in the parent see files replaced, as after `git pull`.
 
 ## D12. Git merges a .git folder
 
-Decided.
+Decided. An earlier version of this record fetched the child's commits into the parent's repository.
 
-Context: Merging the files of two `.git` folders one by one can corrupt the repository. Most workspaces have no `.git`, so git cannot be the general mechanism.
+Context: The references, the index and the objects in a `.git` folder only fit together as a whole. Merging them file by file can break the repository. Most workspaces have no `.git`, so git cannot be the general mechanism.
 
-Decision: A `.git` folder is one unit with one merge step. The step fetches the child's commits into the parent's repository, and git merges the branches.
+Decision: A repository is one unit. When only one side changed it, the other side gets its files like any others. When both did, git merges the two in the child, as a merge step on copies (D13). `docs/repositories.md` has the rules for each part.
+
+- HEAD of the child ends at a commit that contains the commits of both sides. The files have the changes of both, so with any other commit git would show the work of one side as undone.
+- When the commits clash, the child is in the middle of a merge, as after `git merge`, and `.git` is a conflict.
+- No commit gets lost. One that does not come together with the others gets a name of its own in the child.
+- The files of the project are merged one by one like all files, so uncommitted changes come along.
+- When git cannot merge a repository, nothing is written.
 
 Alternatives:
 
 - Treat it as ordinary files: indexes, packs and references would conflict or mix.
+- Fetch the child's commits into the parent and merge there: commits that clash would stop the agent of the parent. D11 merges in the branch first.
+- Run `git merge` in the child itself: it refuses when a file that it has to change has uncommitted changes, the sandbox stands still while it runs, and the hooks and settings of a repository can start any program.
+- `git rebase`: every commit of the child gets a new ID, and each can clash again.
 
-Consequences: Uncommitted changes are merged as files, like the rest of the workspace.
+Consequences: The history has merge commits such as `Merge branch 'main' of main@12`. The daemon needs git in its `PATH`.
+
+```text
+decision D12
+  at src/repository.zig "pub fn layOut"
+  at src/git.zig "fn mergeHead"
+  at src/merge.zig "fn decideRepository"
+  at bench/tests/test_git.py "def test_commits_of_both"
+```
 
 ## D13. Merge steps are programs chosen by path
 

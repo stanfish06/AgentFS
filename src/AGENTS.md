@@ -10,7 +10,8 @@ The daemon, its command line client and the system calls below them. Read `docs/
 - `src/changes.zig`: what changed between two checkpoints of a view.
 - `src/log.zig`: the files of the change log.
 - `src/merge.zig`: what two states become together, decided without writing anything.
-- `src/repository.zig`: what each file in a git repository is for, and whether git is at work there.
+- `src/repository.zig`: what each file in a git repository is for, whether git is at work there, and the copies that git merges.
+- `src/git.zig`: merges two versions of a repository with git, as a program without rights.
 - `src/write.zig`: puts the result of a merge into a view.
 - `src/rebase.zig`: takes the parent's changes into a view, and those of the view into its parent.
 - `src/steps.zig`: which program merges a file that both sides changed, and what to make of its result.
@@ -34,6 +35,6 @@ The daemon, its command line client and the system calls below them. Read `docs/
 - Between freeze and thaw do only what has to happen while the sandboxes stand still (D10).
 - Before the first change to the files of a view, note the way back with `History.setWayBack`. A request that reads or saves a view calls `Store.mend` first.
 - Wait for a folder to reach the disk with `Store.sync`, one request at a time. Older kernels have a fault when several do it at once.
-- Start other programs only through `src/runner.zig`, which takes their rights away (D13).
+- Start other programs only through `src/runner.zig`, which takes their rights away (D13). Read what they leave as if an agent had written it, also what `src/git.zig` leaves.
 - New state goes into an attribute or a folder, never into a second record (D16).
 - A change here needs `make checks-vm`.
