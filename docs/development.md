@@ -48,7 +48,9 @@ The answer names the folder of the view. Only root can enter the store, so mount
 view=$PWD/.volume/mnt/store/workspaces/demo/views/main
 docker run -d --name box -u $(id -u) -w /work -v $view:/work alpine sh -c 'while :; do date >> log; sleep 1; done'
 agentfs attach demo main /sys/fs/cgroup$(cut -d: -f3 /proc/$(docker inspect -f '{{.State.Pid}}' box)/cgroup)
-agentfs checkpoint demo main "first try"
+agentfs checkpoint demo main "first try" --by $USER
+agentfs checkpoint demo main "a moment later"
+agentfs log demo main
 agentfs restore demo main@1 old
 sudo cat $PWD/.volume/mnt/store/workspaces/demo/views/old/log
 ```

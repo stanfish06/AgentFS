@@ -16,7 +16,9 @@ const Request = struct {
     view: ?[]const u8 = null,
     from: ?[]const u8 = null,
     checkpoint: ?[]const u8 = null,
-    note: ?[]const u8 = null,
+    note: []const u8 = "",
+    by: []const u8 = "",
+    last: ?u32 = null,
     cgroup: ?[]const u8 = null,
     build: ?[]const []const u8 = null,
     uid: ?u32 = null,
@@ -29,6 +31,7 @@ pub const Op = enum {
     workspaces,
     views,
     checkpoints,
+    log,
     checkpoint,
     branch,
     restore,
@@ -134,15 +137,21 @@ pub const Server = struct {
         // A shutdown also waits until the answer is sent
         self.running.lockSharedUncancelable(self.io);
         defer self.running.unlockShared(self.io);
-        try send(connection, try self.respond(arena, line));
+        const request = std.json.parseFromSliceLeaky(Request, arena, line, .{}) catch
+            return send(connection, "{\"ok\":false,\"error\":\"InvalidRequest\"}\n");
+        try send(connection, try self.respond(arena, request));
+        const view = switch (request.op) {
+            .checkpoint => request.view,
+            .branch => request.from,
+            else => null,
+        } orelse return;
+        // A long list of changes takes seconds, so the answer went first
+        self.store.catchUp(arena, request.workspace orelse return, view) catch |err|
+            std.log.warn("log of {s}: {t}", .{ view, err });
     }
 
-    fn respond(self: *Server, arena: std.mem.Allocator, line: []const u8) ![]const u8 {
+    fn respond(self: *Server, arena: std.mem.Allocator, request: Request) ![]const u8 {
         var out: std.Io.Writer.Allocating = .init(arena);
-        const request = std.json.parseFromSliceLeaky(Request, arena, line, .{}) catch {
-            try writeError(&out.writer, "InvalidRequest");
-            return out.written();
-        };
         self.run(arena, request, &out.writer) catch |err| {
             if (err == error.WriteFailed) return err;
             std.log.warn("{t} {s}: {t}", .{ request.op, request.workspace orelse "", err });
@@ -173,10 +182,14 @@ pub const Server = struct {
             })),
             .views => try writeResult(out, try s.listViews(arena, workspace)),
             .checkpoints => try writeResult(out, try s.listCheckpoints(arena, workspace, try need(request.view))),
-            .checkpoint => try writeResult(out, try s.checkpoint(arena, workspace, try need(request.view), request.note orelse "")),
-            .branch => try writeResult(out, try s.branch(arena, workspace, try need(request.from), try need(request.view))),
+            .log => try writeResult(out, try s.readLog(arena, workspace, try need(request.view), request.last)),
+            .checkpoint => try writeResult(out, try s.checkpoint(arena, workspace, try need(request.view), .{
+                .by = request.by,
+                .note = request.note,
+            })),
+            .branch => try writeResult(out, try s.branch(arena, workspace, try need(request.from), try need(request.view), request.by)),
             .restore => try writeResult(out, try s.restore(arena, workspace, try need(request.checkpoint), try need(request.view))),
-            .discard => try writeResult(out, try s.discard(arena, workspace, try need(request.view), request.force)),
+            .discard => try writeResult(out, try s.discard(arena, workspace, try need(request.view), request.by, request.force)),
             .forget => try writeResult(out, try s.forget(arena, workspace, try need(request.checkpoint))),
             .attach => try writeResult(out, try s.attach(arena, workspace, try need(request.view), try need(request.cgroup))),
             .detach => try writeResult(out, try s.detach(arena, workspace, try need(request.view), try need(request.cgroup))),

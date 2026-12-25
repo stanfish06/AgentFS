@@ -36,6 +36,7 @@ flowchart LR
 | Power loss | A copy of the disk taken right after an answer holds what the answer reported, also when 8 agents ask at once |
 | Hostile view | Links, nested subvolumes and bad names never reach a file outside the view |
 | Change list | `btrfs send` names exactly the changed, deleted and renamed paths |
+| Change log | After random work, the list of a checkpoint turns the files before into the files after and names nothing else |
 
 ## Environment
 

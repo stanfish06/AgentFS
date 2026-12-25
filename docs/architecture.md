@@ -57,12 +57,15 @@ A request is one line of JSON on a Unix socket, and so is its answer: `{"ok":tru
 | `workspaces` | | Lists workspaces |
 | `views` | `workspace` | Lists views with their folder, base checkpoint and sandboxes |
 | `attach`, `detach` | `workspace`, `view`, `cgroup` | Says which processes work in a view, so a checkpoint can pause them |
-| `checkpoint` | `workspace`, `view`, `note` | Saves the state of a view |
+| `checkpoint` | `workspace`, `view`, `note`, `by` | Saves the state of a view |
 | `checkpoints` | `workspace`, `view` | Lists the saved states of a view |
-| `branch` | `workspace`, `from`, `view` | Opens a new view with the state and build output of `from` |
+| `log` | `workspace`, `view`, `last` | Lists what each checkpoint changed in number, who took it and when. With `last` only the newest ones |
+| `branch` | `workspace`, `from`, `view`, `by` | Opens a new view with the state and build output of `from` |
 | `restore` | `workspace`, `checkpoint`, `view` | Opens a new view with a saved state |
-| `discard` | `workspace`, `view`, `force` | Takes a last checkpoint, then deletes the view. With `force` also when no checkpoint can hold it |
+| `discard` | `workspace`, `view`, `by`, `force` | Takes a last checkpoint, then deletes the view. With `force` also when no checkpoint can hold it |
 | `forget` | `workspace`, `checkpoint` | Deletes a checkpoint for good |
+
+`by` is the person or agent behind the request, as the application names them.
 
 Planned: grant, diff, rebase, merge, widen, take, put aside, subscribe.
 
@@ -83,6 +86,7 @@ flowchart TB
 ```
 
 - Checkpoints: kept until `forget`. Planned: every step for the last hours, fewer with age.
+- Change log: one file per checkpoint in `log/VIEW` with the files it changed (D17). It stays when the checkpoint or the view is deleted.
 - Build folders: kept while a branch is in use. Planned: dropped when it goes idle.
 - All other files: stay recoverable (D5). Idle ones are packed (D14).
 - Compression: Zstandard level 1 as files are written. Planned: a higher level for idle files.
@@ -101,6 +105,7 @@ sequenceDiagram
     daemon->>btrfs: read-only snapshot
     daemon->>sandboxes: thaw
     daemon->>application: checkpoint name
+    daemon->>log: files changed since the checkpoint before
 ```
 
 The pause is explained in D10. When a tool has replaced a build folder with an ordinary one, the daemon deletes that from the checkpoint after the thaw (D9). Planned: a step that changed nothing makes no checkpoint.
@@ -152,6 +157,7 @@ Planned events: merge finished, merge conflict, checkpoint, quota near and reach
 - When a sandbox does not freeze within 2 seconds, the checkpoint fails and every sandbox goes on. A process that waits for a dead disk does this.
 - When the daemon dies, a sandbox can be left frozen. The daemon notes what it freezes before it does so, and thaws it at the next start. The service manager has to restart it.
 - The next start deletes unfinished views and checkpoints. A workspace with a fault is logged and the others are served.
+- A list of changes that a crash cut off is made again when it is needed. `forget` puts the lists made from a checkpoint on disk before it deletes that checkpoint.
 - An answered request survives a crash of the daemon and a power loss, except the sandbox lists of `attach` and `detach`: the sandboxes are gone after a power loss too.
 - btrfs shares one volume between all agents, so a full volume stops all of them. Quotas limit each view.
 

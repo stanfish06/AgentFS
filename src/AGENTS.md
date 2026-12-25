@@ -1,6 +1,6 @@
 # src
 
-The daemon, its command line client and the system calls below them. Read `docs/architecture.md` (Contracts, Storage, Failure handling) and records D7, D9, D10 and D16 in `docs/design.md`.
+The daemon, its command line client and the system calls below them. Read `docs/architecture.md` (Contracts, Storage, Failure handling) and records D7, D9, D10, D16 and D17 in `docs/design.md`.
 
 ## Layout
 
@@ -8,6 +8,7 @@ The daemon, its command line client and the system calls below them. Read `docs/
 - `src/server.zig`: the socket and the requests.
 - `src/store.zig`: workspaces, views, checkpoints and the clean-up after a crash.
 - `src/changes.zig`: what changed between two checkpoints of a view.
+- `src/log.zig`: the files of the change log.
 - `src/freezer.zig`: pauses sandboxes and remembers which.
 - `src/btrfs.zig`: subvolumes and snapshots.
 - `src/mount.zig`: overlay and bind mounts, used by the benchmark.
@@ -22,5 +23,6 @@ The daemon, its command line client and the system calls below them. Read `docs/
 - An operation of several steps undoes the finished ones with `errdefer` (D7).
 - Open a path inside a view with `sys.openBeneath`. Programs in the sandbox control what is there.
 - Between freeze and thaw do only what has to happen while the sandboxes stand still (D10).
+- Wait for a folder to reach the disk with `Store.sync`, one request at a time. Older kernels have a fault when several do it at once.
 - New state goes into an attribute or a folder, never into a second record (D16).
 - A change here needs `make checks-vm`.

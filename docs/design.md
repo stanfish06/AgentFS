@@ -315,7 +315,7 @@ Proposed.
 
 Context: People and agents need to see what a branch changed. A diff and a merge need the same answer.
 
-Decision: The daemon stores a list beside each checkpoint: the files added, changed, moved and deleted since the checkpoint before, the time, the note, and who did it, as the application names them. The list comes from `btrfs send` without file data, after the sandboxes run again. The net change between two checkpoints of a view is the sum of the lists between them. Two branches are compared through the parent's checkpoint that both started from. `diff` says what each side changed and which files both changed.
+Decision: The daemon keeps a log per view with one entry per checkpoint: the files added, changed, moved and deleted since the checkpoint before, the time, the note, and who did it, as the application names them. An entry stays when its checkpoint or the view is deleted. The list comes from `btrfs send` without file data, after the sandboxes run again and the request is answered. The net change between two checkpoints of a view is the sum of the lists between them. Two branches are compared through the parent's checkpoint that both started from. `diff` says what each side changed and which files both changed.
 
 Alternatives:
 
@@ -331,14 +331,21 @@ Evidence: median time of a list in the test VM (Linux 6.18, 8 CPUs), after the s
 | 100 | 23 ms | 72 ms | 92 ms |
 | 1,000 | 133 ms | 333 ms | 547 ms |
 
-8 agents that wrote 20 files per checkpoint were as fast with lists as without, and within 1% when they wrote without a pause.
+8 agents that wrote 20 files per checkpoint were as fast with lists as without, and within 1% when they wrote without a pause. In `test_random_work`, every list turns the files of one checkpoint into those of the next.
 
 Consequences:
 
-- A list can be made again while both checkpoints exist. `forget` keeps it.
-- After 100,000 new files in one step the list takes 4 s. Only a diff or merge of that view waits for it.
-- A file with two names (a hard link) is listed as two files.
+- The first checkpoint of a workspace has no list, because nothing was saved before it.
+- After 100,000 new files in one step the list takes 4 s. Requests that need the list and the next request on the same connection wait for it.
+- A file with two names (a hard link) is listed as two files. btrfs reports about 4 KiB of names per file. When a changed file has more, the checkpoint gets no list, and the daemon logs an error.
 - In a shared view (D6) a list covers all its agents together.
+
+```text
+decision D17
+  at src/changes.zig "pub fn compare"
+  at src/log.zig "pub fn write"
+  at bench/tests/test_changes.py "def test_random_work"
+```
 
 ## D18. A branch has one base that a rebase moves
 

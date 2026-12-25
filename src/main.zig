@@ -17,10 +17,11 @@ const usage =
     \\    workspaces
     \\    views WORKSPACE
     \\    checkpoints WORKSPACE VIEW
-    \\    checkpoint WORKSPACE VIEW [NOTE]
-    \\    branch WORKSPACE FROM_VIEW NEW_VIEW
+    \\    log WORKSPACE VIEW [--last N]
+    \\    checkpoint WORKSPACE VIEW [NOTE] [--by NAME]
+    \\    branch WORKSPACE FROM_VIEW NEW_VIEW [--by NAME]
     \\    restore WORKSPACE CHECKPOINT NEW_VIEW
-    \\    discard WORKSPACE VIEW [--force yes]
+    \\    discard WORKSPACE VIEW [--by NAME] [--force yes]
     \\    forget WORKSPACE CHECKPOINT
     \\    attach WORKSPACE VIEW CGROUP
     \\    detach WORKSPACE VIEW CGROUP
@@ -34,7 +35,7 @@ fn fieldsOf(op: agentfs.server.Op) struct { names: []const []const u8, required:
     return switch (op) {
         .workspaces => .{ .names = &.{}, .required = 0 },
         .create, .views => .{ .names = &.{"workspace"}, .required = 1 },
-        .checkpoints, .discard => .{ .names = &.{ "workspace", "view" }, .required = 2 },
+        .checkpoints, .log, .discard => .{ .names = &.{ "workspace", "view" }, .required = 2 },
         .checkpoint => .{ .names = &.{ "workspace", "view", "note" }, .required = 2 },
         .branch => .{ .names = &.{ "workspace", "from", "view" }, .required = 3 },
         .restore => .{ .names = &.{ "workspace", "checkpoint", "view" }, .required = 3 },
@@ -116,7 +117,9 @@ fn call(init: std.process.Init, args: Arguments, socket: [:0]const u8) !u8 {
     const op = std.meta.stringToEnum(agentfs.server.Op, args.positional[0]) orelse return error.Usage;
     try args.allow(switch (op) {
         .create => &.{ "socket", "uid", "gid", "build" },
-        .discard => &.{ "socket", "force" },
+        .log => &.{ "socket", "last" },
+        .checkpoint, .branch => &.{ "socket", "by" },
+        .discard => &.{ "socket", "by", "force" },
         else => &.{"socket"},
     });
     const values = args.positional[1..];
@@ -133,7 +136,11 @@ fn call(init: std.process.Init, args: Arguments, socket: [:0]const u8) !u8 {
         try json.objectField(name);
         try json.write(@as([]const u8, value));
     }
-    for ([_][]const u8{ "uid", "gid" }) |name| if (try args.getNumber(name)) |number| {
+    if (args.get("by")) |by| {
+        try json.objectField("by");
+        try json.write(@as([]const u8, by));
+    }
+    for ([_][]const u8{ "uid", "gid", "last" }) |name| if (try args.getNumber(name)) |number| {
         try json.objectField(name);
         try json.write(number);
     };

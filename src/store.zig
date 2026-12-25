@@ -6,6 +6,7 @@
 //!   workspaces/NAME/packages             package store, a subvolume
 //!   workspaces/NAME/views/VIEW           writable subvolume
 //!   workspaces/NAME/checkpoints/VIEW/N   read-only snapshot; the folder is the view's history
+//!   workspaces/NAME/log/VIEW/N           what that checkpoint changed; stays when it is deleted
 //!
 //! Unfinished work has a name starting with ".new-" or ".old-". It gets its real name in
 //! one step at the end, and `recover` clears what a crash left. Facts about a view or a
@@ -15,7 +16,9 @@
 const std = @import("std");
 const linux = std.os.linux;
 const btrfs = @import("btrfs.zig");
+const changes = @import("changes.zig");
 const freezer = @import("freezer.zig");
+const log = @import("log.zig");
 const sys = @import("sys.zig");
 
 const Allocator = std.mem.Allocator;
@@ -25,8 +28,9 @@ const view_attribute = "trusted.agentfs.view";
 const checkpoint_attribute = "trusted.agentfs.checkpoint";
 const counter_attribute = "trusted.agentfs.counter";
 const max_note = 1024;
+const max_by = 256;
 
-pub const Error = freezer.Error || error{
+pub const Error = freezer.Error || changes.Error || error{
     InvalidName,
     InvalidBuildPath,
     InvalidCheckpoint,
@@ -42,8 +46,25 @@ pub const Error = freezer.Error || error{
 };
 
 const Policy = struct { build: []const [:0]const u8 };
-const ViewFacts = struct { base: ?[]const u8 = null };
-const CheckpointFacts = struct { created_ms: u64, note: []const u8 };
+const ViewFacts = struct {
+    /// Checkpoint it started from
+    base: ?[]const u8 = null,
+    /// The view's own checkpoints have higher numbers. Lower ones are of an earlier view of
+    /// the same name. Null in a view from before there was a log.
+    starts_after: ?u64 = null,
+};
+const CheckpointFacts = struct {
+    created_ms: u64,
+    note: []const u8,
+    op: log.Op = .checkpoint,
+    by: []const u8 = "",
+    /// State that the view went on from
+    from: ?[]const u8 = null,
+
+    fn header(self: CheckpointFacts) log.Header {
+        return .{ .from = self.from, .created_ms = self.created_ms, .op = self.op, .by = self.by, .note = self.note };
+    }
+};
 
 pub const View = struct {
     view: []const u8,
@@ -52,7 +73,29 @@ pub const View = struct {
     path: []const u8,
     sandboxes: []const [:0]const u8,
 };
-pub const Checkpoint = struct { checkpoint: []const u8, created_ms: u64, note: []const u8 };
+pub const Checkpoint = struct {
+    checkpoint: []const u8,
+    created_ms: u64,
+    op: log.Op,
+    /// Who took it, as the application names them
+    by: []const u8,
+    note: []const u8,
+};
+/// What to say about a checkpoint in the log
+pub const About = struct { op: log.Op = .checkpoint, by: []const u8 = "", note: []const u8 = "" };
+pub const Logged = struct {
+    checkpoint: []const u8,
+    /// State that the changes start from
+    from: ?[]const u8,
+    created_ms: u64,
+    op: log.Op,
+    by: []const u8,
+    note: []const u8,
+    /// The checkpoint was deleted, and only its list is left
+    forgotten: bool,
+    /// Null when the state before is not known
+    files: ?log.Counts,
+};
 pub const Taken = struct {
     checkpoint: []const u8,
     /// Time the sandboxes stood still
@@ -105,6 +148,10 @@ const CheckpointId = struct {
             // Print it again, so "007" and "+7" name nothing new
             .number = try std.fmt.allocPrintSentinel(arena, "{d}", .{number}, 0),
         };
+    }
+
+    fn print(self: CheckpointId, arena: Allocator) Error![]const u8 {
+        return std.fmt.allocPrint(arena, "{s}@{s}", .{ self.view, self.number });
     }
 };
 
@@ -178,13 +225,16 @@ const Locks = struct {
 };
 
 const Workspace = struct {
+    name: []const u8,
     views: linux.fd_t,
     checkpoints: linux.fd_t,
+    log: linux.fd_t,
     build: []const [:0]const u8,
 
     fn close(self: Workspace) void {
         sys.close(self.views);
         sys.close(self.checkpoints);
+        sys.close(self.log);
     }
 };
 
@@ -249,7 +299,7 @@ pub const Store = struct {
         const folder = try sys.openDirAt(self.workspaces, temporary);
         defer sys.close(folder);
         try writeFile(folder, "policy.json", try toJson(arena, .{ .build = options.build }));
-        for ([_][:0]const u8{ "views", "checkpoints" }) |part| try sys.makeDir(folder, part);
+        for ([_][:0]const u8{ "views", "checkpoints", "log" }) |part| try sys.makeDir(folder, part);
         const checkpoints = try sys.openDirAt(folder, "checkpoints");
         defer sys.close(checkpoints);
         try sys.makeDir(checkpoints, main_view);
@@ -260,7 +310,7 @@ pub const Store = struct {
 
         const view = try sys.openDirAt(views, main_view);
         defer sys.close(view);
-        try sys.setAttribute(view, view_attribute, try toJson(arena, ViewFacts{}));
+        try sys.setAttribute(view, view_attribute, try toJson(arena, ViewFacts{ .starts_after = 0 }));
         for (options.build) |path| try ensureBuildFolder(view, try arena.dupeSentinel(u8, path, 0));
         _ = try sys.check(linux.syncfs(folder));
         try sys.rename(self.workspaces, temporary, final);
@@ -304,40 +354,64 @@ pub const Store = struct {
         defer ws.close();
         const history = try orUnknown(sys.openDirAt(ws.checkpoints, try arena.dupeSentinel(u8, view, 0)), error.UnknownView);
         defer sys.close(history);
-        const names = try listNames(arena, history);
-        std.mem.sort([:0]const u8, names, {}, struct {
-            fn before(_: void, a: [:0]const u8, b: [:0]const u8) bool {
-                return if (a.len == b.len) std.mem.lessThan(u8, a, b) else a.len < b.len;
-            }
-        }.before);
         var found: std.ArrayList(Checkpoint) = .empty;
-        for (names) |number| {
-            const fd = sys.openDirAt(history, number) catch |err| if (err == error.NotFound) continue else return err;
-            defer sys.close(fd);
-            const facts = readFacts(CheckpointFacts, arena, fd, checkpoint_attribute) catch |err|
-                if (try isGone(history, number)) continue else return err;
+        for (try listNumbers(arena, &.{history})) |number| {
+            const facts = try readCheckpoint(arena, history, number) orelse continue;
             try found.append(arena, .{
                 .checkpoint = try checkpointName(arena, view, number),
                 .created_ms = facts.created_ms,
+                .op = facts.op,
+                .by = facts.by,
                 .note = facts.note,
             });
         }
         return found.items;
     }
 
+    /// What the checkpoints of a view changed, oldest first, or only the `last` ones.
+    pub fn readLog(self: *Store, arena: Allocator, workspace: []const u8, view: []const u8, last: ?u32) Error![]Logged {
+        try checkName(view);
+        const ws = try self.openWorkspace(arena, workspace);
+        defer ws.close();
+        const history: History = try .open(ws, try arena.dupeSentinel(u8, view, 0));
+        defer history.close();
+        var numbers = try listNumbers(arena, &.{ history.checkpoints, history.log });
+        if (last) |most| numbers = numbers[numbers.len -| most..];
+        var found: std.ArrayList(Logged) = .empty;
+        for (numbers) |number| {
+            const facts = try readCheckpoint(arena, history.checkpoints, number);
+            const entry = self.readEntry(arena, ws, history, number, .header) catch |err| entry: {
+                logMissingList(ws, history, number, err);
+                break :entry null;
+            };
+            const header = if (entry) |known| known.header else if (facts) |known| known.header() else continue;
+            try found.append(arena, .{
+                .checkpoint = try checkpointName(arena, view, number),
+                .from = header.from,
+                .created_ms = header.created_ms,
+                .op = header.op,
+                .by = header.by,
+                .note = header.note,
+                .forgotten = facts == null,
+                .files = header.files,
+            });
+        }
+        return found.items;
+    }
+
     /// Save the state of a view.
-    pub fn checkpoint(self: *Store, arena: Allocator, workspace: []const u8, view: []const u8, note: []const u8) Error!Taken {
+    pub fn checkpoint(self: *Store, arena: Allocator, workspace: []const u8, view: []const u8, about: About) Error!Taken {
         try checkName(view);
         const ws = try self.openWorkspace(arena, workspace);
         defer ws.close();
         var held = try self.locks.acquire(arena, workspace, view, null);
         defer held.release();
-        return self.capture(arena, ws, try arena.dupeSentinel(u8, view, 0), note, null);
+        return self.capture(arena, ws, try arena.dupeSentinel(u8, view, 0), about, null);
     }
 
     /// Open a new view that starts from the current state of another one, build output
     /// included. The checkpoint this takes is the common state a later merge compares with.
-    pub fn branch(self: *Store, arena: Allocator, workspace: []const u8, from: []const u8, new: []const u8) Error!Opened {
+    pub fn branch(self: *Store, arena: Allocator, workspace: []const u8, from: []const u8, new: []const u8, by: []const u8) Error!Opened {
         try checkName(from);
         try checkName(new);
         const ws = try self.openWorkspace(arena, workspace);
@@ -347,7 +421,8 @@ pub const Store = struct {
         const child = try arena.dupeSentinel(u8, new, 0);
         try requireFree(arena, ws, child);
         const note = try std.fmt.allocPrint(arena, "branch {s}", .{new});
-        const taken = try self.capture(arena, ws, try arena.dupeSentinel(u8, from, 0), note, child);
+        const about: About = .{ .op = .branch, .by = by, .note = note };
+        const taken = try self.capture(arena, ws, try arena.dupeSentinel(u8, from, 0), about, child);
         return .{
             .path = try self.viewPath(arena, workspace, new),
             .base = taken.checkpoint,
@@ -374,14 +449,14 @@ pub const Store = struct {
         const temporary = try std.fmt.allocPrintSentinel(arena, ".new-{s}", .{child}, 0);
         try btrfs.snapshotAt(source, ws.views, temporary, .writable);
         errdefer btrfs.deleteTreeAt(arena, ws.views, temporary) catch |err| logLeftover(temporary, err);
-        const base = try checkpointName(arena, source_id.view, source_id.number);
+        const base = try source_id.print(arena);
         try self.finishView(arena, ws, temporary, child, base);
         return .{ .path = try self.viewPath(arena, workspace, new), .base = base };
     }
 
     /// Delete a view. Takes a last checkpoint first, so its files stay recoverable. With
     /// `force` it also deletes a view that no checkpoint can hold completely.
-    pub fn discard(self: *Store, arena: Allocator, workspace: []const u8, view: []const u8, force: bool) Error!Discarded {
+    pub fn discard(self: *Store, arena: Allocator, workspace: []const u8, view: []const u8, by: []const u8, force: bool) Error!Discarded {
         try checkName(view);
         const ws = try self.openWorkspace(arena, workspace);
         defer ws.close();
@@ -394,9 +469,15 @@ pub const Store = struct {
         try freezer.writeSandboxes(arena, history, try freezer.readSandboxes(arena, history));
         if ((try freezer.readSandboxes(arena, history)).len > 0) return error.SandboxAttached;
 
-        const last: ?[]const u8 = if (self.capture(arena, ws, name, "discard", null)) |taken|
+        const live = try orUnknown(sys.openDirAt(ws.views, name), error.UnknownView);
+        defer sys.close(live);
+        const about: About = .{ .op = .discard, .by = by, .note = "discard" };
+        const last: ?[]const u8 = if (self.capture(arena, ws, name, about, null)) |taken|
             taken.checkpoint
         else |err| if (force and err == error.NestedSubvolume) null else return err;
+        // Without the view, nothing keeps the checkpoint that its first list is made from
+        const facts = try readFacts(ViewFacts, arena, live, view_attribute);
+        try self.keepListsOf(arena, ws, name, facts.starts_after orelse 0);
         // The number keeps it apart from an earlier one that could not be deleted
         const unique = last orelse try checkpointName(arena, view, try nextNumber(arena, history));
         const temporary = try std.fmt.allocPrintSentinel(arena, ".old-{s}", .{unique}, 0);
@@ -437,12 +518,14 @@ pub const Store = struct {
         defer ws.close();
         var held = try self.locks.acquire(arena, workspace, parsed.view, null);
         defer held.release();
-        const name = try checkpointName(arena, parsed.view, parsed.number);
+        const name = try parsed.print(arena);
         for (try self.listViews(arena, workspace)) |view| {
             if (view.base != null and std.mem.eql(u8, view.base.?, name)) return error.CheckpointInUse;
         }
         const history = try orUnknown(sys.openDirAt(ws.checkpoints, parsed.view), error.UnknownCheckpoint);
         defer sys.close(history);
+        // Its own list and the next one can only be made while it exists
+        try self.keepListsOf(arena, ws, parsed.view, std.fmt.parseInt(u64, parsed.number, 10) catch unreachable);
         btrfs.deleteSubvolumeAt(history, parsed.number) catch |err|
             return if (err == error.NotFound) error.UnknownCheckpoint else err;
         try self.sync(history);
@@ -460,7 +543,66 @@ pub const Store = struct {
         try self.changeSandboxes(arena, workspace, view, path, .remove);
     }
 
+    /// List the changes of the checkpoints of a view that have no list yet.
+    pub fn catchUp(self: *Store, arena: Allocator, workspace: []const u8, view: []const u8) Error!void {
+        const ws = try self.openWorkspace(arena, workspace);
+        defer ws.close();
+        const history: History = try .open(ws, try arena.dupeSentinel(u8, view, 0));
+        defer history.close();
+        // They are made in order, so all below the first one found are there
+        var missing: std.ArrayList(u64) = .empty;
+        var number = try lastNumber(history.checkpoints);
+        while (number > 0 and !try log.exists(history.log, number)) : (number -= 1) try missing.append(arena, number);
+        while (missing.pop()) |next| {
+            _ = self.readEntry(arena, ws, history, next, .header) catch |err| logMissingList(ws, history, next, err);
+        }
+    }
+
     // --- shared steps ---
+
+    /// The log entry of a checkpoint. Makes it when there is none, or only the part that a
+    /// power loss left. Null when the checkpoint is gone too.
+    fn readEntry(self: *Store, arena: Allocator, ws: Workspace, history: History, number: u64, part: log.Part) Error!?log.Entry {
+        // Not the lock of the view, which goes on while a long list takes seconds
+        var held = try self.locks.acquire(arena, ws.name, try std.fmt.allocPrint(arena, "{s}/log", .{history.view}), null);
+        defer held.release();
+        if (try log.read(arena, history.log, number, part)) |entry| return entry;
+
+        var scratch: std.heap.ArenaAllocator = .init(self.locks.gpa);
+        defer scratch.deinit();
+        const facts = try readCheckpoint(scratch.allocator(), history.checkpoints, number) orelse return null;
+        var entry: log.Entry = .{ .header = facts.header(), .changes = &.{} };
+        if (facts.from) |from| {
+            const old = try openCheckpoint(scratch.allocator(), ws, from);
+            defer sys.close(old);
+            const new = try sys.openDirAt(history.checkpoints, try numberName(scratch.allocator(), number));
+            defer sys.close(new);
+            const delta: changes.Delta = try .compare(scratch.allocator(), old, new);
+            entry.changes = try delta.list();
+            entry.header.files = log.count(entry.changes);
+        }
+        try log.write(scratch.allocator(), history.log, number, entry);
+        return log.read(arena, history.log, number, part);
+    }
+
+    /// Before a checkpoint is deleted, put the lists on disk that are made from it: its own
+    /// and that of the next one. A list that cannot be made does not hold up the request,
+    /// because on a full disk deleting is what helps.
+    fn keepListsOf(self: *Store, arena: Allocator, ws: Workspace, view: [:0]const u8, number: u64) Error!void {
+        const history: History = try .open(ws, view);
+        defer history.close();
+        const next = for (try listNumbers(arena, &.{history.checkpoints})) |other| {
+            if (other > number) break other;
+        } else null;
+        for ([_]?u64{ number, next }) |each| {
+            const wanted = each orelse continue;
+            self.keepList(arena, ws, history, wanted) catch |err| logMissingList(ws, history, wanted, err);
+        }
+    }
+
+    fn keepList(self: *Store, arena: Allocator, ws: Workspace, history: History, number: u64) Error!void {
+        if (try self.readEntry(arena, ws, history, number, .all) != null) try log.keep(history.log, number);
+    }
 
     fn changeSandboxes(
         self: *Store,
@@ -491,15 +633,20 @@ pub const Store = struct {
         try checkName(name);
         const folder = try orUnknown(sys.openDirAt(self.workspaces, try arena.dupeSentinel(u8, name, 0)), error.UnknownWorkspace);
         defer sys.close(folder);
-        return openParts(arena, folder);
-    }
-
-    fn openParts(arena: Allocator, folder: linux.fd_t) Error!Workspace {
         const text = try readFile(arena, folder, "policy.json");
         const policy = std.json.parseFromSliceLeaky(Policy, arena, text, .{}) catch return error.CorruptMetadata;
         const views = try sys.openDirAt(folder, "views");
         errdefer sys.close(views);
-        return .{ .views = views, .checkpoints = try sys.openDirAt(folder, "checkpoints"), .build = policy.build };
+        const checkpoints = try sys.openDirAt(folder, "checkpoints");
+        errdefer sys.close(checkpoints);
+        return .{
+            .name = name,
+            .views = views,
+            .checkpoints = checkpoints,
+            // A workspace from before there was a log has no folder for it
+            .log = try openOrMake(folder, "log"),
+            .build = policy.build,
+        };
     }
 
     fn viewPath(self: *const Store, arena: Allocator, workspace: []const u8, view: []const u8) Error![]const u8 {
@@ -513,10 +660,10 @@ pub const Store = struct {
         arena: Allocator,
         ws: Workspace,
         view: [:0]const u8,
-        note: []const u8,
+        about: About,
         child: ?[:0]const u8,
     ) Error!Taken {
-        if (note.len > max_note) return error.NoteTooLong;
+        if (about.note.len > max_note or about.by.len > max_by) return error.NoteTooLong;
         const live = try orUnknown(sys.openDirAt(ws.views, view), error.UnknownView);
         defer sys.close(live);
         const history = try sys.openDirAt(ws.checkpoints, view);
@@ -526,9 +673,19 @@ pub const Store = struct {
         for (ws.build) |path| try ensureBuildFolder(live, path);
 
         const number = try nextNumber(arena, history);
+        var known = try readFacts(ViewFacts, arena, live, view_attribute);
+        if (known.starts_after == null) {
+            known.starts_after = number - 1;
+            try sys.setAttribute(live, view_attribute, try toJson(arena, known));
+        }
         // The snapshot copies the attribute
-        const facts: CheckpointFacts = .{ .created_ms = sys.wallClock(), .note = note };
-        try sys.setAttribute(live, checkpoint_attribute, try toJson(arena, facts));
+        try sys.setAttribute(live, checkpoint_attribute, try toJson(arena, CheckpointFacts{
+            .created_ms = sys.wallClock(),
+            .note = about.note,
+            .op = about.op,
+            .by = about.by,
+            .from = try stateBefore(arena, history, view, number, known),
+        }));
 
         var job: Capture = .{
             .store = self,
@@ -536,8 +693,8 @@ pub const Store = struct {
             .ws = ws,
             .live = live,
             .history = history,
-            .number = number,
-            .temporary = try std.fmt.allocPrintSentinel(arena, ".new-{s}", .{number}, 0),
+            .number = try numberName(arena, number),
+            .temporary = try std.fmt.allocPrintSentinel(arena, ".new-{d}", .{number}, 0),
             .child = if (child) |name| try std.fmt.allocPrintSentinel(arena, ".new-{s}", .{name}, 0) else null,
         };
         var pause = try self.freezer.begin(arena, history);
@@ -563,10 +720,12 @@ pub const Store = struct {
     ) Error!void {
         const view = try sys.openDirAt(ws.views, temporary);
         defer sys.close(view);
-        try sys.setAttribute(view, view_attribute, try toJson(arena, ViewFacts{ .base = base }));
         for (ws.build) |path| try ensureBuildFolder(view, path);
         // An earlier view of this name can have left its checkpoints
-        sys.makeDir(ws.checkpoints, name) catch |err| if (err != error.AlreadyExists) return err;
+        const history = try openOrMake(ws.checkpoints, name);
+        defer sys.close(history);
+        const facts: ViewFacts = .{ .base = base, .starts_after = try lastNumber(history) };
+        try sys.setAttribute(view, view_attribute, try toJson(arena, facts));
         try sys.rename(ws.views, temporary, name);
         try self.sync(ws.views);
     }
@@ -666,22 +825,26 @@ const Capture = struct {
             if (std.mem.findScalar(u64, built.items, child) == null) return error.NestedSubvolume;
         }
 
-        if (self.child) |child| {
-            // From the view and not from the checkpoint, to include ordinary build folders
-            try btrfs.snapshotAt(self.live, self.ws.views, child, .writable);
-            self.made_child = true;
-            const inside = try sys.openDirAt(self.ws.views, child);
-            defer sys.close(inside);
-            for (self.ws.build) |path| {
-                if (try buildFolderKind(self.live, path) == .subvolume) try copyBuildFolder(self.live, inside, path);
-            }
-        }
-        if (self.ordinary.items.len == 0) {
-            try btrfs.snapshotAt(self.live, self.history, self.number, .read_only);
-        } else {
-            try btrfs.snapshotAt(self.live, self.history, self.temporary, .writable);
-        }
+        // Ordinary build folders are deleted from it later, and it gets its name then
+        const complete = self.ordinary.items.len == 0;
+        const name = if (complete) self.number else self.temporary;
+        try btrfs.snapshotAt(self.live, self.history, name, if (complete) .read_only else .writable);
         self.made_checkpoint = true;
+
+        const child = self.child orelse return;
+        {
+            // From the checkpoint and not from the view. They would differ when a process
+            // that nobody attached goes on writing, and the list of changes needs both equal.
+            const saved = try sys.openDirAt(self.history, name);
+            defer sys.close(saved);
+            try btrfs.snapshotAt(saved, self.ws.views, child, .writable);
+        }
+        self.made_child = true;
+        const inside = try sys.openDirAt(self.ws.views, child);
+        defer sys.close(inside);
+        for (self.ws.build) |path| {
+            if (try buildFolderKind(self.live, path) == .subvolume) try copyBuildFolder(self.live, inside, path);
+        }
     }
 
     /// Delete ordinary build folders from the checkpoint. The sandboxes run again by now.
@@ -715,6 +878,10 @@ fn isGone(folder: linux.fd_t, name: [:0]const u8) Error!bool {
     return false;
 }
 
+fn logMissingList(ws: Workspace, history: History, number: u64, err: anyerror) void {
+    std.log.err("cannot list the changes of {s}/{s}@{d}: {t}", .{ ws.name, history.view, number, err });
+}
+
 fn logLeftover(name: []const u8, err: anyerror) void {
     std.log.err("cannot delete {s}, the next start will: {t}", .{ name, err });
 }
@@ -728,16 +895,94 @@ fn requireFree(arena: Allocator, ws: Workspace, view: [:0]const u8) Error!void {
     btrfs.deleteTreeAt(arena, ws.views, temporary) catch |err| if (err != error.NotFound) return err;
 }
 
+// --- checkpoints ---
+
 /// Numbers are never used twice, also after `forget`.
-fn nextNumber(arena: Allocator, history: linux.fd_t) Error![:0]const u8 {
-    var buffer: [32]u8 = undefined;
-    const last = if (try sys.getAttribute(history, counter_attribute, &buffer)) |text|
-        std.fmt.parseInt(u64, text, 10) catch return error.CorruptMetadata
-    else
-        0;
-    const number = try std.fmt.allocPrintSentinel(arena, "{d}", .{last + 1}, 0);
-    try sys.setAttribute(history, counter_attribute, number);
+fn nextNumber(arena: Allocator, history: linux.fd_t) Error!u64 {
+    const number = try lastNumber(history) + 1;
+    try sys.setAttribute(history, counter_attribute, try numberName(arena, number));
     return number;
+}
+
+fn lastNumber(history: linux.fd_t) Error!u64 {
+    var buffer: [32]u8 = undefined;
+    const text = try sys.getAttribute(history, counter_attribute, &buffer) orelse return 0;
+    return std.fmt.parseInt(u64, text, 10) catch error.CorruptMetadata;
+}
+
+fn numberName(arena: Allocator, number: u64) Error![:0]const u8 {
+    return std.fmt.allocPrintSentinel(arena, "{d}", .{number}, 0);
+}
+
+fn checkpointName(arena: Allocator, view: []const u8, number: u64) Error![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}@{d}", .{ view, number });
+}
+
+/// The checkpoint numbers in one or more folders, in order.
+fn listNumbers(arena: Allocator, folders: []const linux.fd_t) Error![]u64 {
+    var numbers: std.ArrayList(u64) = .empty;
+    for (folders) |folder| for (try listNames(arena, folder)) |name| {
+        try numbers.append(arena, std.fmt.parseInt(u64, name, 10) catch return error.CorruptMetadata);
+    };
+    std.mem.sort(u64, numbers.items, {}, std.sort.asc(u64));
+    var kept: usize = 0;
+    for (numbers.items) |number| {
+        if (kept > 0 and numbers.items[kept - 1] == number) continue;
+        numbers.items[kept] = number;
+        kept += 1;
+    }
+    return numbers.items[0..kept];
+}
+
+/// The facts of a checkpoint. Null when it does not exist.
+fn readCheckpoint(arena: Allocator, history: linux.fd_t, number: u64) Error!?CheckpointFacts {
+    const name = try numberName(arena, number);
+    const fd = sys.openDirAt(history, name) catch |err| return if (err == error.NotFound) null else err;
+    defer sys.close(fd);
+    return readFacts(CheckpointFacts, arena, fd, checkpoint_attribute) catch |err|
+        if (try isGone(history, name)) null else err;
+}
+
+/// The checkpoints of one view and their log. An older workspace has no folder for the log.
+const History = struct {
+    view: [:0]const u8,
+    checkpoints: linux.fd_t,
+    log: linux.fd_t,
+
+    fn open(ws: Workspace, view: [:0]const u8) Error!History {
+        const checkpoints = try orUnknown(sys.openDirAt(ws.checkpoints, view), error.UnknownView);
+        errdefer sys.close(checkpoints);
+        return .{ .view = view, .checkpoints = checkpoints, .log = try openOrMake(ws.log, view) };
+    }
+
+    fn close(self: History) void {
+        sys.close(self.checkpoints);
+        sys.close(self.log);
+    }
+};
+
+fn openCheckpoint(arena: Allocator, ws: Workspace, id: []const u8) Error!linux.fd_t {
+    const parsed = try CheckpointId.parse(arena, id);
+    const history = try orUnknown(sys.openDirAt(ws.checkpoints, parsed.view), error.UnknownCheckpoint);
+    defer sys.close(history);
+    return orUnknown(sys.openDirAt(history, parsed.number), error.UnknownCheckpoint);
+}
+
+/// The state a view goes on from: its newest checkpoint, or the one it was made from.
+fn stateBefore(arena: Allocator, history: linux.fd_t, view: []const u8, number: u64, facts: ViewFacts) Error!?[]const u8 {
+    var last = number - 1;
+    while (last > facts.starts_after.?) : (last -= 1) {
+        if (!try isGone(history, try numberName(arena, last))) return try checkpointName(arena, view, last);
+    }
+    return facts.base;
+}
+
+fn openOrMake(parent: linux.fd_t, name: [:0]const u8) Error!linux.fd_t {
+    return sys.openDirAt(parent, name) catch |err| {
+        if (err != error.NotFound) return err;
+        sys.makeDir(parent, name) catch |failure| if (failure != error.AlreadyExists) return failure;
+        return sys.openDirAt(parent, name);
+    };
 }
 
 // --- build folders ---
@@ -833,10 +1078,6 @@ fn listNames(arena: Allocator, dir: linux.fd_t) Error![][:0]const u8 {
     return names.items;
 }
 
-fn checkpointName(arena: Allocator, view: []const u8, number: []const u8) Error![]const u8 {
-    return std.fmt.allocPrint(arena, "{s}@{s}", .{ view, number });
-}
-
 fn toJson(arena: Allocator, value: anytype) Error![]const u8 {
     return std.json.Stringify.valueAlloc(arena, value, .{});
 }
@@ -845,15 +1086,14 @@ fn readFacts(comptime T: type, arena: Allocator, fd: linux.fd_t, attribute: [:0]
     var buffer: [16 * 1024]u8 = undefined;
     const text = try sys.getAttribute(fd, attribute, &buffer) orelse return error.CorruptMetadata;
     // The result points into the text
-    return std.json.parseFromSliceLeaky(T, arena, try arena.dupe(u8, text), .{}) catch error.CorruptMetadata;
+    return std.json.parseFromSliceLeaky(T, arena, try arena.dupe(u8, text), .{ .ignore_unknown_fields = true }) catch error.CorruptMetadata;
 }
 
 fn writeFile(dir: linux.fd_t, name: [:0]const u8, text: []const u8) Error!void {
     const flags: linux.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true };
     const fd: linux.fd_t = @intCast(try sys.check(linux.openat(dir, name, flags, 0o600)));
     defer sys.close(fd);
-    var done: usize = 0;
-    while (done < text.len) done += try sys.check(linux.write(fd, text[done..].ptr, text.len - done));
+    try sys.writeAll(fd, text);
 }
 
 fn readFile(arena: Allocator, dir: linux.fd_t, name: [:0]const u8) Error![]const u8 {
