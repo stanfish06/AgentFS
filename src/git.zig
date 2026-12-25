@@ -173,11 +173,13 @@ const Merger = struct {
             return unfinished;
         };
         try self.setIdentity();
+        try self.mergeShallow();
         try self.mergeHead();
         try self.listFiles();
         try self.mergeReferences();
         try self.writeReferences();
         try self.mergeIndex();
+        try self.mergeStash();
         try self.checkObjects();
         try self.mergeSettings();
         return if (self.is_complete) 0 else has_conflicts;
@@ -675,6 +677,10 @@ const Merger = struct {
             },
             .no_commits => {},
         };
+        if (std.mem.startsWith(u8, name, "refs/notes/") and try self.isAncestor(their, own) != null) {
+            if (try self.ask("own", &.{ "notes", "--ref", name, "merge", "--quiet", their }) != null) return;
+            _ = try self.ask("own", &.{ "notes", "--ref", name, "merge", "--abort" });
+        }
         // Whoever asked the other repository last knows how it is
         if (std.mem.startsWith(u8, name, "refs/remotes/")) {
             if (try self.isNewer(their, own)) try self.updates.put(self.arena, name, their);
@@ -830,6 +836,68 @@ const Merger = struct {
     }
 
     // --- the rest ---
+
+    const Stashed = struct { commit: []const u8, date: []const u8, message: []const u8 };
+
+    /// The stashes of a version, the newest first
+    fn stashesOf(self: *Merger, version: []const u8, state: *const State) ![]const Stashed {
+        if (!state.references.contains(stash)) return &.{};
+        const text = try self.need(version, &.{ "log", "-g", "--format=%H %ct %gs", stash, "--" }, "");
+        var found: std.ArrayList(Stashed) = .empty;
+        var lines = std.mem.tokenizeScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            var parts = std.mem.splitScalar(u8, line, ' ');
+            try found.append(self.arena, .{ .commit = parts.next().?, .date = parts.next().?, .message = parts.rest() });
+        }
+        return found.items;
+    }
+
+    /// The stashes are a list, which git keeps in the log of one reference.
+    fn mergeStash(self: *Merger) !void {
+        const base = try self.stashesOf("base", &self.base);
+        const own = try self.stashesOf("own", &self.own);
+        const their = try self.stashesOf("their", &self.their);
+        var new: std.ArrayList(Stashed) = .empty;
+        for (own) |entry| if (!has(base, entry)) try new.append(self.arena, entry);
+        for (their) |entry| if (!has(base, entry) and !has(own, entry)) try new.append(self.arena, entry);
+        for (own) |entry| if (has(base, entry) and has(their, entry)) try new.append(self.arena, entry);
+        const is_same = new.items.len == own.len and for (new.items, own) |a, b| {
+            if (!std.mem.eql(u8, a.commit, b.commit)) break false;
+        } else true;
+        if (is_same) return;
+        if (own.len > 0) _ = try self.need("own", &.{ "update-ref", "-d", stash }, "");
+        var left = new.items.len;
+        while (left > 0) : (left -= 1) {
+            const entry = new.items[left - 1];
+            try self.environ.put("GIT_COMMITTER_DATE", try std.fmt.allocPrint(self.arena, "@{s} +0000", .{entry.date}));
+            _ = try self.need("own", &.{ "update-ref", "--create-reflog", "-m", entry.message, stash, entry.commit }, "");
+        }
+        _ = self.environ.swapRemove("GIT_COMMITTER_DATE");
+    }
+
+    fn has(list: []const Stashed, wanted: Stashed) bool {
+        return for (list) |entry| {
+            if (std.mem.eql(u8, entry.commit, wanted.commit)) break true;
+        } else false;
+    }
+
+    /// The file `shallow` lists the commits whose parents were not fetched.
+    fn mergeShallow(self: *Merger) !void {
+        var texts: [3][]const u8 = undefined;
+        for ([_][]const u8{ "base/shallow", "own/shallow", "their/shallow" }, &texts) |path, *text| {
+            text.* = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.arena, .unlimited) catch |err| if (err == error.FileNotFound) "" else return err;
+        }
+        const base, const own, const their = texts;
+        if (std.mem.eql(u8, their, base) or std.mem.eql(u8, their, own)) return;
+        var all: std.StringArrayHashMapUnmanaged(void) = .empty;
+        for ([_][]const u8{ if (std.mem.eql(u8, own, base)) "" else own, their }) |text| {
+            var lines = std.mem.tokenizeScalar(u8, text, '\n');
+            while (lines.next()) |line| try all.put(self.arena, line, {});
+        }
+        if (all.count() == 0) return std.Io.Dir.cwd().deleteFile(self.io, "own/shallow");
+        const text = try std.mem.join(self.arena, "\n", all.keys());
+        try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = "own/shallow", .data = try std.mem.concat(self.arena, u8, &.{ text, "\n" }) });
+    }
 
     /// When one side deleted objects, look whether the result can do without them.
     fn checkObjects(self: *Merger) !void {

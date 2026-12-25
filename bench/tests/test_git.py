@@ -304,6 +304,51 @@ def test_branches_that_both_moved(daemon: Daemon) -> None:
     assert not after.dirty
 
 
+def test_stashes(daemon: Daemon) -> None:
+    """They are a list. The new ones of the view come first, then the new ones of the parent."""
+    main = make_project(daemon, {"a": lines(), "b": lines()})
+
+    def put_aside(view: Path, name: str) -> None:
+        write(view, {"a": lines(l3=name)})
+        git(view, "stash", "push", "--quiet", "--message", name)
+
+    for name in ("oldest", "older", "old"):
+        put_aside(main, name)
+    child = daemon.branch("child")
+    put_aside(child, "own")
+    git(child, "stash", "drop", "--quiet", "stash@{3}")
+    put_aside(main, "their")
+    git(main, "stash", "drop", "--quiet", "stash@{2}")
+    answer = rebase(daemon)
+    assert answer["merged"] == [".git"] and not answer["conflicts"]
+    left = git(child, "stash", "list", "--format=%gs").split("\n")
+    assert left == ["On main: own", "On main: their", "On main: old"]
+    git(child, "stash", "pop", "--quiet", "stash@{1}")
+    assert (child / "a").read_text() == lines(l3="their")
+
+
+def test_notes(daemon: Daemon) -> None:
+    main = make_project(daemon, {"a": lines()})
+    first = git(main, "rev-parse", "HEAD")
+    second = commit(main, "second")
+    child = daemon.branch("child")
+    git(child, "notes", "add", "--message", "child", first)
+    git(main, "notes", "add", "--message", "main", second)
+    answer = rebase(daemon)
+    assert answer["merged"] == [".git"] and not answer["conflicts"]
+    assert git(child, "notes", "show", first) == "child"
+    assert git(child, "notes", "show", second) == "main"
+
+    # Only somebody who knows what they say can join two texts about one commit
+    for view in (child, main):
+        git(view, "notes", "add", "--force", "--message", f"{view.name} again", second)
+    assert "agentfs/main/notes/commits" in about_git(rebase(daemon))["message"]
+    assert git(child, "notes", "show", second) == "child again"
+    assert not list((child / ".git").glob("NOTES_MERGE*"))
+    git(child, "notes", "merge", "--quiet", "--strategy", "union", "agentfs/main/notes/commits")
+    assert git(child, "notes", "show", second).split() == ["child", "again", "main", "again"]
+
+
 def test_submodule(daemon: Daemon) -> None:
     """Its repository is in `.git/modules`, and its files are elsewhere."""
     child, main = start(daemon), daemon.view()
@@ -337,6 +382,30 @@ def commit_in_lib(view: Path, files: dict[str, str]) -> None:
     write(view / "lib", files)
     git(view, "-C", "lib", "add", "--all")
     git(view, "-C", "lib", "commit", "--quiet", "--message", view.name)
+
+
+def test_shallow_clone(daemon: Daemon) -> None:
+    """Git lists the commits whose parents it did not fetch. Either side can fetch more or less."""
+    main = make_project(daemon, {"a": lines(), "b": lines()})
+    for number in range(4):
+        commit(main, str(number), {"a": lines(l3=str(number))})
+    git(main, "clone", "--quiet", "--depth", "1", "file:///tmp", "lib")
+    child = daemon.branch("child")
+
+    def names() -> list[str]:
+        assert git(child, "-C", "lib", "fsck", "--full", "--no-dangling", "--no-progress") == ""
+        return git(child, "-C", "lib", "log", "--format=%s").split("\n")
+
+    commit_in_lib(child, {"b": lines(l3="child")})
+    git(main, "-C", "lib", "fetch", "--quiet", "--depth", "3")
+    answer = rebase(daemon)
+    assert answer["merged"] == ["lib/.git"] and not answer["conflicts"]
+    assert names() == ["child", "3", "2", "1"]
+
+    git(child, "-C", "lib", "fetch", "--quiet", "--depth", "2")
+    git(main, "-C", "lib", "fetch", "--quiet", "--unshallow")
+    rebase(daemon)
+    assert names() == ["child", "3", "2"]
 
 
 @pytest.mark.parametrize("who", ["child", "main", "both"])
