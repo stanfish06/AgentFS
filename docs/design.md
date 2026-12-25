@@ -227,7 +227,7 @@ Decision: A repository is one unit. When only one side changed it, the other sid
 - When the commits clash, the child is in the middle of a merge, as after `git merge`, and `.git` is a conflict.
 - No commit gets lost. One that does not come together with the others gets a name of its own in the child.
 - The files of the project are merged one by one like all files, so uncommitted changes come along. A file that both sides had committed gets the version of the new commit. git follows files with a new name and knows common commits from after the last common checkpoint, so its result can differ from that of the daemon.
-- When git cannot merge a repository, nothing is written.
+- When git cannot merge a repository, nothing is written. A rule without a command for `.git` (D13) leaves the merge to an agent or person.
 
 Alternatives:
 

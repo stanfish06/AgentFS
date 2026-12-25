@@ -622,14 +622,55 @@ def test_repository_in_a_repository(daemon: Daemon) -> None:
     assert read_state(main) == read_state(child)
 
 
+def test_merge_by_hand(daemon: Daemon) -> None:
+    """A rule without a program is for an agent or person who merges the commits."""
+    child, main = start(daemon), daemon.view()
+    commit(child, "own", {"a": lines(l3="child")})
+    their = commit(main, "their", {"b": lines(l3="main")})
+    for number in (1, 2):
+        write(main, {"a": lines(l3=f"main {number}")})
+        git(main, "stash", "push", "--quiet")
+    before, parent = read_state(child), read_state(main)
+    daemon.call("rules", rules=[{"path": ".git"}])
+    assert "refs/agentfs/main" in about_git(rebase(daemon))["message"]
+    after = read_state(child)
+    assert (after.commit, after.branch, after.staged) == (
+        before.commit,
+        before.branch,
+        before.staged,
+    )
+    assert after.references == before.references | {
+        "refs/agentfs/main/heads/main": their,
+        "refs/stash": parent.stashes[0],
+    }
+    assert after.stashes == parent.stashes
+    # The files came, so git sees what the parent changed
+    assert after.dirty == {"b"}
+
+    git(child, "stash", "clear")
+    git(child, "checkout", "b")
+    git(child, "merge", "--quiet", "agentfs/main/heads/main")
+    daemon.call("resolve", view="child")
+    commit(child, "next", {"a": lines(l4="child")})
+    commit(main, "next", {"b": lines(l4="main")})
+    rebase(daemon)
+    assert set(read_state(child).references) == {"refs/heads/main", "refs/agentfs/main/heads/main"}
+    assert read_state(child).references["refs/agentfs/main/heads/main"] == read_state(main).commit
+
+
 def test_repository_that_git_cannot_read(daemon: Daemon) -> None:
     child, main = start(daemon), daemon.view()
-    commit(main, "their", {"b": lines(l3="main")})
+    their = commit(main, "their", {"b": lines(l3="main")})
     (child / ".git/HEAD").write_text("nothing\n")
     error = refusal(lambda: rebase(daemon))
     assert (str(error), error.view, error.path) == ("GitFailed", "child", ".git")
     assert error.message.startswith("git ") and "in child" in error.message
     assert (child / "b").read_text() == lines()
+    assert (child / ".git/HEAD").read_text() == "nothing\n"
+    # The way out. It says enough to go on without the daemon's help.
+    daemon.call("rules", rules=[{"path": ".git"}])
+    assert f"HEAD of main@3 is {their}" in about_git(rebase(daemon))["message"]
+    assert (child / "b").read_text() == lines(l3="main")
     assert (child / ".git/HEAD").read_text() == "nothing\n"
 
 

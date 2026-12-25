@@ -48,7 +48,22 @@ These errors name the `view` and the `path`. Both views stay as they were.
 | --- | --- | --- |
 | `GitBusy` | A git command held the lock file in `path` for more than 2 seconds, or was killed and left it there. Without a lock file, the repository changed again and again while git merged it | Wait, or delete the lock file |
 | `GitUnfinished` | The `view` is in the middle of a merge, a rebase or the like. A `merge` needs that finished in the child, because nobody would go on with it in the parent. A `rebase` needs it finished when git has to merge | Finish it, or give it up with `--abort` |
-| `GitFailed` | git did not get to a result. `message` has the reason | Repair the repository |
+| `GitFailed` | git did not get to a result. `message` has the reason | Repair the repository, or merge by hand |
+
+## Merge by hand
+
+A rule without a program leaves the commits to an agent or person. It replaces the rules that the workspace had, so name these again as well.
+
+```bash
+agentfs rules WORKSPACE '[{"path": ".git"}]'
+```
+
+HEAD, the index and the branches of the view then stay as they are, and `.git` is a conflict. The references that the parent changed come under `refs/agentfs`. The files of the parent come as well, and git shows them as changes that nobody committed. Commit them or take them back, then merge:
+
+```bash
+git merge agentfs/main/heads/main
+agentfs resolve WORKSPACE VIEW
+```
 
 ## Limits
 

@@ -58,6 +58,7 @@ pub fn run(init: std.process.Init) !u8 {
     return merger.merge() catch |err| {
         // Whatever git had to say is there already
         if (err != error.GitFailed) merger.say("{t} in {s}", .{ err, merger.at });
+        if (merger.task.by_hand) merger.say("HEAD of {s} is {s}.", .{ merger.task.their, merger.their.head.commit orelse "unknown" });
         return failed;
     };
 }
@@ -166,6 +167,7 @@ const Merger = struct {
         const project = try repository.projectOf(self.arena, self.task.path, lastOf(self.own.settings, "core.worktree"));
         try self.environ.put(project_key, project orelse "");
         self.head = self.own.head;
+        if (self.task.by_hand) return self.mergeByHand();
         if (self.their.unfinished) |reason| {
             self.say("{s}", .{reason});
             return unfinished_in_parent;
@@ -758,6 +760,29 @@ const Merger = struct {
             const new = (if (std.mem.eql(u8, first, "refs/HEAD")) self.head.commit else self.valueOf(first)) orelse continue;
             if (same(new, value) or try self.isAncestor(value, new) orelse false) try self.updates.put(self.arena, name, null);
         }
+    }
+
+    /// Bring what is new in the parent under names of its own. Somebody goes on from there.
+    fn mergeByHand(self: *Merger) !u8 {
+        try self.setIdentity();
+        try self.mergeShallow();
+        const their = self.their.head;
+        if (their.branch == null and !their.eql(self.base.head)) if (their.commit) |id| {
+            _ = try self.keep(self.task.their, "refs/HEAD", id);
+        };
+        for (self.their.references.keys(), self.their.references.values()) |name, value| {
+            if (same(value, self.base.references.get(name)) or same(value, self.own.references.get(name))) continue;
+            if (std.mem.eql(u8, name, stash) or std.mem.startsWith(u8, name, kept) or std.mem.startsWith(u8, value, link)) continue;
+            _ = try self.keep(self.task.their, name, value);
+        }
+        try self.dropKept();
+        try self.writeReferences();
+        // This list has a place for those of both
+        try self.mergeStash();
+        try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = repository.needs_name, .data = "" });
+        try self.restoreSettings();
+        self.say("The references that {s} changed are in {s}. Merge them by hand.", .{ self.task.their, try keptFolder(self.arena, self.task.their) });
+        return has_conflicts;
     }
 
     /// git moves no branch that is checked out in a linked worktree. The files there would seem

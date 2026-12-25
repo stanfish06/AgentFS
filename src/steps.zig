@@ -84,9 +84,10 @@ pub const Steps = struct {
     const Paths = struct { base: [:0]const u8, own: [:0]const u8, their: [:0]const u8 };
     const File = struct { rule: Rule, paths: Paths };
     const Done = struct { paths: Paths, step: merging.Step };
-    const Repository = struct { shared: *const merging.Repository, paths: repository.Paths };
+    const Repository = struct { shared: *const merging.Repository, paths: repository.Paths, by_hand: bool };
     const DoneRepository = struct {
         paths: repository.Paths,
+        by_hand: bool,
         outcome: merging.Outcome,
         /// Whether git came to an end
         is_done: bool = false,
@@ -161,7 +162,8 @@ pub const Steps = struct {
             self.trouble.* = .{ .view = self.view, .path = paths.own, .message = "the repository changed again and again while it was merged" };
             return error.GitBusy;
         }
-        try self.waiting_repositories.append(self.arena, .{ .shared = shared, .paths = paths });
+        const rule = findRule(self.ws.merge, paths.own);
+        try self.waiting_repositories.append(self.arena, .{ .shared = shared, .paths = paths, .by_hand = rule != null and rule.?.run.len == 0 });
     }
 
     fn find(self: *const Steps, paths: Paths) ?*const merging.Step {
@@ -237,7 +239,7 @@ pub const Steps = struct {
         }
         for (self.waiting_repositories.items) |waiting| {
             const done = try self.arena.create(DoneRepository);
-            done.* = .{ .paths = waiting.paths, .outcome = .{ .step = .{ .files = self.folder, .message = "git did not run" } } };
+            done.* = .{ .paths = waiting.paths, .by_hand = waiting.by_hand, .outcome = .{ .step = .{ .files = self.folder, .message = "git did not run" } } };
             try self.done_repositories.put(self.arena, waiting.paths.own, done);
             const name = try std.fmt.allocPrintSentinel(self.arena, "{d}", .{jobs.items.len}, 0);
             try sys.makeDir(folder, name);
@@ -250,10 +252,13 @@ pub const Steps = struct {
                 .their = self.labels.their,
                 .path = waiting.paths.own,
                 .dropped_by = if (dropped_by.count() != 1) null else if (dropped_by.contains(.own)) .own else .their,
+                .by_hand = waiting.by_hand,
                 .rules = self.ws.merge,
             })) |reason| {
                 done.outcome.step.message = reason;
-                return self.expectDone(done);
+                try self.expectDone(done);
+                try sys.deleteFolder(folder, name);
+                continue;
             }
             try giveAway(folder, name);
             try jobs.append(self.arena, .{ .run = &.{ runner.own_program, git.merge_command }, .seconds = git.max_seconds });
@@ -280,9 +285,9 @@ pub const Steps = struct {
     }
 
     /// Nobody would find the commits of the parent when git has not merged them. So the rebase
-    /// does not happen.
+    /// does not happen, unless a rule says that somebody does this by hand.
     fn expectDone(self: *Steps, done: *const DoneRepository) Error!void {
-        if (done.is_done) return;
+        if (done.is_done or done.by_hand) return;
         self.trouble.* = .{ .view = self.view, .path = done.paths.own, .message = done.outcome.step.message };
         return error.GitFailed;
     }

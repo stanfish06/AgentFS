@@ -152,6 +152,8 @@ pub const Task = struct {
     path: []const u8,
     /// The side that deleted objects, when it was only one. They are in `dropped` then.
     dropped_by: ?merging.Side,
+    /// Only bring the references of the parent, under names of their own
+    by_hand: bool,
     rules: []const steps.Rule,
 };
 pub const task_name = "task";
