@@ -1,0 +1,132 @@
+"""Merges of data files by their keys, by the program alone (D13)."""
+
+import copy
+import json
+import random
+import re
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from .daemon import AGENTFS
+from .documents import (
+    FORMATS,
+    Author,
+    Entry,
+    Format,
+    Model,
+    Plain,
+    Style,
+    Unsure,
+    agrees,
+    arrange,
+    walk,
+)
+
+
+class Files:
+    """Three versions of a file in a folder"""
+
+    def __init__(self, folder: Path, format: str) -> None:
+        self.folder, self.format = folder, format
+
+    def merge(self, base: str, own: str, their: str) -> tuple[bool, str, str]:
+        """Whether it worked, the file and what the program said."""
+        for name, text in {"base": base, "own": own, "their": their}.items():
+            (self.folder / name).write_text(text, newline="")
+        done = subprocess.run(
+            [AGENTFS, "merge-keys", self.format, *["base", "own", "their"] * 2],
+            cwd=self.folder,
+            capture_output=True,
+            text=True,
+        )
+        assert done.returncode in (0, 1), done.stdout + done.stderr
+        assert not done.stderr
+        with (self.folder / "own").open(newline="") as file:
+            return done.returncode == 0, file.read(), done.stdout
+
+
+def names_of(path: list[str]) -> str:
+    """How the program names a place in a file, up to the first list."""
+    names = path[: next((n for n, name in enumerate(path) if name in ("[]", "[id]")), len(path))]
+    is_simple = re.compile(r'[^\x00-\x20."\x7f]+').fullmatch
+    return ".".join(
+        name if is_simple(name) else json.dumps(name, ensure_ascii=False) for name in names
+    )
+
+
+def check(files: Files, format: Format, seed: int) -> str:
+    """Merge the work of two sides on a random document. Returns how it went."""
+    rng = random.Random(seed)
+    has_comments = format.can_have_comments and rng.random() < 0.5
+    author = Author(seed, has_comments)
+    base = author.document()
+    start = copy.deepcopy(base)
+    if rng.random() < 0.3:
+        # Both do the same
+        author.change(start)
+    own, their = copy.deepcopy(start), copy.deepcopy(start)
+    for side in (own, their):
+        for _ in range(rng.randrange(1, 6)):
+            author.change(side)
+    style = format.style(rng, has_comments)
+    styles = [style] + [
+        format.style(rng, has_comments) if rng.random() < 0.15 else style for _ in range(2)
+    ]
+    texts = [write(format, *each) for each in zip((base, own, their), styles, strict=True)]
+    model = Model()
+    expected = model.merge(base, own, their, [])
+    assert isinstance(expected, dict)
+
+    is_merged, text, said = files.merge(*texts)
+    try:
+        judge(format, model, expected, is_merged, text, said)
+        # A comment decides whether a short list has one line, and each side can have another one
+        has_one_look = styles == [style] * 3 and not (has_comments and style.has_short_lists)
+        if has_one_look and (is_merged or not model.is_unsure) and is_exact(expected):
+            arranged = arrange(expected, format.read(text))
+            assert isinstance(arranged, dict)
+            assert text == write(format, arranged, style)
+    except AssertionError:
+        for name, part in zip(("base", "own", "their", "made"), (*texts, text), strict=True):
+            print(f"--- {name}\n{part}")
+        print("--- said\n" + said)
+        raise
+    return "conflict" if model.clashes else "unsure" if model.is_unsure else "merged"
+
+
+def write(format: Format, document: dict[str, Entry], style: Style) -> str:
+    return format.write(document, style).replace("\n", style.line_end)
+
+
+def is_exact(expected: dict[str, Entry]) -> bool:
+    return not any(isinstance(each, Unsure) for each in walk(expected))
+
+
+def judge(
+    format: Format, model: Model, expected: dict[str, Entry], is_merged: bool, text: str, said: str
+) -> None:
+    assert "merged by lines" not in said and "would not have" not in said
+    if model.clashes:
+        assert not is_merged
+        named = said.splitlines()
+        for path in model.clashes[:20]:
+            assert any(line.startswith(names_of(path)) for line in named), path
+    elif not model.is_unsure:
+        assert is_merged, said
+    if model.is_unsure and not is_merged:
+        return
+    made: Plain = format.read(text)
+    assert agrees(expected, made)
+    assert text.count("\r\n") in (0, text.count("\n"))
+    if is_exact(expected):
+        notes = [note for each in walk(expected) for note in (*each.before, each.after) if note]
+        assert sorted(re.findall(r"note \d+", text)) == sorted(notes)
+
+
+@pytest.mark.parametrize("name", FORMATS)
+def test_random_documents(tmp_path: Path, name: str) -> None:
+    files = Files(tmp_path, name)
+    seen = [check(files, FORMATS[name], seed) for seed in range(300)]
+    assert {"merged", "conflict", "unsure"} == set(seen)

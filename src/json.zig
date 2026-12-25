@@ -1,0 +1,155 @@
+//! Reads JSON for `keys.zig`. Comments and a comma after the last entry are fine, as in the
+//! settings of many programs.
+
+const std = @import("std");
+const tree = @import("tree.zig");
+const Error = tree.Error;
+const Reader = tree.Reader;
+
+pub fn read(reader: *Reader) Error!tree.Entry {
+    if (reader.starts("\u{feff}")) reader.at = 3;
+    try reader.skip(@This());
+    const key = reader.at;
+    const value = try readValue(reader);
+    try reader.skip(@This());
+    if (reader.at < reader.text.len) return error.Unreadable;
+    return .{ .start = 0, .key = key, .value = value, .stop = value.end, .rest = value.end, .end = reader.at };
+}
+
+/// Returns whether the comment goes to the end of its line, or null when there is none.
+pub fn readComment(reader: *Reader) Error!?bool {
+    if (reader.starts("//")) {
+        reader.toLineEnd();
+        return true;
+    }
+    if (!reader.starts("/*")) return null;
+    const end = std.mem.findPos(u8, reader.text, reader.at + 2, "*/") orelse return error.Unreadable;
+    reader.at = end + 2;
+    return false;
+}
+
+pub fn readKey(reader: *Reader) Error![]const u8 {
+    const name = try readString(reader);
+    try reader.skip(@This());
+    if (reader.peek() != ':') return error.Unreadable;
+    reader.at += 1;
+    try reader.skip(@This());
+    return name;
+}
+
+pub fn readValue(reader: *Reader) Error!tree.Node {
+    const start = reader.at;
+    switch (reader.peek()) {
+        '{', '[' => return reader.readContainer(@This()),
+        '"' => {
+            const text = try readString(reader);
+            return .scalar(start, reader.at, tree.hashOf('s', &.{text}));
+        },
+        else => {
+            // Numbers and the like, which are not looked at further
+            while (std.ascii.isAlphanumeric(reader.peek()) or std.mem.findScalar(u8, "+-.", reader.peek()) != null) reader.at += 1;
+            if (reader.at == start) return error.Unreadable;
+            return .scalar(start, reader.at, tree.hashOf('n', &.{reader.text[start..reader.at]}));
+        },
+    }
+}
+
+/// Read a string and return what it stands for.
+fn readString(reader: *Reader) Error![]const u8 {
+    const start = reader.at;
+    if (reader.peek() != '"') return error.Unreadable;
+    reader.at += 1;
+    while (reader.peek() != '"') {
+        if (reader.peek() < ' ') return error.Unreadable;
+        reader.at += if (reader.peek() == '\\') 2 else 1;
+        if (reader.at >= reader.text.len) return error.Unreadable;
+    }
+    reader.at += 1;
+    const quoted = reader.text[start..reader.at];
+    if (std.mem.findScalar(u8, quoted, '\\') == null) return quoted[1 .. quoted.len - 1];
+    return std.json.parseFromSliceLeaky([]const u8, reader.arena, quoted, .{}) catch |err| {
+        reader.at = start;
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.Unreadable;
+    };
+}
+
+test "merge" {
+    const keys = @import("keys.zig");
+    const package =
+        \\{
+        \\  "name": "app",
+        \\  "scripts": { "build": "tsc" },
+        \\  "dependencies": {
+        \\    "effect": "3.0.0",
+        \\    "react": "19.0.0"
+        \\  },
+        \\  "files": ["dist"]
+        \\}
+        \\
+    ;
+    for ([_]keys.Case{
+        // Both add the last entry
+        .{
+            .base = package,
+            .own =
+            \\{
+            \\  "name": "app",
+            \\  "scripts": { "build": "tsc", "test": "vitest" },
+            \\  "dependencies": {
+            \\    "effect": "3.0.0",
+            \\    "react": "19.0.0",
+            \\    "xstate": "5.0.0"
+            \\  },
+            \\  "files": ["dist", "src"]
+            \\}
+            \\
+            ,
+            .their =
+            \\{
+            \\  "name": "app",
+            \\  "scripts": { "build": "tsc -b" },
+            \\  "dependencies": {
+            \\    "effect": "3.1.0",
+            \\    "react": "19.0.0",
+            \\    "zustand": "5.0.0"
+            \\  },
+            \\  "files": ["bin", "dist"]
+            \\}
+            \\
+            ,
+            .result =
+            \\{
+            \\  "name": "app",
+            \\  "scripts": { "build": "tsc -b", "test": "vitest" },
+            \\  "dependencies": {
+            \\    "effect": "3.1.0",
+            \\    "react": "19.0.0",
+            \\    "xstate": "5.0.0",
+            \\    "zustand": "5.0.0"
+            \\  },
+            \\  "files": ["bin", "dist", "src"]
+            \\}
+            \\
+            ,
+        },
+        // One deletes the last entry, the other one adds another after it
+        .{ .base = "{\n  \"a\": 1,\n  \"b\": 2\n}\n", .own = "{\n  \"a\": 1\n}\n", .their = "{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3\n}\n", .result = "{\n  \"a\": 1,\n  \"c\": 3\n}\n" },
+        // Two new maps with one key
+        .{ .base = "{}", .own = "{\"a\": {\"x\": 1}}", .their = "{\"a\": {\"y\": 2}}", .result = "{\"a\": {\"x\": 1, \"y\": 2}}" },
+        // Another way to write the same
+        .{ .base = "{\"a\": \"é\", \"b\": 1}", .own = "{\"a\": \"\\u00e9\", \"b\": 1}", .their = "{\"a\": \"e\", \"b\": 1}", .result = "{\"a\": \"e\", \"b\": 1}" },
+        // Items with an id, in another order
+        .{
+            .base = "[{\"id\": 1, \"n\": 1}, {\"id\": 2, \"n\": 1}]",
+            .own = "[{\"id\": 2, \"n\": 1}, {\"id\": 1, \"n\": 1}]",
+            .their = "[{\"id\": 1, \"n\": 5}, {\"id\": 2, \"n\": 1}]",
+            .result = "[{\"id\": 2, \"n\": 1}, {\"id\": 1, \"n\": 5}]",
+        },
+        .{ .base = "{\"a b\": {\"c\": [1, 2]}}", .own = "{\"a b\": {\"c\": [1, 3]}}", .their = "{\"a b\": {\"c\": [1, 4]}}", .result = "{\"a b\": {\"c\": [1, 3]}}", .says = "\"a b\".c[1]: 3 in own, 4 in their\n" },
+        .{ .base = "{\"a\": 1, \"b\": 2}", .own = "{\"b\": 2}", .their = "{\"a\": 5, \"b\": 6}", .result = "{\"b\": 6}", .says = "a: deleted in own, changed in their\n" },
+        .{ .base = "[1, 2]", .own = "[2, 1]", .their = "[1, 2, 3]", .result = "[2, 3, 1]" },
+        .{ .base = "[1, 2]", .own = "[3, 1, 2]", .their = "[1, 2, 3]", .result = "[3, 1, 2]", .says = "both sides added the same item at different places\n" },
+        // A key that is there twice has no clear value
+        .{ .base = "{\n\"a\": 1}", .own = "{\n\"a\": 1, \"a\": 2}", .their = "{\n\"a\": 3}", .says = "merged by lines, because line 2 of own is not JSON that this can read\n" },
+    }) |case| try keys.expectMerge(.json, case);
+}

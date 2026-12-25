@@ -16,6 +16,9 @@ The daemon, its command line client and the system calls below them. Read `docs/
 - `src/rebase.zig`: takes the parent's changes into a view, and those of the view into its parent.
 - `src/steps.zig`: which program merges a file that both sides changed, and what to make of its result.
 - `src/runner.zig`: runs these programs without rights, as a process of its own.
+- `src/keys.zig`: the merge of data files by their keys, as such a program.
+- `src/lists.zig`: finds the same items in three versions of a list.
+- `src/tree.zig`, `src/json.zig`: read a data file as a tree that knows where each value is in the text.
 - `src/edit.zig`: saves a view before and after its files are replaced, and brings the old ones back after a failure or a crash.
 - `src/conflicts.zig`: the files that a rebase could not decide.
 - `src/diff.zig`: finds the checkpoint that two branches both go back to, and what each changed since.

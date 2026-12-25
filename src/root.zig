@@ -7,6 +7,9 @@ pub const diff = @import("diff.zig");
 pub const edit = @import("edit.zig");
 pub const freezer = @import("freezer.zig");
 pub const git = @import("git.zig");
+pub const json = @import("json.zig");
+pub const keys = @import("keys.zig");
+pub const lists = @import("lists.zig");
 pub const log = @import("log.zig");
 pub const merge = @import("merge.zig");
 pub const mount = @import("mount.zig");
@@ -17,6 +20,7 @@ pub const server = @import("server.zig");
 pub const steps = @import("steps.zig");
 pub const store = @import("store.zig");
 pub const sys = @import("sys.zig");
+pub const tree = @import("tree.zig");
 pub const write = @import("write.zig");
 
 test {
@@ -27,6 +31,9 @@ test {
     _ = edit;
     _ = freezer;
     _ = git;
+    _ = json;
+    _ = keys;
+    _ = lists;
     _ = log;
     _ = merge;
     _ = mount;
@@ -37,5 +44,6 @@ test {
     _ = steps;
     _ = store;
     _ = sys;
+    _ = tree;
     _ = write;
 }

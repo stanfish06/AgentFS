@@ -1,0 +1,38 @@
+# Data files
+
+How `agentfs merge-keys` puts two versions of a JSON file together. The reasons are in D13 in `docs/design.md`.
+
+A merge by lines knows nothing of keys. Two new dependencies in one place of a `package.json` are a conflict for it, although they fit together. This program compares the files by their keys. It goes down to the values that both sides changed and copies all other text as it is, with its comments, order and spacing.
+
+```bash
+agentfs merge-keys json base own their
+```
+
+The file `own` gets the result. The exit code is 1 when there is a conflict. Three more arguments are names for the versions, to use in messages.
+
+## What comes out
+
+| Part | Fits together | Conflict |
+| --- | --- | --- |
+| Map | Changes under different keys. Two new maps with the same key are merged key by key | Both changed one value, or one side changed what the other one deleted |
+| List of maps that all have a different `id`, `uuid`, `key` or `name` | As in a map, with this value as the key | As in a map |
+| Other lists | Items that one side added, changed, moved or deleted. When both add items at one place, those of `own` come first | Both replaced the same items, moved items, or added the same item at different places |
+| Comment | It stays with the entry below it or on its line | Both changed the comments of one entry |
+
+A new entry comes after the one that it followed on its side.
+
+A conflict has a message for each place, such as `dependencies.react: "19.1.0" in own, "19.2.0" in their`. The file then has all that fits together, with the values of `own` in these places.
+
+At the end, the program reads its own result. When that does not have the values the merge decided on, the file is a conflict.
+
+## When it merges by lines
+
+These files go to `git merge-file`, and a message says why:
+
+- One version is not valid JSON, or has a key twice. Comments and a comma after the last entry are fine.
+- One version is larger than 16 MB, has more than 500,000 values, or has more than 200 maps and lists inside each other.
+
+## Limits
+
+- The items of most lists have no names. When both sides changed the only item at one place, it counts as the same item. Two maps are the same item when at least half of their entries are.
+- Two changes under different keys can still be wrong together, such as a new name and an old use of it.

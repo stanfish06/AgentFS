@@ -1,0 +1,519 @@
+"""Random documents with named values, work of two sides on them, and what a merge by keys has
+to make of it (D13).
+
+The model merges values and comments. It never sees the text, so it can judge what the program
+makes of the text."""
+
+import itertools
+import json
+import random
+import re
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+
+type Scalar = str | int | float | None
+type Value = Scalar | dict[str, Entry] | list[Entry]
+# The same without comments, as a parser reads it
+type Plain = Scalar | dict[str, Plain] | list[Plain]
+
+
+@dataclass
+class Entry:
+    value: Value
+    # Comments on the lines before it
+    before: tuple[str, ...] = ()
+    # Comment at the end of its line
+    after: str = ""
+
+
+@dataclass
+class Unsure(Entry):
+    """Stands for items of a list that both sides changed at the same place. A program that sees
+    only the text cannot always tell which new item is for which old one."""
+
+    value: Value = None
+    base: list[Entry] = field(default_factory=list)
+    own: list[Entry] = field(default_factory=list)
+    their: list[Entry] = field(default_factory=list)
+
+
+def plain(value: Value) -> Plain:
+    if isinstance(value, dict):
+        return {name: plain(entry.value) for name, entry in value.items()}
+    if isinstance(value, list):
+        return [plain(entry.value) for entry in value]
+    return value
+
+
+def walk(value: Value) -> Iterator[Entry]:
+    if isinstance(value, dict | list):
+        for entry in value.values() if isinstance(value, dict) else value:
+            yield entry
+            yield from walk(entry.value)
+
+
+# --- random documents ---
+
+ODD_NAMES = [
+    "a b",
+    "x.y",
+    "é",
+    "7",
+    "true",
+    'quo"te',
+    "a/b",
+    "#x",
+    "- y",
+    "back\\slash",
+    "tab\t",
+    "a: b",
+]
+ODD_TEXTS = [
+    "",
+    " ",
+    "// no comment",
+    "# no comment",
+    'say "hi"',
+    "it's",
+    "a: b",
+    "[x]",
+    "{",
+    "é\n",
+    "null",
+    "1",
+]
+
+
+class Author:
+    """Makes up documents and changes them. Everything it makes up is new."""
+
+    def __init__(self, seed: int, has_comments: bool) -> None:
+        self.random, self.has_comments = random.Random(seed), has_comments
+        # 0 and 1 would be the same as False and True
+        self.made = itertools.count(2)
+
+    def document(self) -> dict[str, Entry]:
+        return self.map(0, self.random.randrange(1, 12))
+
+    def map(self, depth: int, size: int) -> dict[str, Entry]:
+        return {self.name(): self.entry(self.value(depth + 1)) for _ in range(size)}
+
+    def name(self) -> str:
+        if self.random.random() < 0.1:
+            return self.random.choice(ODD_NAMES)
+        return f"k{self.random.randrange(40)}"
+
+    def value(self, depth: int) -> Value:
+        roll = self.random.random()
+        if depth < 4 and roll < 0.3:
+            return self.map(depth, self.random.randrange(5))
+        if depth < 4 and roll < 0.5:
+            item = self.random.choice([self.scalar_item, self.item_with_id, self.item_without_id])
+            return [self.entry(item(depth)) for _ in range(self.random.randrange(6))]
+        return self.scalar()
+
+    def scalar(self) -> Scalar:
+        pick = self.random.randrange(8)
+        if pick == 0:
+            return self.random.choice([True, False])
+        if pick == 1:
+            return self.random.choice(ODD_TEXTS)
+        return [next(self.made), next(self.made) + 0.5, f"text {next(self.made)}"][pick % 3]
+
+    def scalar_item(self, _: int = 0) -> Value:
+        """No two are the same."""
+        return self.random.choice([next(self.made), f"item {next(self.made)}"])
+
+    def item_with_id(self, depth: int) -> Value:
+        return {"id": Entry(next(self.made))} | self.map(depth, 2)
+
+    def item_without_id(self, _: int = 0) -> Value:
+        names = self.random.sample(range(40), 4)
+        return {f"k{number}": Entry(f"part {next(self.made)}") for number in names}
+
+    def entry(self, value: Value) -> Entry:
+        before, after = (), ""
+        if self.has_comments and self.random.random() < 0.15:
+            before = tuple(self.note() for _ in range(self.random.randrange(1, 3)))
+        if self.has_comments and self.random.random() < 0.1 and not isinstance(value, dict | list):
+            after = self.note()
+        return Entry(value, before, after)
+
+    def note(self) -> str:
+        return f"note {next(self.made)}"
+
+    def change(self, document: dict[str, Entry]) -> None:
+        """Do one thing to a document."""
+        places = [document, *(each.value for each in walk(document))]
+        place = self.random.choice([each for each in places if isinstance(each, dict | list)])
+        if isinstance(place, dict):
+            self.change_map(place)
+        else:
+            self.change_list(place)
+
+    def change_map(self, place: dict[str, Entry]) -> None:
+        # Without its id an item would be another one
+        names = [name for name in place if name != "id"]
+        roll = self.random.random()
+        if roll < 0.35 or not names:
+            # Put it anywhere
+            rest = list(place.items())
+            place.clear()
+            at = self.random.randrange(len(rest) + 1)
+            if rest and rest[0][0] == "id":
+                at = max(at, 1)
+            name = self.name()
+            place.update(rest[:at])
+            place.setdefault(name, self.entry(self.value(3)))
+            for other, entry in rest[at:]:
+                place.setdefault(other, entry)
+            return
+        name = self.random.choice(names)
+        if roll < 0.5:
+            del place[name]
+        elif roll < 0.65 and self.has_comments:
+            self.change_comment(place[name])
+        else:
+            place[name].value = self.value(3)
+            if isinstance(place[name].value, dict | list):
+                place[name].after = ""
+
+    def change_comment(self, entry: Entry) -> None:
+        roll = self.random.random()
+        if roll < 0.2:
+            entry.before = ()
+        elif roll < 0.7:
+            entry.before = (*entry.before, self.note())
+        elif not isinstance(entry.value, dict | list):
+            entry.after = "" if entry.after and roll < 0.8 else self.note()
+
+    def change_list(self, place: list[Entry]) -> None:
+        roll = self.random.random()
+        if place and roll < 0.3:
+            del place[self.random.randrange(len(place))]
+            return
+        like = place[0].value if place else None
+        if not isinstance(like, dict):
+            new = self.scalar_item()
+        else:
+            new = self.item_with_id(3) if "id" in like else self.item_without_id()
+        if place and roll < 0.6 and not isinstance(like, dict):
+            self.random.choice(place).value = new
+        else:
+            place.insert(self.random.randrange(len(place) + 1), self.entry(new))
+
+
+# --- the merge ---
+
+
+class Model:
+    """Merges three versions of a document. Where both sides changed the same, the own version
+    stays."""
+
+    def __init__(self) -> None:
+        # Names that lead to each place that both changed, up to the first list
+        self.clashes: list[list[str]] = []
+        self.is_unsure = False
+
+    def merge(self, base: Value, own: Value, their: Value, path: list[str]) -> Value:
+        if own == their or their == base:
+            return own
+        if own == base:
+            return their
+        if isinstance(base, dict) and isinstance(own, dict) and isinstance(their, dict):
+            return self.merge_maps(base, own, their, path)
+        if isinstance(base, list) and isinstance(own, list) and isinstance(their, list):
+            return self.merge_lists(base, own, their, path)
+        self.clashes.append(path)
+        return own
+
+    def merge_maps(
+        self,
+        base: dict[str, Entry],
+        own: dict[str, Entry],
+        their: dict[str, Entry],
+        path: list[str],
+    ) -> dict[str, Entry]:
+        merged = {}
+        for name in base | own | their:
+            versions = base.get(name), own.get(name), their.get(name)
+            entry = self.merge_entry(*versions, [*path, name])
+            if entry:
+                merged[name] = entry
+        return merged
+
+    def merge_entry(
+        self, base: Entry | None, own: Entry | None, their: Entry | None, path: list[str]
+    ) -> Entry | None:
+        if own == their or their == base:
+            return own
+        if own == base:
+            return their
+        if not own or not their:
+            self.clashes.append(path)
+            return own
+        # Two new maps are like changes of an empty one
+        base = base or Entry({})
+        return Entry(
+            self.merge(base.value, own.value, their.value, path),
+            self.merge_comments(base.before, own.before, their.before, path),
+            self.merge_comments(base.after, own.after, their.after, path),
+        )
+
+    def merge_comments[T: (str, tuple[str, ...])](
+        self, base: T, own: T, their: T, path: list[str]
+    ) -> T:
+        if own in (base, their):
+            return their
+        if their != base:
+            self.clashes.append(path)
+        return own
+
+    def merge_lists(
+        self, base: list[Entry], own: list[Entry], their: list[Entry], path: list[str]
+    ) -> list[Entry]:
+        ids = [by_id(version) for version in (base, own, their)]
+        if ids[0] is not None and ids[1] is not None and ids[2] is not None:
+            merged = self.merge_maps(ids[0], ids[1], ids[2], [*path, "[id]"])
+            return list(merged.values())
+        merged = []
+        for parts in split(base, own, their):
+            if isinstance(parts, tuple):
+                entry = self.merge_entry(*parts, [*path, "[]"])
+                merged += [entry] if entry else []
+            elif parts.own == parts.base or parts.own == parts.their:
+                merged += parts.their
+            elif parts.their == parts.base:
+                merged += parts.own
+            elif len(parts.base) == 1 and len(parts.own) <= 1 and len(parts.their) <= 1:
+                merged += self.merge_item(parts, [*path, "[]"])
+            else:
+                # New items at one place all come in
+                self.is_unsure |= bool(parts.base)
+                merged.append(parts)
+        return merged
+
+    def merge_item(self, parts: Unsure, path: list[str]) -> list[Entry]:
+        """Merge the only item at a place, which both sides changed or deleted."""
+        base, own, their = (
+            parts.base[0],
+            *(side[0] if side else None for side in (parts.own, parts.their)),
+        )
+        if any(side and not is_like(base.value, side.value) for side in (own, their)):
+            self.clashes.append(path)
+            # Both versions can be in the file then
+            self.is_unsure = True
+            return parts.own
+        entry = self.merge_entry(base, own, their, path)
+        return [entry] if entry else []
+
+
+def is_like(old: Value, new: Value) -> bool:
+    """Whether it can be a new version of the item. Half of what a map has stays."""
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return type(old) is not dict and type(new) is not dict
+    same = [
+        name for name in old if name in new and plain(old[name].value) == plain(new[name].value)
+    ]
+    return len(same) * 2 >= max(len(old), len(new))
+
+
+def by_id(version: list[Entry]) -> dict[str, Entry] | None:
+    found = {}
+    for entry in version:
+        if not isinstance(entry.value, dict) or "id" not in entry.value:
+            return None
+        found[str(entry.value["id"].value)] = entry
+    return found
+
+
+def split(
+    base: list[Entry], own: list[Entry], their: list[Entry]
+) -> Iterator[tuple[Entry, Entry, Entry] | Unsure]:
+    """The items that all three have, and what is between them. No version has an item twice."""
+    left = [list(version) for version in (base, own, their)]
+    for item in base:
+        places = [
+            next(
+                (n for n, entry in enumerate(rest) if plain(entry.value) == plain(item.value)), None
+            )
+            for rest in left
+        ]
+        if None in places:
+            continue
+        ends = [place for place in places if place is not None]
+        yield between([rest[:end] for rest, end in zip(left, ends, strict=True)])
+        same = [rest[end] for rest, end in zip(left, ends, strict=True)]
+        yield same[0], same[1], same[2]
+        left = [rest[end + 1 :] for rest, end in zip(left, ends, strict=True)]
+    yield between(left)
+
+
+def between(versions: list[list[Entry]]) -> Unsure:
+    return Unsure(base=versions[0], own=versions[1], their=versions[2])
+
+
+def agrees(expected: Value, made: Plain) -> bool:
+    """Whether a file has the values of the model."""
+    if isinstance(expected, dict):
+        return (
+            isinstance(made, dict)
+            and expected.keys() == made.keys()
+            and all(agrees(entry.value, made[name]) for name, entry in expected.items())
+        )
+    if not isinstance(expected, list):
+        return type(expected) is type(made) and expected == made
+    if not isinstance(made, list):
+        return False
+    ids = by_id(expected) if expected else None
+    if ids is not None:
+        # The order is a matter of its own
+        found = {str(each["id"]): each for each in made if isinstance(each, dict) and "id" in each}
+        same = ids.keys() == found.keys() and len(made) == len(found)
+        return same and all(agrees(entry.value, found[name]) for name, entry in ids.items())
+    rest = list(made)
+    for n, entry in enumerate(expected):
+        if not isinstance(entry, Unsure):
+            if not rest or not agrees(entry.value, rest.pop(0)):
+                return False
+            continue
+        after = expected[n + 1 :]
+        # Two of them never follow each other
+        end = next(
+            (m for m, each in enumerate(rest) if after and agrees(after[0].value, each)), len(rest)
+        )
+        if not fits(entry, rest[:end]):
+            return False
+        rest = rest[end:]
+    return not rest
+
+
+def fits(parts: Unsure, made: list[Plain]) -> bool:
+    """Whether these items can come from what both sides did at one place."""
+    base, own, their = (
+        [plain(entry.value) for entry in version]
+        for version in (parts.base, parts.own, parts.their)
+    )
+    if any(isinstance(item, dict) for item in made):
+        # Both can have changed a part of the same item
+        return len(made) <= len(own) + len(their)
+    kept = [item for item in base if item in own and item in their]
+    new = [item for item in own + their if item not in base]
+    has_all = all(made.count(item) == 1 for item in kept + new) and all(
+        item in kept + new for item in made
+    )
+    return has_all and all(in_order(made, side) for side in (own, their))
+
+
+def in_order(made: list[Plain], side: list[Plain]) -> bool:
+    return [item for item in made if item in side] == [item for item in side if item in made]
+
+
+def arrange(value: Value, made: Plain) -> Value:
+    """The same in the order that a file has. All names have to be there."""
+    if isinstance(value, dict) and isinstance(made, dict):
+        return {
+            name: with_value(value[name], arrange(value[name].value, made[name])) for name in made
+        }
+    if isinstance(value, list) and isinstance(made, list):
+        ids = by_id(value)
+        items = [ids[str(each["id"])] for each in made if isinstance(each, dict)] if ids else value
+        return [
+            with_value(entry, arrange(entry.value, each))
+            for entry, each in zip(items, made, strict=True)
+        ]
+    return value
+
+
+def with_value(entry: Entry, value: Value) -> Entry:
+    return Entry(value, entry.before, entry.after)
+
+
+# --- JSON ---
+
+
+@dataclass
+class Style:
+    """How a side writes a file"""
+
+    step: str = "  "
+    is_compact: bool = False
+    # Lists of plain values are in one line
+    has_short_lists: bool = True
+    has_last_comma: bool = False
+    is_ascii: bool = False
+    line_end: str = "\n"
+
+
+def json_style(author: random.Random, has_comments: bool) -> Style:
+    return Style(
+        step=author.choice(["  ", "    ", "\t"]),
+        is_compact=not has_comments and author.random() < 0.2,
+        has_short_lists=author.random() < 0.5,
+        has_last_comma=has_comments and author.random() < 0.5,
+        is_ascii=author.random() < 0.2,
+        line_end="\r\n" if author.random() < 0.1 else "\n",
+    )
+
+
+def to_json(document: dict[str, Entry], style: Style) -> str:
+    return json_text(document, style, "") + "\n"
+
+
+def json_text(value: Value, style: Style, indent: str) -> str:
+    if not isinstance(value, dict | list):
+        return json.dumps(value, ensure_ascii=style.is_ascii)
+    start, end = "{}" if isinstance(value, dict) else "[]"
+    if isinstance(value, dict):
+        entries = [
+            (json.dumps(name, ensure_ascii=style.is_ascii) + ": ", entry)
+            for name, entry in value.items()
+        ]
+    else:
+        entries = [("", entry) for entry in value]
+    if not entries or style.is_compact or (style.has_short_lists and is_short(value)):
+        return (
+            start
+            + ", ".join(key + json_text(entry.value, style, indent) for key, entry in entries)
+            + end
+        )
+    inner, lines = indent + style.step, [start]
+    for n, (key, entry) in enumerate(entries, 1):
+        lines += [f"{inner}// {note}" for note in entry.before]
+        comma = "," if n < len(entries) or style.has_last_comma else ""
+        after = f" // {entry.after}" if entry.after else ""
+        lines.append(inner + key + json_text(entry.value, style, inner) + comma + after)
+    return "\n".join([*lines, indent + end])
+
+
+def is_short(value: Value) -> bool:
+    return isinstance(value, list) and not any(
+        entry.before or entry.after or isinstance(entry.value, dict | list) for entry in value
+    )
+
+
+STRING = r'"(?:\\.|[^"\\])*"'
+
+
+def from_json(text: str) -> Plain:
+    """Read JSON with comments. A key that is there twice is an error."""
+    text = re.sub(rf"({STRING})|//[^\n]*", lambda found: found[1] or "", text)
+    text = re.sub(rf"({STRING})|,(?=\s*[\]}}])", lambda found: found[1] or "", text)
+    return json.loads(text, object_pairs_hook=no_twice)
+
+
+def no_twice(pairs: list[tuple[str, Plain]]) -> dict[str, Plain]:
+    assert len({name for name, _ in pairs}) == len(pairs), "a key is there twice"
+    return dict(pairs)
+
+
+@dataclass
+class Format:
+    name: str
+    style: Callable[[random.Random, bool], Style]
+    write: Callable[[dict[str, Entry], Style], str]
+    read: Callable[[str], Plain]
+    can_have_comments: bool
+
+
+FORMATS = {"json": Format("json", json_style, to_json, from_json, can_have_comments=True)}

@@ -206,6 +206,7 @@ fn run(init: std.process.Init) !u8 {
         if (std.mem.eql(u8, words[0], agentfs.runner.command)) return agentfs.runner.run(init, words[1..]);
         if (std.mem.eql(u8, words[0], agentfs.git.merge_command)) return agentfs.git.run(init);
         if (std.mem.eql(u8, words[0], agentfs.git.content_command)) return agentfs.git.mergeContent(init, words[1..]);
+        if (std.mem.eql(u8, words[0], agentfs.keys.command)) return agentfs.keys.run(init, words[1..]);
     }
     const args = try Arguments.parse(arena, words);
     if (args.positional.len == 0) return error.Usage;
