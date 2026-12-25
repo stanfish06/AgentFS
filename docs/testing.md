@@ -33,7 +33,7 @@ flowchart LR
 | Checkpoint under writers | Every write that returned before the pause is in the checkpoint, in order |
 | Shared view | Eight processes lock, append and rename in one view without losing a line |
 | Daemon killed | After 40 kills under load, every answered request is in effect, nothing unfinished is left and no sandbox stays frozen |
-| Power loss | A copy of the disk taken right after an answer holds what the answer reported |
+| Power loss | A copy of the disk taken right after an answer holds what the answer reported, also when 8 agents ask at once |
 | Hostile view | Links, nested subvolumes and bad names never reach a file outside the view |
 | Change list | `btrfs send` names exactly the changed, deleted and renamed paths |
 

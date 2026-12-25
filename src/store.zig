@@ -194,6 +194,7 @@ pub const Store = struct {
     workspaces: linux.fd_t,
     locks: Locks,
     freezer: freezer.Freezer,
+    syncing: std.Io.Mutex = .init,
 
     /// Open the store in the folder `root`, which has to be on btrfs, and clean up
     /// after a crash. The folder stays locked while the process runs.
@@ -263,7 +264,7 @@ pub const Store = struct {
         for (options.build) |path| try ensureBuildFolder(view, try arena.dupeSentinel(u8, path, 0));
         _ = try sys.check(linux.syncfs(folder));
         try sys.rename(self.workspaces, temporary, final);
-        try sys.syncDir(self.workspaces);
+        try self.sync(self.workspaces);
         return .{
             .path = try self.viewPath(arena, name, main_view),
             .packages = try std.fmt.allocPrint(arena, "{s}/workspaces/{s}/packages", .{ self.root, name }),
@@ -374,7 +375,7 @@ pub const Store = struct {
         try btrfs.snapshotAt(source, ws.views, temporary, .writable);
         errdefer btrfs.deleteTreeAt(arena, ws.views, temporary) catch |err| logLeftover(temporary, err);
         const base = try checkpointName(arena, source_id.view, source_id.number);
-        try finishView(arena, ws, temporary, child, base);
+        try self.finishView(arena, ws, temporary, child, base);
         return .{ .path = try self.viewPath(arena, workspace, new), .base = base };
     }
 
@@ -400,7 +401,7 @@ pub const Store = struct {
         const unique = last orelse try checkpointName(arena, view, try nextNumber(arena, history));
         const temporary = try std.fmt.allocPrintSentinel(arena, ".old-{s}", .{unique}, 0);
         try sys.rename(ws.views, name, temporary);
-        try sys.syncDir(ws.views);
+        try self.sync(ws.views);
         // The view is gone from here on. What fails now is cleaned up at the next start.
         btrfs.deleteTreeAt(arena, ws.views, temporary) catch |err| logLeftover(temporary, err);
         return .{ .checkpoint = last };
@@ -444,7 +445,7 @@ pub const Store = struct {
         defer sys.close(history);
         btrfs.deleteSubvolumeAt(history, parsed.number) catch |err|
             return if (err == error.NotFound) error.UnknownCheckpoint else err;
-        try sys.syncDir(history);
+        try self.sync(history);
     }
 
     /// Tell the store that the processes in `cgroup` work in a view, so checkpoints pause them.
@@ -530,6 +531,7 @@ pub const Store = struct {
         try sys.setAttribute(live, checkpoint_attribute, try toJson(arena, facts));
 
         var job: Capture = .{
+            .store = self,
             .arena = arena,
             .ws = ws,
             .live = live,
@@ -546,8 +548,37 @@ pub const Store = struct {
 
         try job.finishCheckpoint();
         const name = try checkpointName(arena, view, number);
-        if (child) |new| try finishView(arena, ws, job.child.?, new, name);
+        if (child) |new| try self.finishView(arena, ws, job.child.?, new, name);
         return .{ .checkpoint = name, .paused_us = paused / std.time.ns_per_us };
+    }
+
+    /// Give a new view its facts and build folders, then its real name.
+    fn finishView(
+        self: *Store,
+        arena: Allocator,
+        ws: Workspace,
+        temporary: [:0]const u8,
+        name: [:0]const u8,
+        base: []const u8,
+    ) Error!void {
+        const view = try sys.openDirAt(ws.views, temporary);
+        defer sys.close(view);
+        try sys.setAttribute(view, view_attribute, try toJson(arena, ViewFacts{ .base = base }));
+        for (ws.build) |path| try ensureBuildFolder(view, path);
+        // An earlier view of this name can have left its checkpoints
+        sys.makeDir(ws.checkpoints, name) catch |err| if (err != error.AlreadyExists) return err;
+        try sys.rename(ws.views, temporary, name);
+        try self.sync(ws.views);
+    }
+
+    /// Wait until the names in a folder are on disk. One request at a time, because of the
+    /// kernel fault noted at `syncDir`. Those that waited find most of the work done.
+    /// START_SYNC with WAIT_SYNC is no way out: when it comes at the end of another commit,
+    /// it can wait for the next regular one, 30 s later.
+    fn sync(self: *Store, folder: linux.fd_t) Error!void {
+        self.syncing.lockUncancelable(self.io);
+        defer self.syncing.unlock(self.io);
+        try sys.syncDir(folder);
     }
 
     /// Finish or undo what a crash interrupted. Runs before the first request.
@@ -610,6 +641,7 @@ pub const Store = struct {
 
 /// The part of a checkpoint that runs while the sandboxes stand still, and what follows.
 const Capture = struct {
+    store: *Store,
     arena: Allocator,
     ws: Workspace,
     live: linux.fd_t,
@@ -664,7 +696,7 @@ const Capture = struct {
         }
         try btrfs.setAccessOf(fd, .read_only);
         try sys.rename(self.history, self.temporary, self.number);
-        try sys.syncDir(self.history);
+        try self.store.sync(self.history);
         self.ordinary.clearRetainingCapacity();
     }
 
@@ -694,18 +726,6 @@ fn requireFree(arena: Allocator, ws: Workspace, view: [:0]const u8) Error!void {
     }
     const temporary = try std.fmt.allocPrintSentinel(arena, ".new-{s}", .{view}, 0);
     btrfs.deleteTreeAt(arena, ws.views, temporary) catch |err| if (err != error.NotFound) return err;
-}
-
-/// Give a new view its facts and build folders, then its real name.
-fn finishView(arena: Allocator, ws: Workspace, temporary: [:0]const u8, name: [:0]const u8, base: []const u8) Error!void {
-    const view = try sys.openDirAt(ws.views, temporary);
-    defer sys.close(view);
-    try sys.setAttribute(view, view_attribute, try toJson(arena, ViewFacts{ .base = base }));
-    for (ws.build) |path| try ensureBuildFolder(view, path);
-    // An earlier view of this name can have left its checkpoints
-    sys.makeDir(ws.checkpoints, name) catch |err| if (err != error.AlreadyExists) return err;
-    try sys.rename(ws.views, temporary, name);
-    try sys.syncDir(ws.views);
 }
 
 /// Numbers are never used twice, also after `forget`.

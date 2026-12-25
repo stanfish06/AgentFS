@@ -1,6 +1,7 @@
 """Behaviour of the daemon on real btrfs. Needs real root for cgroups and trusted
 attributes, so it runs in the test VM."""
 
+import fcntl
 import mmap
 import os
 import random
@@ -24,6 +25,7 @@ if Path("/proc/self/uid_map").read_text().split() != ["0", "0", "4294967295"] or
 
 Tree = dict[str, bytes]
 SUBVOLUME_ROOT = 256
+FICLONE = 0x40049409
 
 
 @pytest.fixture
@@ -336,54 +338,104 @@ def test_a_fault_in_one_workspace_does_not_stop_the_others(
     daemon.log.write_text("")
 
 
-def test_answers_survive_a_power_loss(volume: Path) -> None:
-    """Copy the disk while it is mounted: what btrfs has not written yet is missing."""
-    disk, copy, mounted = volume / "disk", volume / "copy", volume / "mounted"
-    mounted.mkdir()
-    with disk.open("wb") as file:
-        file.truncate(512 << 20)
-    subprocess.run(["mkfs.btrfs", "-q", disk], check=True)
+class Disk:
+    """A btrfs image of its own. A copy made while it is mounted is what a power loss
+    would leave: what btrfs has not written yet is missing."""
 
-    def mount(image: Path) -> None:
+    def __init__(self, folder: Path) -> None:
+        self.image, self.mounted = folder / "disk", folder / "mounted"
+        self.mounted.mkdir()
+        with self.image.open("wb") as file:
+            file.truncate(512 << 20)
+        subprocess.run(["mkfs.btrfs", "-q", self.image], check=True)
+
+    def mount(self) -> None:
         # No commit of its own accord during the test
-        command = ["mount", "-t", "btrfs", "-o", "loop,commit=3000", image, mounted]
+        command = ["mount", "-t", "btrfs", "-o", "loop,commit=3000", self.image, self.mounted]
         subprocess.run(command, check=True)
 
+    def unmount(self) -> None:
+        subprocess.run(["umount", self.mounted], check=True)
+
+    def copy(self, name: str) -> Path:
+        made = self.image.with_name(name)
+        with self.image.open("rb") as source, made.open("wb") as target:
+            fcntl.ioctl(target, FICLONE, source.fileno())
+        return made
+
+
+@pytest.fixture
+def disk(volume: Path) -> Iterator[Disk]:
+    made = Disk(volume)
+    made.mount()
+    yield made
+    if made.mounted.is_mount():
+        made.unmount()
+
+
+def test_answers_survive_a_power_loss(disk: Disk) -> None:
     def lose_power(daemon: Daemon) -> None:
-        shutil.copyfile(disk, copy)
+        copy = disk.copy("copy")
         assert daemon.stop() == 0
-        subprocess.run(["umount", mounted], check=True)
-        copy.replace(disk)
-        mount(disk)
+        disk.unmount()
+        copy.replace(disk.image)
+        disk.mount()
         daemon.start()
 
-    mount(disk)
-    try:
-        daemon = Daemon(mounted)
-        os.sync()
-        daemon.start()
-        daemon.call("create", build=["target"])
-        lose_power(daemon)
-        main = daemon.view()
-        shutil.rmtree(main / "target")
-        (main / "target").mkdir()
-        (main / "target/app").write_text("built")
-        (main / "keep").write_text("kept")
-        daemon.call("branch", **{"from": "main"}, view="child")
-        lose_power(daemon)
-        assert read_tree(daemon.saved("main@1")) == {"keep": b"kept"}
-        assert {view["view"] for view in daemon.call("views")} == {"main", "child"}
-        daemon.call("restore", checkpoint="main@1", view="old")
-        daemon.call("discard", view="child")
-        lose_power(daemon)
-        assert {view["view"] for view in daemon.call("views")} == {"main", "old"}
-        daemon.call("discard", view="old")
-        daemon.call("forget", checkpoint="main@1")
-        lose_power(daemon)
-        assert daemon.call("checkpoints", view="main") == []
-        assert daemon.stop() == 0
-    finally:
-        subprocess.run(["umount", mounted], check=True)
+    daemon = Daemon(disk.mounted)
+    os.sync()
+    daemon.start()
+    daemon.call("create", build=["target"])
+    lose_power(daemon)
+    main = daemon.view()
+    shutil.rmtree(main / "target")
+    (main / "target").mkdir()
+    (main / "target/app").write_text("built")
+    (main / "keep").write_text("kept")
+    daemon.call("branch", **{"from": "main"}, view="child")
+    lose_power(daemon)
+    assert read_tree(daemon.saved("main@1")) == {"keep": b"kept"}
+    assert {view["view"] for view in daemon.call("views")} == {"main", "child"}
+    daemon.call("restore", checkpoint="main@1", view="old")
+    daemon.call("discard", view="child")
+    lose_power(daemon)
+    assert {view["view"] for view in daemon.call("views")} == {"main", "old"}
+    daemon.call("discard", view="old")
+    daemon.call("forget", checkpoint="main@1")
+    lose_power(daemon)
+    assert daemon.call("checkpoints", view="main") == []
+    assert daemon.stop() == 0
+
+
+def test_answers_to_many_agents_survive_a_power_loss(disk: Disk) -> None:
+    """Agents that sync at the same moment must not get an answer before the disk has it."""
+    daemon = Daemon(disk.mounted)
+    daemon.start()
+    daemon.call("create")
+    agents = [f"agent{number}" for number in range(8)]
+    for agent in agents:
+        daemon.call("branch", **{"from": "main"}, view=agent)
+
+    def work(agent: str) -> dict[str, Path]:
+        copies: dict[str, Path] = {}
+        for step in range(30):
+            view = f"{agent}-{step}"
+            daemon.call("branch", **{"from": agent}, view=view)
+            copies[view] = disk.copy(f"copy-{view}")
+        return copies
+
+    with ThreadPoolExecutor(len(agents)) as pool:
+        copies = {view: copy for made in pool.map(work, agents) for view, copy in made.items()}
+    assert daemon.stop() == 0
+    disk.unmount()
+    lost = []
+    for view, copy in copies.items():
+        copy.replace(disk.image)
+        disk.mount()
+        if not daemon.view(view).is_dir():
+            lost.append(view)
+        disk.unmount()
+    assert lost == []
 
 
 @pytest.mark.parametrize("name", ["", "..", "a/b", ".new-x", "a@1", "x" * 65, "a\n"])

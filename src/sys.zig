@@ -215,7 +215,8 @@ pub fn pathOf(arena: std.mem.Allocator, fd: linux.fd_t) (Error || std.mem.Alloca
     return arena.dupe(u8, target[0..length]);
 }
 
-/// Wait until the names in a folder are on disk.
+/// Wait until the names in a folder are on disk. Before Linux 7.5 the call can return too
+/// early on btrfs while another one for the same folder runs (kernel commit 1dc49a72e437).
 pub fn syncDir(dir: linux.fd_t) Error!void {
     _ = try check(linux.fsync(dir));
 }
