@@ -2,7 +2,7 @@
 
 How the parts of AgentFS fit together. The reasons behind each choice are records in `docs/design.md`; this file says what exists and how it connects.
 
-Built so far: the daemon with workspaces, branches, checkpoints, restore, the change log, comparison and rebase, and the benchmark. Merging into the parent, rights, events, quotas and idle files are plans, and the text says so where it matters.
+Built so far: the daemon with workspaces, branches, checkpoints, restore, the change log, comparison, rebase and merge, and the benchmark. Rights, events, quotas and idle files are plans, and the text says so where it matters.
 
 ## Scope
 
@@ -62,9 +62,9 @@ A request is one line of JSON on a Unix socket, and so is its answer: `{"ok":tru
 | `log` | `workspace`, `view`, `last` | Lists what each checkpoint changed in number, who took it and when. With `last` only the newest ones |
 | `diff` | `workspace`, `view`, `with` | Lists what each of two branches changed since the checkpoint that both go back to, and the files that both changed. Compares with the parent unless `with` names another view. Both can also be checkpoints |
 | `branch` | `workspace`, `from`, `view`, `by` | Opens a new view with the state and build output of `from` |
-| `rebase` | `workspace`, `view`, `onto`, `by` | Takes the newest checkpoint of the parent into a view. `onto` names another view as the new parent, but not one that goes back to this view. Says what changed in the view and which files are in conflict |
+| `rebase` | `workspace`, `view`, `onto`, `by` | Takes the newest checkpoint of the parent into a view. `onto` names another view as the new parent, but not one that goes back to this view. Says what changed in the view, which files a program merged and which are in conflict |
 | `merge` | `workspace`, `view`, `note`, `by`, `strict` | Writes the changes of a view into its parent, and then what else the parent changed into the view. Says what changed in each. Can ask for a `rebase` first, with `strict` after every change in the parent |
-| `conflicts` | `workspace`, `view` | Lists the files that the last rebase could not decide, and for each a folder with its versions |
+| `conflicts` | `workspace`, `view` | Lists the files that the last rebase could not decide, for each a folder with its versions, and what the merge program said |
 | `resolve` | `workspace`, `view`, `path` | Settles the conflict of one path, or all without `path`. What the view holds now is the answer |
 | `restore` | `workspace`, `checkpoint`, `view` | Opens a new view with a saved state |
 | `discard` | `workspace`, `view`, `by`, `force` | Takes a last checkpoint, then deletes the view. With `force` also when no checkpoint can hold it or its files are half written |
@@ -92,7 +92,8 @@ flowchart TB
 
 - Checkpoints: kept until `forget`. Planned: every step for the last hours, fewer with age.
 - Change log: one file per checkpoint in `log/VIEW` with the files it changed (D17). It stays when the checkpoint or the view is deleted. A rebase adds a second list with everything that sets the view apart from its new base.
-- Conflicts: a folder in `conflicts/VIEW` for each file that a rebase could not decide, with the versions `base`, `own` and `their` as clones. `resolve` deletes it.
+- Conflicts: a folder in `conflicts/VIEW` for each file that a rebase could not decide, with the versions `base`, `own` and `their` as clones. A version `merged` is there when a program merged a part. `resolve` deletes the folder.
+- Copies for merge programs: in `steps/VIEW` while a rebase runs them.
 - Build folders: kept while a branch is in use. Planned: dropped when it goes idle.
 - All other files: stay recoverable (D5). Idle ones are packed (D14).
 - Compression: Zstandard level 1 as files are written. Planned: a higher level for idle files.
@@ -123,14 +124,22 @@ sequenceDiagram
     application->>daemon: rebase child
     daemon->>btrfs: list the changes of both since the base
     daemon->>child: freeze, checkpoint
+    opt both changed the content of a file
+        daemon->>child: thaw
+        daemon->>merge programs: base, own, their
+        merge programs->>daemon: merged files
+        daemon->>child: freeze, checkpoint
+    end
     daemon->>child: write what the parent changed
     daemon->>child: checkpoint, thaw
-    daemon->>application: files changed, files in conflict
+    daemon->>application: files changed, merged and in conflict
     application->>child: settle the conflicts
     application->>daemon: resolve
 ```
 
-A file has a place, a content and attributes. A part that one side changed is taken from that side (D18). Where both changed the same part, the child keeps its own version and the file is a conflict. The next rebase or merge waits until each conflict is settled. Planned: a merge step tries to put both versions together first (D13), and git merges `.git` (D12).
+A file has a place, a content and attributes. A part that one side changed is taken from that side (D18). When both changed the content, `git merge-file` tries to merge it if it is text (D13). Where that fails, or both changed the place or the attributes, the child keeps its own version and the file is a conflict. The next rebase or merge waits until each conflict is settled. Planned: programs that merge JSON, YAML and TOML by keys and CSV by rows (D13), and git for `.git` (D12). Until then the files of `.git` get no program.
+
+The sandboxes go on while the programs run. A file that changes meanwhile is merged again, at most three times in one rebase.
 
 Only what the parent has saved comes along. A file with new content is a new file, so a program that has the old one open keeps it, as after `git pull`. Build folders stay as they are. One whose place changes is dropped, and the next build makes it again.
 
@@ -166,6 +175,8 @@ The daemon runs as root, because it freezes sandboxes, deletes nested subvolumes
 
 An agent that creates a subvolume inside a view would lose its files from every checkpoint, because btrfs leaves nested subvolumes out. The daemon refuses the checkpoint with `NestedSubvolume` instead and names up to 10 of the folders. The same happens after a build folder is renamed. Delete the folder or move its files into an ordinary one; `discard` with `force` gives them up.
 
+A merge program reads what agents wrote. It runs as the user `nobody`, without network, and sees no other process. It can write to its copies and to `/tmp`, which is empty at the start. All else is read-only. It gets 10 seconds, and all programs of one round get 120.
+
 The daemon can only pause what it knows. The application has to:
 
 - attach a sandbox before its first process writes to the view;
@@ -183,6 +194,7 @@ Planned events: merge finished, merge conflict, checkpoint, quota near and reach
 - A merge writes the parent first. When only the child fails after that, the parent keeps the changes and the child stays as it was. The answer then has `"taken_in":null`, and a rebase brings the rest.
 - When the files cannot be brought back, the sandboxes stay paused and requests for this view answer `HalfWritten`. Each of them tries again first. `discard` with `force` gives up the half written files and keeps the checkpoint.
 - `forget` works on a full disk, and so makes room.
+- A merge program that fails, takes too long or leaves no file makes the file a conflict, with the reason in its `message`. `git` has to be in the `PATH` of the daemon, or all text ends there.
 - When a sandbox does not freeze within 2 seconds, the checkpoint fails and every sandbox goes on. A process that waits for a dead disk does this.
 - When the daemon dies, a sandbox can be left frozen. The daemon notes what it freezes before it does so, and thaws it at the next start. The service manager has to restart it.
 - The next start deletes unfinished views and gives a checkpoint its number when a crash came before that. A workspace with a fault is logged and the others are served.
@@ -200,7 +212,7 @@ The main measure is file speed while many agents read and write. `make bench` co
 | Branch of a workspace with 100,000 files | Under 1 s |
 | Checkpoint | Under 100 ms |
 
-With 8 agents in a VM, builds on snapshots took as long as on a plain copy, the median checkpoint took 2 ms after a build and 16 ms while other agents rewrote tables, and after 1,000 checkpoints of one view a checkpoint took 2.4 ms instead of 1.9 ms. Through the daemon, 8 agents that each rewrote five files per step in a workspace of 17,000 files waited 8 ms per checkpoint, and 18 ms at the 95th percentile. A branch took 23 ms, because its name has to reach the disk before the answer. In the same workspace, a rebase took 29 ms when the parent had changed 1 file, 158 ms for 100 and 980 ms for 1,000. The sandbox stood still for 27, 150 and 606 ms of that. A merge of 1, 100 and 1,000 changed files took 48, 219 and 1,106 ms, and the parent stood still for 23, 127 and 453 ms. Two weak spots showed up: memory for files that every agent reads (D8, D15), and writes by several agents into one view (D6).
+With 8 agents in a VM, builds on snapshots took as long as on a plain copy, the median checkpoint took 2 ms after a build and 16 ms while other agents rewrote tables, and after 1,000 checkpoints of one view a checkpoint took 2.4 ms instead of 1.9 ms. Through the daemon, 8 agents that each rewrote five files per step in a workspace of 17,000 files waited 8 ms per checkpoint, and 18 ms at the 95th percentile. A branch took 23 ms, because its name has to reach the disk before the answer. In the same workspace, a rebase took 29 ms when the parent had changed 1 file, 158 ms for 100 and 980 ms for 1,000. The sandbox stood still for 27, 150 and 606 ms of that. When git had to merge 1, 100 and 1,000 of the files, it took 44, 393 and 2,940 ms and the sandbox stood still for 30, 169 and 954 ms. A merge of 1, 100 and 1,000 changed files took 48, 219 and 1,106 ms, and the parent stood still for 23, 127 and 453 ms. Two weak spots showed up: memory for files that every agent reads (D8, D15), and writes by several agents into one view (D6).
 
 Known risk: agents that force writes to disk queue on the volume's commit. arXiv 2612.33321 measured 1.6 s for the slowest 1% with 64 sandboxes on btrfs. With 8 agents we measured 11 ms.
 

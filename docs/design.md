@@ -237,11 +237,27 @@ Context: Workspaces hold tables, sheets, documents and images as well as code.
 
 Decision: AgentFS finds the paths changed on both sides and calls a merge step for each, chosen by a rule on the path. The step gets three versions and returns a merged file or a description of the conflict. For `diff` it gets two and describes the difference. AgentFS ships steps for text by lines, JSON, YAML and TOML by keys, and CSV by rows. The application adds its own for other formats.
 
+- The step for text is `git merge-file`. It joins changes in different lines.
+- The programs work on copies while the sandboxes go on. Their input comes from agents, so they run as `nobody`, without network and with all else read-only.
+
 Alternatives:
 
 - One text merge for everything: it breaks sheets and other binary formats.
+- Parsers inside the daemon: a fault in one would have the rights of root.
 
-Consequences: A binary file without a step is a conflict when both sides changed it.
+Consequences:
+
+- A binary file without a step is a conflict when both sides changed it.
+- Two changes in different lines can still be wrong together, such as a new name for a function and a new call by its old name. `rebase` lists the merged files, so that somebody builds and tests them before the merge.
+- A file that changes while its program runs is merged again. After three times it is a conflict.
+- Other requests for the view, and `forget` in its workspace, wait until the programs have ended.
+
+```text
+decision D13
+  at src/steps.zig "pub const Steps"
+  at src/runner.zig "fn isolate"
+  at bench/tests/test_steps.py "def test_lines"
+```
 
 ## D14. Folders of a live workspace can go idle
 

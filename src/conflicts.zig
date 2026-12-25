@@ -29,6 +29,11 @@ pub const Conflict = struct {
     their: ?[]const u8,
     /// Holds the versions. For a folder, the checkpoints have them.
     folder: []const u8,
+    /// Whether there is a version `merged` as well: what the merge step could put together.
+    /// In text, markers show the places that are left.
+    merged: bool,
+    /// What the program of the merge step said
+    message: ?[]const u8,
 };
 
 const Version = struct { state: merging.State, name: [:0]const u8, attribute: [:0]const u8 };
@@ -39,6 +44,8 @@ const versions = [_]Version{
 };
 const reasons_attribute = "trusted.agentfs.reasons";
 const kind_attribute = "trusted.agentfs.kind";
+const message_attribute = "trusted.agentfs.message";
+const merged_name = "merged";
 
 // --- requests ---
 
@@ -118,7 +125,18 @@ pub fn keep(arena: Allocator, ws: store.Workspace, live: store.Live, number: u64
             try sys.copy(merge.gpa, file.folder, file.name, own, version.name);
             try sys.copyAttributes(merge.gpa, file.folder, file.name, own, version.name);
         }
+        if (item.step != null and item.clash.contains(.content)) try keepStep(arena, merge.gpa, own, item.step.?);
     }
+}
+
+/// Keep what a merge step has to say about a file that it could not merge.
+fn keepStep(arena: Allocator, gpa: Allocator, folder: linux.fd_t, step: *const merging.Step) Error!void {
+    if (step.message.len > 0) try sys.setAttribute(folder, message_attribute, step.message);
+    if (step.same_as == .own) return;
+    const made = try merging.Merge.openIn(arena, step.files, step.path orelse return);
+    defer made.close();
+    try sys.copy(gpa, made.folder, made.name, folder, merged_name);
+    try sys.copyAttributes(gpa, folder, "own", folder, merged_name);
 }
 
 fn makeFolder(parent: linux.fd_t, name: [:0]const u8, owner: sys.Stat) Error!linux.fd_t {
@@ -182,6 +200,8 @@ fn readOne(arena: Allocator, parent: linux.fd_t, name: [:0]const u8, folder: []c
         .own = own,
         .their = their,
         .folder = folder,
+        .merged = !try store.isGone(fd, merged_name),
+        .message = try attribute(arena, fd, message_attribute),
     };
 }
 

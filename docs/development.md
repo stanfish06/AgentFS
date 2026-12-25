@@ -65,7 +65,7 @@ agentfs rebase demo fix --by $USER
 agentfs log demo fix
 ```
 
-When both sides changed a file, the answer lists it under `conflicts` with a folder that holds the three versions. Edit the file in the view until it is right, then run `agentfs resolve demo fix`.
+When both sides changed a text in different lines, git merges it and the answer lists it under `merged`. Other files that both changed are under `conflicts` with a folder that holds the three versions. Edit the file in the view until it is right, then run `agentfs resolve demo fix`.
 
 Change something in the branch and merge it. The container sees the new file:
 

@@ -121,7 +121,7 @@ class Daemon:
 
     def leftovers(self) -> list[Path]:
         """What an unfinished request left behind."""
-        places = (".*", "*/*/.*", "*/checkpoints/*/.*", "*/views/*/.agentfs*")
+        places = (".*", "*/*/.*", "*/steps/*", "*/checkpoints/*/.*", "*/views/*/.agentfs*")
         return [path for place in places for path in self.store.glob(f"workspaces/{place}")]
 
 

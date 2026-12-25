@@ -8,6 +8,7 @@
 //!   workspaces/NAME/checkpoints/VIEW/N   read-only snapshot; the folder is the view's history
 //!   workspaces/NAME/log/VIEW/N           what that checkpoint changed; stays when it is deleted
 //!   workspaces/NAME/conflicts/VIEW/N     what the rebase that ended with N could not decide
+//!   workspaces/NAME/steps/VIEW           copies for merge programs while a rebase runs them
 //!
 //! Unfinished work has a name starting with ".new-" or ".old-". It gets its real name in
 //! one step at the end, and `recover` clears what a crash left. Facts about a view or a
@@ -281,6 +282,7 @@ pub const saved_lock = "@saved";
 
 pub const Workspace = struct {
     name: []const u8,
+    folder: linux.fd_t,
     views: linux.fd_t,
     checkpoints: linux.fd_t,
     log: linux.fd_t,
@@ -288,6 +290,7 @@ pub const Workspace = struct {
     build: []const [:0]const u8,
 
     pub fn close(self: Workspace) void {
+        sys.close(self.folder);
         sys.close(self.views);
         sys.close(self.checkpoints);
         sys.close(self.log);
@@ -761,7 +764,7 @@ pub const Store = struct {
     pub fn openWorkspace(self: *const Store, arena: Allocator, name: []const u8) Error!Workspace {
         try checkName(name);
         const folder = try orUnknown(sys.openDirAt(self.workspaces, try arena.dupeSentinel(u8, name, 0)), error.UnknownWorkspace);
-        defer sys.close(folder);
+        errdefer sys.close(folder);
         const text = try readFile(arena, folder, "policy.json");
         const policy = std.json.parseFromSliceLeaky(Policy, arena, text, .{}) catch return error.CorruptMetadata;
         const views = try sys.openDirAt(folder, "views");
@@ -773,6 +776,7 @@ pub const Store = struct {
         errdefer sys.close(logs);
         return .{
             .name = name,
+            .folder = folder,
             .views = views,
             .checkpoints = checkpoints,
             .log = logs,
@@ -928,6 +932,7 @@ pub const Store = struct {
         const ws = try self.openWorkspace(arena, name);
         defer ws.close();
         try deleteUnfinished(arena, ws.views);
+        sys.deleteFolder(ws.folder, "steps") catch |err| if (err != error.NotFound) return err;
         for (try sys.list(arena, ws.checkpoints)) |view| cleanHistory(arena, ws, view.name) catch |err|
             std.log.err("cannot clean up the checkpoints of {s}/{s}: {t}", .{ name, view.name, err });
         for (try listNames(arena, ws.conflicts)) |view| {
@@ -1335,7 +1340,7 @@ pub fn listNames(arena: Allocator, dir: linux.fd_t) Error![][:0]const u8 {
     return names.items;
 }
 
-fn toJson(arena: Allocator, value: anytype) Error![]const u8 {
+pub fn toJson(arena: Allocator, value: anytype) Error![]const u8 {
     return std.json.Stringify.valueAlloc(arena, value, .{});
 }
 
@@ -1346,7 +1351,7 @@ pub fn readFacts(comptime T: type, arena: Allocator, fd: linux.fd_t, attribute: 
     return std.json.parseFromSliceLeaky(T, arena, try arena.dupe(u8, text), .{ .ignore_unknown_fields = true }) catch error.CorruptMetadata;
 }
 
-fn writeFile(dir: linux.fd_t, name: [:0]const u8, text: []const u8) Error!void {
+pub fn writeFile(dir: linux.fd_t, name: [:0]const u8, text: []const u8) Error!void {
     const flags: linux.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true };
     const fd: linux.fd_t = @intCast(try sys.check(linux.openat(dir, name, flags, 0o600)));
     defer sys.close(fd);

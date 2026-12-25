@@ -51,6 +51,19 @@ pub const Place = struct {
 
 const Parts = struct { content: bool = false, attributes: bool = false };
 
+/// What came out of the merge step of a file that both sides changed
+pub const Step = struct {
+    /// Folder with the file it made, if any
+    files: linux.fd_t,
+    path: ?[:0]const u8 = null,
+    /// Whether it decided everything
+    is_merged: bool = false,
+    /// The side that has the same content
+    same_as: ?Side = null,
+    /// What the program said, or why it has no result
+    message: []const u8 = "",
+};
+
 /// A file or folder that one of the sides changed, or a folder on the way to one.
 pub const Item = struct {
     kind: changes.Kind = .folder,
@@ -66,6 +79,8 @@ pub const Item = struct {
     /// Where the result takes the parts from
     content: Side = .own,
     attributes: Side = .own,
+    /// When it decided everything, the content comes from here
+    step: ?*const Step = null,
     /// Parts that both sides changed to the same
     alike: Parts = .{},
     clash: std.EnumSet(Reason) = .empty,
@@ -125,10 +140,23 @@ pub const Item = struct {
         return self.isWhere(side) and !parts.content and !parts.attributes;
     }
 
+    /// Take what a merge step made of a file whose content both sides changed.
+    pub fn useStep(self: *Item, step: *const Step) void {
+        self.step = step;
+        if (!step.is_merged) return;
+        self.clash.remove(.content);
+        if (step.same_as) |side| self.content, self.step = .{ side, null };
+    }
+
+    fn isMadeByStep(self: *const Item) bool {
+        return self.step != null and self.step.?.is_merged;
+    }
+
     /// Whether the result has another content or other attributes than one side.
     pub fn differsFrom(self: *const Item, side: Side) Parts {
         return .{
-            .content = self.kind != .folder and self.content != side and !self.alike.content and (self.own_changed.content or self.their_changed.content),
+            .content = self.kind != .folder and (self.isMadeByStep() or
+                (self.content != side and !self.alike.content and (self.own_changed.content or self.their_changed.content))),
             .attributes = self.attributes != side and !self.alike.attributes and (self.own_changed.attributes or self.their_changed.attributes),
         };
     }
@@ -264,6 +292,12 @@ pub const Merge = struct {
         } else {
             item.clash.insert(@field(Reason, part));
         }
+    }
+
+    /// Open the folder with the content that an item gets.
+    pub fn openContent(self: *Merge, item: *Item) Error!?Opened {
+        if (item.isMadeByStep()) return try openIn(self.arena, item.step.?.files, item.step.?.path.?);
+        return self.open(item, item.content.state());
     }
 
     /// Whether one side did something to a file that the other side deleted.
@@ -430,7 +464,7 @@ pub const Merge = struct {
         for (self.items.items) |item| {
             if (item.inFiles(side) == item) item.same_as = null;
             item.result = item.placeIn(side.state());
-            item.content, item.attributes, item.alike = .{ side, side, .{} };
+            item.content, item.attributes, item.alike, item.step = .{ side, side, .{}, null };
         }
     }
 

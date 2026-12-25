@@ -127,7 +127,7 @@ pub const Writer = struct {
         const is_new = item.now == null;
         if (!is_new and !item.differsFrom(self.side).content) return;
         const name = try self.nextName();
-        const content = try self.merge.open(item, (if (item.kind == .folder) item.attributes else item.content).state()) orelse return error.CorruptMetadata;
+        const content = try (if (item.kind == .folder) self.merge.open(item, item.attributes.state()) else self.merge.openContent(item)) orelse return error.CorruptMetadata;
         defer content.close();
         const attributes = try self.merge.open(item, item.attributes.state()) orelse return error.CorruptMetadata;
         defer attributes.close();

@@ -38,6 +38,7 @@
           coreutils
           fio
           gcc
+          gitMinimal
           gnumake
           nodejs
           pnpm

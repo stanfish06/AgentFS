@@ -73,6 +73,7 @@ def test_rebase(daemon: Daemon) -> None:
         "base": "main@2",
         "checkpoint": "child@2",
         "files": {"added": 1, "changed": 2, "moved": 1, "deleted": 1},
+        "merged": [],
         "conflicts": [],
     }
     views = {view["view"]: view for view in daemon.call("views")}
@@ -145,16 +146,19 @@ def test_conflicts(daemon: Daemon) -> None:
     assert daemon.call("conflicts", view="child") == answer["conflicts"]
     paths = [conflicts["moved by child"][side] for side in ("base", "own", "their")]
     assert paths == ["moved", "moved by child", "moved by main"]
+    own = daemon.call("checkpoints", view="child")[0]["checkpoint"]
     for path, states in {
-        "content": {"base": "main@1", "own": "child@1", "their": "main@2"},
-        "taken": {"own": "child@1", "their": "main@2"},
+        "content": {"base": "main@1", "own": own, "their": "main@2"},
+        "taken": {"own": own, "their": "main@2"},
         "gone here": {"base": "main@1", "their": "main@2"},
-        "gone there": {"base": "main@1", "own": "child@1"},
-        "mode": {"base": "main@1", "own": "child@1", "their": "main@2"},
+        "gone there": {"base": "main@1", "own": own},
+        "mode": {"base": "main@1", "own": own, "their": "main@2"},
     }.items():
         folder = Path(conflicts[path]["folder"])
         assert (folder.stat().st_uid, folder.stat().st_gid) == (AGENT, AGENT)
-        assert {version.name for version in folder.iterdir()} == states.keys()
+        made = {"merged"} if conflicts[path]["merged"] else set()
+        assert made == ({"merged"} if path == "content" else set())
+        assert {version.name for version in folder.iterdir()} == states.keys() | made
         for side, state in states.items():
             assert look_at(folder / side)[1:] == look_at(daemon.saved(state) / path)[1:]
     assert conflicts["folder"]["kind"] == "folder"

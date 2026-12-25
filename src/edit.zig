@@ -136,7 +136,18 @@ pub const Edit = struct {
 
     /// Let the sandboxes go on. Nothing was written.
     pub fn cancel(self: *Edit) void {
-        _ = self.pause.end();
+        self.release();
+        self.drop();
+    }
+
+    /// The first half of `cancel`, for a request that goes on reading the first checkpoint.
+    pub fn release(self: *Edit) void {
+        self.paused = self.pause.end();
+    }
+
+    /// The second half. It has to come before another edit of the view finishes, because that
+    /// one gives every checkpoint its number.
+    pub fn drop(self: *Edit) void {
         if (self.is_needed) self.finish() else self.before.undo();
     }
 };

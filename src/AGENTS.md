@@ -1,6 +1,6 @@
 # src
 
-The daemon, its command line client and the system calls below them. Read `docs/architecture.md` (Contracts, Storage, Flows, Failure handling) and records D7, D9, D10 and D16 to D18 in `docs/design.md`.
+The daemon, its command line client and the system calls below them. Read `docs/architecture.md` (Contracts, Storage, Flows, Failure handling) and records D7, D9, D10, D13 and D16 to D18 in `docs/design.md`.
 
 ## Layout
 
@@ -12,6 +12,8 @@ The daemon, its command line client and the system calls below them. Read `docs/
 - `src/merge.zig`: what two states become together, decided without writing anything.
 - `src/write.zig`: puts the result of a merge into a view.
 - `src/rebase.zig`: takes the parent's changes into a view, and those of the view into its parent.
+- `src/steps.zig`: which program merges a file that both sides changed, and what to make of its result.
+- `src/runner.zig`: runs these programs without rights, as a process of its own.
 - `src/edit.zig`: saves a view before and after its files are replaced, and brings the old ones back after a failure or a crash.
 - `src/conflicts.zig`: the files that a rebase could not decide.
 - `src/diff.zig`: finds the checkpoint that two branches both go back to, and what each changed since.
@@ -31,5 +33,6 @@ The daemon, its command line client and the system calls below them. Read `docs/
 - Between freeze and thaw do only what has to happen while the sandboxes stand still (D10).
 - Before the first change to the files of a view, note the way back with `History.setWayBack`. A request that reads or saves a view calls `Store.mend` first.
 - Wait for a folder to reach the disk with `Store.sync`, one request at a time. Older kernels have a fault when several do it at once.
+- Start other programs only through `src/runner.zig`, which takes their rights away (D13).
 - New state goes into an attribute or a folder, never into a second record (D16).
 - A change here needs `make checks-vm`.

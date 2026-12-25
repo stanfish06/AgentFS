@@ -197,6 +197,7 @@ fn run(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args = try Arguments.parse(arena, (try init.minimal.args.toSlice(arena))[1..]);
     if (args.positional.len == 0) return error.Usage;
+    if (std.mem.eql(u8, args.positional[0], agentfs.runner.command)) return agentfs.runner.run(init);
     const socket = args.get("socket") orelse
         if (init.environ_map.get("AGENTFS_SOCKET")) |path| try arena.dupeSentinel(u8, path, 0) else default_socket;
     if (!std.mem.eql(u8, args.positional[0], "serve")) return call(init, args, socket);

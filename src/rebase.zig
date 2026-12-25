@@ -12,6 +12,7 @@ const diff = @import("diff.zig");
 const editing = @import("edit.zig");
 const log = @import("log.zig");
 const merging = @import("merge.zig");
+const steps = @import("steps.zig");
 const store = @import("store.zig");
 const sys = @import("sys.zig");
 
@@ -22,6 +23,7 @@ const Error = store.Error;
 const Live = store.Live;
 const Merge = merging.Merge;
 const States = diff.States;
+const Steps = steps.Steps;
 const Store = store.Store;
 
 // --- from the parent into the view ---
@@ -33,6 +35,8 @@ pub const Rebased = struct {
     checkpoint: ?[]const u8 = null,
     /// What changed in the view
     files: log.Counts = .{},
+    /// Files that a merge step put together from both versions. Somebody should look at them.
+    merged: []const []const u8 = &.{},
     /// Files that both sides changed. The view keeps its own version of them.
     conflicts: []const conflicts.Conflict = &.{},
     /// Time the sandboxes stood still
@@ -66,6 +70,7 @@ pub fn rebase(s: *Store, arena: Allocator, workspace: []const u8, view: []const 
         var step = try takeIn(s, arena, ws, live, &states, next.?, by);
         if (all) |before| {
             step.paused_us += before.paused_us;
+            step.merged = try std.mem.concat(arena, []const u8, &.{ before.merged, step.merged });
             inline for (@typeInfo(log.Counts).@"struct".field_names) |name| @field(step.files, name) += @field(before.files, name);
         }
         // A parent that is gone hands over to its own parent
@@ -81,33 +86,72 @@ fn takeIn(s: *Store, arena: Allocator, ws: store.Workspace, live: Live, states: 
     for (try states.wayBack(their)) |step| {
         if (std.mem.eql(u8, step.from.view, live.history.view) and try states.isLive(step.from)) return error.InvalidParent;
     }
-    // All that does not depend on the last changes in the view comes before the pause
-    var job: Rebase = .{
-        .states = states,
-        .own = try states.unsavedState(live, try store.lastNumber(live.history.checkpoints)),
-        .their = their,
-        .with = try target.print(arena),
-        .by = by,
+    var tools: Steps = .{
+        .store = s,
+        .arena = arena,
+        .ws = ws,
+        .view = live.history.view,
+        .labels = .{ .base = "", .their = try target.print(arena) },
     };
-    const start = try states.commonStart(job.own, their);
-    job.files = try states.open(start.at);
-    job.their_changes = try states.changesSince(start.at, start.their_way);
-    if (job.files) |old| try job.their_changes.settle(s.locks.gpa, old, their.files.?);
-    job.own_changes = try states.changesSince(start.at, start.own_way);
+    defer tools.close();
+    var paused: u64 = 0;
+    // The view as the programs saw it
+    var seen: ?Edit = null;
+    defer if (seen) |*edit| {
+        edit.drop();
+        edit.close();
+    };
+    for (1..Steps.max_rounds + 1) |round| {
+        // All that does not depend on the last changes in the view comes before the pause
+        var job: Rebase = .{
+            .states = states,
+            .own = try states.unsavedState(live, try store.lastNumber(live.history.checkpoints)),
+            .their = their,
+            .with = tools.labels.their,
+            .by = by,
+            .steps = &tools,
+            .seen = if (seen) |edit| edit.files else null,
+            .is_last = round == Steps.max_rounds,
+        };
+        const start = try states.commonStart(job.own, their);
+        tools.labels.base = try start.at.print(arena);
+        job.files = try states.open(start.at);
+        job.their_changes = try states.changesSince(start.at, start.their_way);
+        if (job.files) |old| try job.their_changes.settle(s.locks.gpa, old, their.files.?);
+        job.own_changes = try states.changesSince(start.at, start.own_way);
 
-    const note = try std.fmt.allocPrint(arena, "before the rebase on {s}", .{job.with});
-    var edit: Edit = try .begin(s, arena, ws, live, .{ .by = by, .note = note });
-    defer edit.close();
-    job.run(&edit) catch |err| return edit.giveUp(err);
-    edit.finish();
-    edit.writeStep(job.step);
-    return .{
-        .base = job.with,
-        .checkpoint = try live.history.id(edit.after.id.number).print(arena),
-        .files = log.count(job.step),
-        .conflicts = try conflicts.list(s, arena, ws, live.history.view, edit.after.id.number),
-        .paused_us = edit.paused / std.time.ns_per_us,
-    };
+        const note = try std.fmt.allocPrint(arena, "before the rebase on {s}", .{job.with});
+        var edit: Edit = try .begin(s, arena, ws, live, .{ .by = by, .note = note });
+        const is_done = job.run(&edit) catch |err| {
+            defer edit.close();
+            return edit.giveUp(err);
+        };
+        if (seen) |*old| {
+            old.drop();
+            old.close();
+            seen = null;
+        }
+        if (!is_done) {
+            // The sandboxes go on while the programs work
+            edit.release();
+            paused += edit.paused;
+            seen = edit;
+            try tools.run(.{ .base = job.files, .own = edit.files, .their = their.files });
+            continue;
+        }
+        defer edit.close();
+        edit.finish();
+        edit.writeStep(job.step);
+        return .{
+            .base = job.with,
+            .checkpoint = try live.history.id(edit.after.id.number).print(arena),
+            .files = log.count(job.step),
+            .merged = tools.merged.items,
+            .conflicts = try conflicts.list(s, arena, ws, live.history.view, edit.after.id.number),
+            .paused_us = (paused + edit.paused) / std.time.ns_per_us,
+        };
+    }
+    unreachable;
 }
 
 /// The part of a rebase that runs while the sandboxes stand still.
@@ -121,10 +165,16 @@ const Rebase = struct {
     their_changes: changes.Delta = undefined,
     with: []const u8,
     by: []const u8,
+    steps: *Steps,
+    /// The files of the view that the merge programs have seen
+    seen: ?linux.fd_t,
+    /// Whether it is the last try, also when a file changed again
+    is_last: bool,
     /// What it changed in the view
     step: []const changes.Change = &.{},
 
-    fn run(self: *Rebase, edit: *Edit) Error!void {
+    /// Returns false when merge programs have to run first. Nothing was written then.
+    fn run(self: *Rebase, edit: *Edit) Error!bool {
         const arena = edit.arena;
         const gpa = edit.store.locks.gpa;
         self.own.files = edit.files;
@@ -134,6 +184,8 @@ const Rebase = struct {
             .own = edit.files,
             .their = self.their.files,
         });
+        if (self.seen) |before| try self.steps.forget(&try .compare(arena, before, edit.files));
+        if (!try self.steps.apply(&together, self.is_last)) return false;
         self.step = try together.changesFrom(.own);
 
         const number = edit.after.id.number;
@@ -141,6 +193,7 @@ const Rebase = struct {
         const facts = try startFrom(edit, number, self.with, try together.changesFrom(.their), self.by);
         try edit.write(&together, .own);
         try edit.save(facts, .{ .op = .rebase, .by = self.by, .with = self.with });
+        return true;
     }
 };
 

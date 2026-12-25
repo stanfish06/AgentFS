@@ -62,6 +62,11 @@ def set_flag(path: Path, flag: int) -> None:
         fcntl.ioctl(file, set_flags, struct.pack("l", flag))
 
 
+def lines(**changed: str) -> str:
+    """Twenty lines, some of them changed. `l3="x"` changes the third."""
+    return "".join(changed.get(f"l{number}", f"line {number}") + "\n" for number in range(1, 21))
+
+
 def write(folder: Path, files: dict[str, str]) -> None:
     for name, text in files.items():
         (folder / name).parent.mkdir(parents=True, exist_ok=True)

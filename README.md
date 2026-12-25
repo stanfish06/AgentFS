@@ -2,7 +2,7 @@
 
 AgentFS gives each AI agent its own copy of a shared workspace, which it can branch, checkpoint, restore and merge back. The copies are btrfs snapshots, so unchanged files take no extra disk space.
 
-It is at an early stage. The daemon can create workspaces, branch, checkpoint, restore and merge them. It does not merge inside a file yet: when two copies changed the same one, somebody has to decide. There is no release to install.
+It is at an early stage. The daemon can create workspaces, branch, checkpoint, restore and merge them. When two copies changed different lines of a text, git merges it. For other files that both changed, somebody has to decide. There is no release to install.
 
 ---
 
