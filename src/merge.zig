@@ -66,6 +66,8 @@ pub const Item = struct {
     /// Where the result takes the parts from
     content: Side = .own,
     attributes: Side = .own,
+    /// Parts that both sides changed to the same
+    alike: Parts = .{},
     clash: std.EnumSet(Reason) = .empty,
 
     /// What the folder held in the first state, and what it holds in the result
@@ -98,6 +100,11 @@ pub const Item = struct {
         return !self.placeIn(side.state()).?.eql(self.base.?);
     }
 
+    fn isTouchedBy(self: *const Item, side: Side) bool {
+        const parts = if (side == .own) self.own_changed else self.their_changed;
+        return parts.content or parts.attributes or (self.base != null and self.isMovedBy(side));
+    }
+
     /// Whether the result has it where one side has it.
     pub fn isWhere(self: *const Item, side: Side) bool {
         const before = self.placeIn(side.state()) orelse return false;
@@ -113,12 +120,16 @@ pub const Item = struct {
         return if (one != null and two != null and one.?.eql(two.?)) other else self;
     }
 
-    /// Whether the result has another content or other attributes than one side. The parts
-    /// that both sides changed count as different, also when they hold the same.
+    fn isAsIn(self: *const Item, side: Side) bool {
+        const parts = self.differsFrom(side);
+        return self.isWhere(side) and !parts.content and !parts.attributes;
+    }
+
+    /// Whether the result has another content or other attributes than one side.
     pub fn differsFrom(self: *const Item, side: Side) Parts {
         return .{
-            .content = self.kind != .folder and self.content != side and (self.own_changed.content or self.their_changed.content),
-            .attributes = self.attributes != side and (self.own_changed.attributes or self.their_changed.attributes),
+            .content = self.kind != .folder and self.content != side and !self.alike.content and (self.own_changed.content or self.their_changed.content),
+            .attributes = self.attributes != side and !self.alike.attributes and (self.own_changed.attributes or self.their_changed.attributes),
         };
     }
 };
@@ -232,20 +243,26 @@ pub const Merge = struct {
         try self.decideParts(item);
     }
 
+    /// Take the content and the attributes from the side that changed them.
     fn decideParts(self: *Merge, item: *Item) Error!void {
-        if (item.their_changed.content and item.kind != .folder) {
-            if (!item.own_changed.content or try self.isSame(item, .base, .own, sys.sameContent)) {
-                item.content = .their;
-            } else if (!try self.isSame(item, .own, .their, sys.sameContent) and !try self.isSame(item, .base, .their, sys.sameContent)) {
-                item.clash.insert(.content);
-            }
-        }
-        if (item.their_changed.attributes) {
-            if (!item.own_changed.attributes or try self.isSame(item, .base, .own, sys.sameAttributes)) {
-                item.attributes = .their;
-            } else if (!try self.isSame(item, .own, .their, sys.sameAttributes) and !try self.isSame(item, .base, .their, sys.sameAttributes)) {
-                item.clash.insert(.attributes);
-            }
+        // The lists also name a file that was written again as it was. Where only one side did
+        // something, that makes no difference.
+        const look = item.isTouchedBy(.own) and item.isTouchedBy(.their);
+        if (item.kind != .folder) try self.decidePart(item, "content", sys.sameContent, look);
+        try self.decidePart(item, "attributes", sys.sameAttributes, look);
+    }
+
+    fn decidePart(self: *Merge, item: *Item, comptime part: []const u8, compare: @TypeOf(sys.sameContent), look: bool) Error!void {
+        const own, const their = .{ &@field(item.own_changed, part), &@field(item.their_changed, part) };
+        if (look and own.*) own.* = !try self.isSame(item, .base, .own, compare);
+        if (look and their.*) their.* = !try self.isSame(item, .base, .their, compare);
+        if (!their.*) return;
+        if (!own.*) {
+            @field(item, part) = .their;
+        } else if (try self.isSame(item, .own, .their, compare)) {
+            @field(item.alike, part) = true;
+        } else {
+            item.clash.insert(@field(Reason, part));
         }
     }
 
@@ -255,7 +272,6 @@ pub const Merge = struct {
         return changed.content and !try self.isSame(item, .base, if (side == .own) .own else .their, sys.sameContent);
     }
 
-    /// The lists also name a file that was written again as it was, so look before a clash.
     fn isSame(self: *Merge, item: *Item, a: State, b: State, compare: @TypeOf(sys.sameContent)) Error!bool {
         const one = try self.open(item, a) orelse return false;
         defer one.close();
@@ -398,12 +414,23 @@ pub const Merge = struct {
 
     // --- what came out ---
 
+    /// Whether the result holds something that neither side has: a clash, or a file with one
+    /// part from each side. Somebody should test that before others work with it.
+    pub fn isMixed(self: *const Merge) bool {
+        if (self.revived or self.joined) return true;
+        for (self.items.items) |item| {
+            if (!item.clash.eql(.empty)) return true;
+            if (item.result != null and !item.isAsIn(.own) and !item.isAsIn(.their)) return true;
+        }
+        return false;
+    }
+
     /// Make the state of one side the result, whatever the other one did.
     pub fn takeAll(self: *Merge, side: Side) void {
         for (self.items.items) |item| {
             if (item.inFiles(side) == item) item.same_as = null;
             item.result = item.placeIn(side.state());
-            item.content, item.attributes = .{ side, side };
+            item.content, item.attributes, item.alike = .{ side, side, .{} };
         }
     }
 
@@ -505,7 +532,7 @@ pub const Clash = struct {
 
 const Change = changes.Change;
 
-const Expected = struct { clash: []const Clash = &.{}, revived: bool = false };
+const Expected = struct { clash: []const Clash = &.{}, revived: bool = false, mixed: bool = false };
 
 /// Without files, everything that both sides changed counts as different.
 fn expectMerge(own: []const Change, their: []const Change, result: []const [2][]const u8, expected: Expected) !void {
@@ -517,6 +544,7 @@ fn expectMerge(own: []const Change, their: []const Change, result: []const [2][]
     var merge: Merge = try .init(arena, std.testing.allocator, &ours, &theirs, .{});
     try std.testing.expectEqualDeep(expected.clash, try merge.clashes());
     try std.testing.expectEqual(expected.revived, merge.revived);
+    try std.testing.expectEqual(expected.mixed or expected.revived or expected.clash.len > 0, merge.isMixed());
     for (result) |pair| {
         const from, const to = pair;
         const item = for (merge.items.items) |item| {
@@ -551,6 +579,13 @@ test "each part comes from the side that changed it" {
         &.{ .{ .path = "src/b", .change = .moved, .was = "src/a" }, .{ .path = "new", .change = .added } },
         &.{ .{ .path = ".", .change = .changed, .kind = .folder, .attributes = true }, .{ .path = "source", .change = .moved, .was = "src", .kind = .folder }, .{ .path = "source/a", .change = .changed, .was = "src/a", .content = true }, .{ .path = "old", .change = .deleted } },
         &.{ .{ "src", "source" }, .{ "src/a", "source/b" }, .{ "new", "new" }, .{ "old", "gone" } },
+        // `source/b` has its name from one side and its content from the other
+        .{ .mixed = true },
+    );
+    try expectMerge(
+        &.{ .{ .path = "a", .change = .changed, .content = true }, .{ .path = "new", .change = .added } },
+        &.{ .{ .path = "docs", .change = .moved, .was = "doc", .kind = .folder }, .{ .path = "docs/b", .change = .changed, .was = "doc/b", .content = true }, .{ .path = "old", .change = .deleted } },
+        &.{ .{ "a", "a" }, .{ "new", "new" }, .{ "doc/b", "docs/b" } },
         .{},
     );
 }
@@ -591,7 +626,7 @@ test "both sides make the same folder" {
 test "a folder goes into the one that has its name" {
     const renamed: []const Change = &.{.{ .path = "lib", .change = .moved, .was = "utils", .kind = .folder }};
     const made: []const Change = &.{ .{ .path = "lib", .change = .added, .kind = .folder }, .{ .path = "lib/new", .change = .added }, .{ .path = "lib/b", .change = .moved, .was = "b" } };
-    try expectMerge(renamed, made, &.{ .{ "utils", "lib" }, .{ "lib/new", "lib/new" }, .{ "b", "lib/b" } }, .{});
+    try expectMerge(renamed, made, &.{ .{ "utils", "lib" }, .{ "lib/new", "lib/new" }, .{ "b", "lib/b" } }, .{ .mixed = true });
     // One side renames the folder and the other makes a new one instead. As above, the
     // attributes cannot be compared here.
     const instead: []const Change = &.{ .{ .path = "lib", .change = .added, .kind = .folder }, .{ .path = "lib/new", .change = .added }, .{ .path = "utils", .change = .deleted, .kind = .folder }, .{ .path = "utils/a", .change = .deleted } };
