@@ -1,6 +1,7 @@
 """What is left of a rebase or a merge after a crash, a power loss or on a full disk."""
 
 import contextlib
+import hashlib
 import os
 import random
 import shutil
@@ -17,7 +18,7 @@ from typing import Any
 import pytest
 
 from .daemon import AGENT, REAL_ROOT, Daemon, Disk, Refused, Sandbox, refused
-from .work import IMMUTABLE, File, look, set_flag, write
+from .work import IMMUTABLE, File, lines, look, set_flag, write
 
 if not REAL_ROOT:
     pytest.skip("the daemon needs real root", allow_module_level=True)
@@ -40,6 +41,7 @@ class Story:
         daemon.call("create", uid=AGENT, gid=AGENT, build=["web/dist"])
         self.main = daemon.view()
         write(self.main, {f"{folder}/{n}": "0" for folder in ("web", "docs") for n in range(40)})
+        write(self.main, {"shared": lines()})
         self.child = daemon.branch("child")
         self.folder, self.round = "web", 0
         self.random = random.Random(3)
@@ -64,12 +66,14 @@ class Story:
         return text
 
     def go_on(self) -> None:
-        """Change files on both sides, one of them in both."""
+        """Change files on both sides, and two of them in both."""
         text = self.change_many(self.main)
-        write(self.main, {"both": text})
+        write(self.main, {"both": text, "shared": lines(l3=text)})
         self.target = self.daemon.call("checkpoint", view="main")["checkpoint"]
         own = {"both": f"own {text}", "own": text}
-        write(self.child, own)
+        # It has what the last rebase took in
+        old = (self.child / "shared").read_text().splitlines()[2]
+        write(self.child, own | {"shared": lines(l3=old, l15=f"own {text}")})
         if (self.child / "web/dist").exists():
             (self.child / "web/dist/out").write_text("built")
 
@@ -78,6 +82,9 @@ class Story:
         self.after = files(self.daemon.saved(self.target)) | {
             name: file for name, file in self.before.items() if name in own
         }
+        merged = lines(l3=text, l15=f"own {text}").encode()
+        kind, _, attributes = self.before["shared"]
+        self.after["shared"] = (kind, hashlib.sha256(merged).hexdigest(), attributes)
 
     def state(self) -> dict[str, str]:
         return next(view for view in self.daemon.call("views") if view["view"] == "child")
@@ -400,3 +407,25 @@ def test_checkpoints_that_get_their_numbers_later(daemon: Daemon) -> None:
         assert (daemon.saved(each) / "a").read_text() == text
     compared = daemon.call("diff", view="child")
     assert compared["start"] == "main@2" and [each["path"] for each in compared["own"]] == ["b"]
+
+
+def test_rules_cut_off(daemon: Daemon) -> None:
+    """A workspace has its old rules or the new ones."""
+    daemon.call("create")
+    moments, start = random.Random(5), time.monotonic()
+    old = daemon.call("rules", rules=[])
+    usual = time.monotonic() - start
+    ends = Counter[bool]()
+    for number in range(40):
+        new = [{"path": f"{number}", "run": ["true"], "seconds": 5}]
+        with ThreadPoolExecutor(1) as pool:
+            job = pool.submit(daemon.call, "rules", rules=new)
+            time.sleep(moments.uniform(0, usual * 1.2))
+            daemon.stop(signal.SIGKILL)
+        daemon.start()
+        assert daemon.leftovers() == []
+        found = daemon.call("rules")
+        assert found == new or (found == old and job.exception() is not None)
+        ends[found == new] += 1
+        old = found
+    assert min(ends[True], ends[False]) > 0, ends
