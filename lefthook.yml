@@ -1,0 +1,24 @@
+# Format and lint staged files. Installed by `make setup`, run inside `nix develop`.
+pre-commit:
+  parallel: true
+  jobs:
+    - name: zig
+      glob: "*.zig"
+      run: zig fmt {staged_files}
+      stage_fixed: true
+    - name: python
+      root: bench/
+      glob: "*.py"
+      run: uv run ruff format {staged_files} && uv run ruff check --fix {staged_files} && uv run ty check --error-on-warning
+      stage_fixed: true
+    - name: shell
+      glob: "*.sh"
+      run: shfmt -i 2 -w {staged_files} && shellcheck {staged_files}
+      stage_fixed: true
+    - name: nix
+      glob: "*.nix"
+      run: nixfmt {staged_files}
+      stage_fixed: true
+    - name: docs
+      glob: "*.md"
+      run: agentdoc check

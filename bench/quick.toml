@@ -1,0 +1,36 @@
+# Small version of bench.toml: shows that every workload runs, the numbers mean little.
+
+candidates = ["plain-copy", "overlay-trim", "overlay-split", "snapshots"]
+workloads = ["build", "data", "io", "small-files", "memory", "history"]
+agents = 4
+repeats = 1
+
+[build]
+projects = ["rust", "web"]
+checkpoints = 3
+
+[data]
+steps = 3
+tables = 4
+table_rows = 20_000
+sheets = 2
+sheet_rows = 500
+database_rows = 20_000
+images = 4
+
+[io]
+seconds = 2
+file_mb = 32
+block_kb = 16
+read_percent = 70
+fsync_every = 32
+
+[small-files]
+files = 500
+bytes = 4_096
+
+[memory]
+project = "web"
+
+[history]
+checkpoints = 50

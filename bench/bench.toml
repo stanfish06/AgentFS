@@ -1,0 +1,36 @@
+# Options of the benchmark. bench/quick.toml is a small version for a trial run.
+
+candidates = ["plain-copy", "overlay-trim", "overlay-split", "snapshots"]
+workloads = ["build", "data", "io", "small-files", "memory", "history"]
+agents = 8   # agents working at the same time
+repeats = 3  # the report shows the median
+
+[build]
+projects = ["rust", "web"]
+checkpoints = 10 # per agent, taken after the build with a full build folder
+
+[data]
+steps = 20       # tool calls per agent, each followed by a checkpoint
+tables = 24      # CSV files
+table_rows = 100_000
+sheets = 8       # XLSX files
+sheet_rows = 2_000
+database_rows = 300_000
+images = 24      # already compressed files of 1 MB
+
+[io]
+seconds = 10
+file_mb = 256     # per agent
+block_kb = 16
+read_percent = 70
+fsync_every = 32  # writes between two fsync calls
+
+[small-files]
+files = 5_000 # per agent
+bytes = 4_096
+
+[memory]
+project = "web"
+
+[history]
+checkpoints = 1_000

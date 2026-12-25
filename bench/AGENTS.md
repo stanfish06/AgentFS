@@ -1,0 +1,19 @@
+# bench
+
+Compares ways to branch and checkpoint a workspace on btrfs, and checks the behaviour the design rests on. Read `docs/testing.md` (Benchmark, Environment, Rules) and records D8 to D10 in `docs/design.md`.
+
+## Layout
+
+- `bench/bench.toml`, `bench/quick.toml`: the options of a run.
+- `bench/driver.zig`, `bench/small_files.zig`: the program that makes the timed kernel calls and the small file load.
+- `bench/src/agentfs_bench/candidates.py`: the mechanisms behind one interface.
+- `bench/src/agentfs_bench/sources.py`: the workspaces a run starts from and what agents do in them.
+- `bench/src/agentfs_bench/workloads.py`: the measurements.
+- `bench/tests/test_candidates.py`: the checks and the known limits of each candidate.
+
+## Rules
+
+- Time a kernel operation inside `bench/driver.zig`, not around the start of a process.
+- Every candidate runs the same workload code. A difference belongs in `candidates.py`.
+- Build a project only through `Workspace.run`, which shows each view at the same path. Build output is not reusable at another path.
+- A change to a candidate needs `make checks-vm` (D8, D9, D10).

@@ -1,0 +1,57 @@
+# Testing
+
+The testing standard for every module. Commands are `Makefile` targets run from the repo root inside `nix develop`.
+
+## Workflow
+
+```mermaid
+flowchart LR
+    commit["git commit"] -->|"pre-commit hook"| staged["format and lint staged files"]
+    staged --> check["make check: docs, format, lint, types, unit tests"]
+    check --> flow{"touches src or a candidate?"}
+    flow -->|"yes"| vm["make checks-vm"]
+    flow -->|"no"| done["share the change"]
+    vm --> done
+```
+
+## Layers
+
+| Layer | Tool | Covers | Command |
+| --- | --- | --- | --- |
+| Docs | agentdoc | Links, cited sections, decision IDs, route budget | `make docs` |
+| Lint | zig fmt, ruff, ty, shellcheck, shfmt, nixfmt | Format, lint and types | `make lint` |
+| Unit | zig test | Struct layouts and request numbers against the kernel headers, path handling | `make test` |
+| Checks | pytest on real btrfs | The behaviour D8 to D10 rest on | `make checks-vm` or `make checks` |
+| Benchmark | fio, real builds, `bench/small_files.zig` | Speed, memory and disk use of the candidates | `make bench` |
+
+## End-to-end flows
+
+| Flow | Passes when |
+| --- | --- |
+| Branch | A child has the parent's files and build output, and neither sees the other's later changes |
+| Checkpoint and restore | After random changes, every restored state equals the folder as it was |
+| Checkpoint under writers | Every write that returned before the pause is in the checkpoint, in order |
+| Shared view | Eight processes lock, append and rename in one view without losing a line |
+| Change list | `btrfs send` names exactly the changed, deleted and renamed paths |
+
+## Environment
+
+`make checks-vm` starts a throwaway VM with a blank btrfs disk. It needs KVM and no root. It runs the checks twice, as an ordinary user and as root.
+
+`make checks` and `make bench` run on this machine and need the volume. `make volume` creates it as an image file in `.volume/` and asks for the sudo password to mount it. After a reboot, run it again.
+
+## Benchmark
+
+`make fetch` downloads ripgrep and the packages of a small React app into `bench/.cache/`. `make bench` runs `bench/bench.toml`, and `make bench-quick` a small version. Each run writes `report.md`, every single value, its options and a log to a folder in `bench/results/`.
+
+`make bench-vm` runs the small version in the VM, and `make bench-vm CONFIG=bench.toml` the full one, which takes about 25 minutes.
+
+Compare candidates within one run only. An image file on another file system is slower than a partition, and a VM is slower again.
+
+## Rules
+
+- A bug fix comes with a test that fails before the fix.
+- Assertions state what a requirement or a program relies on. A test that copies the current output proves nothing.
+- A candidate that cannot do something is listed in `KNOWN_LIMITS` with the reason. These entries are strict: the checks fail when a kernel changes the behaviour.
+- A flaky test gets fixed or removed in the change that finds it; retries stay at 0.
+- A benchmark number in the docs names the run conditions.

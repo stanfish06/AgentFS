@@ -1,0 +1,16 @@
+{
+  "name": "AgentFS",
+  "langs": [
+    "en"
+  ],
+  "modules": [
+    {
+      "path": "src",
+      "stack": "Zig"
+    },
+    {
+      "path": "bench",
+      "stack": "Python and Zig"
+    }
+  ]
+}

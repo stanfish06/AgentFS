@@ -1,0 +1,24 @@
+# Volume image and mount point
+/.volume/
+# Test VM disks and logs
+/.vm/
+
+# Zig
+.zig-cache/
+zig-out/
+
+# Python
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+
+# Benchmark downloads and runs
+/bench/.cache/
+/bench/results/
+node_modules/
+
+EVIDENCE.md
+result
+result-*
+.direnv/

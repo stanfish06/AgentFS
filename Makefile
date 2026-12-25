@@ -1,0 +1,82 @@
+# Task entry point. `make help` lists targets. Run inside `nix develop`.
+SHELL := bash
+.SHELLFLAGS := -eu -o pipefail -c
+.DEFAULT_GOAL := help
+
+export AGENTFS_VOLUME ?= $(CURDIR)/.volume/mnt
+# Mounts need root or a user namespace of their own
+NAMESPACE := unshare --mount $(if $(filter 0,$(shell id -u)),,--user --map-root-user)
+PYTHON := $(CURDIR)/bench/.venv/bin/python
+
+.PHONY: help setup build docs fmt lint test check volume volume-down volume-status volume-remove \
+	fetch checks checks-vm bench bench-quick bench-vm
+
+help: ## List targets
+	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+
+setup: ## Install the Python environment and the git hooks
+	cd bench && uv sync
+	lefthook install
+
+build: ## Build the Zig code
+	zig build -Doptimize=ReleaseSafe
+
+docs: ## Check doc structure, links and decision references
+	agentdoc check --walk
+
+fmt: ## Format every file
+	zig fmt build.zig src bench/*.zig
+	cd bench && uv run ruff format . && uv run ruff check --fix .
+	shfmt -i 2 -w scripts
+	nixfmt flake.nix nix/*.nix
+
+lint: ## Check format, lint and types
+	zig fmt --check build.zig src bench/*.zig
+	cd bench && uv run ruff format --check . && uv run ruff check . && uv run ty check --error-on-warning
+	shfmt -i 2 -d scripts
+	shellcheck scripts/*.sh
+	nixfmt --check flake.nix nix/*.nix
+
+test: build ## Run the Zig unit tests
+	zig build test --summary all
+
+check: docs lint test ## Docs, format, lint, types and unit tests
+
+volume: ## Create and mount the btrfs volume (asks for your sudo password)
+	scripts/volume.sh up
+
+volume-down: ## Unmount the volume and keep its image
+	scripts/volume.sh down
+
+volume-status: ## Show the volume and the size of its image
+	scripts/volume.sh status
+
+volume-remove: ## Delete the volume image, after a prompt
+	scripts/volume.sh remove
+
+checks: build ## Run the correctness checks on the mounted volume
+	@mountpoint -q $(AGENTFS_VOLUME) || { echo "no volume at $(AGENTFS_VOLUME); run 'make volume'"; exit 1; }
+	cd bench && $(NAMESPACE) $(PYTHON) -m pytest $(ARGS)
+
+checks-vm: build ## Run the correctness checks in the test VM, as a user and as root
+	scripts/vm.sh 'cd bench && unshare --user --map-root-user --mount .venv/bin/python -m pytest $(ARGS)'
+	VM_USER=root scripts/vm.sh 'cd bench && unshare --mount .venv/bin/python -m pytest $(ARGS)'
+
+fetch: ## Download the projects the build workload uses
+	scripts/fetch.sh
+
+# A cgroup of its own lets the memory workload count only its own page cache
+RUN_BENCH = systemd-run --user --scope --quiet --property=MemoryAccounting=yes $(NAMESPACE) \
+	$(PYTHON) -m agentfs_bench $(ARGS)
+
+bench: build fetch ## Run the full benchmark on the mounted volume
+	@mountpoint -q $(AGENTFS_VOLUME) || { echo "no volume at $(AGENTFS_VOLUME); run 'make volume'"; exit 1; }
+	cd bench && $(RUN_BENCH) --config bench.toml
+
+bench-quick: build fetch ## Run a small version of the benchmark on the mounted volume
+	@mountpoint -q $(AGENTFS_VOLUME) || { echo "no volume at $(AGENTFS_VOLUME); run 'make volume'"; exit 1; }
+	cd bench && $(RUN_BENCH) --config quick.toml
+
+bench-vm: build fetch ## Run a small version of the benchmark in the test VM
+	VM_TIMEOUT=60m scripts/vm.sh 'cd bench && PYTHONPATH=src unshare --user --map-root-user --mount \
+		.venv/bin/python -m agentfs_bench --config $(or $(CONFIG),quick.toml)'
