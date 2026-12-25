@@ -18,45 +18,22 @@ from pathlib import Path
 
 import pytest
 
-from .daemon import AGENT, AGENTFS, Daemon, Refused, Sandbox
+from .daemon import (
+    AGENT,
+    AGENTFS,
+    REAL_ROOT,
+    SUBVOLUME_ROOT,
+    Daemon,
+    Refused,
+    Sandbox,
+    refused,
+)
 
-if Path("/proc/self/uid_map").read_text().split() != ["0", "0", "4294967295"] or os.getuid() != 0:
+if not REAL_ROOT:
     pytest.skip("the daemon needs real root", allow_module_level=True)
 
 Tree = dict[str, bytes]
-SUBVOLUME_ROOT = 256
 FICLONE = 0x40049409
-
-
-@pytest.fixture
-def daemon(volume: Path) -> Iterator[Daemon]:
-    made = Daemon(volume)
-    made.start()
-    yield made
-    assert made.stop() == 0
-    log = made.log.read_text()
-    assert "panic" not in log and "cannot" not in log, log
-    delete_subvolumes(made.store)
-
-
-@pytest.fixture
-def sandbox() -> Iterator[Callable[[str], Sandbox]]:
-    made: list[Sandbox] = []
-
-    def create(name: str) -> Sandbox:
-        made.append(Sandbox(name))
-        return made[-1]
-
-    yield create
-    for each in made:
-        each.close()
-
-
-def delete_subvolumes(folder: Path) -> None:
-    """Delete every subvolume below a folder, innermost first."""
-    for here, _, _ in os.walk(folder, topdown=False):
-        if Path(here).stat().st_ino == SUBVOLUME_ROOT:
-            subprocess.run(["btrfs", "-q", "subvolume", "delete", here], check=True)
 
 
 def read_tree(folder: Path) -> Tree:
@@ -69,12 +46,6 @@ def read_tree(folder: Path) -> Tree:
             path = Path(here) / name
             found[str(path.relative_to(folder))] = path.read_bytes()
     return found
-
-
-def refused(call: Callable[[], object]) -> str:
-    with pytest.raises(Refused) as caught:
-        call()
-    return str(caught.value)
 
 
 # --- views and checkpoints ---

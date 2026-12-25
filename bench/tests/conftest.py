@@ -2,13 +2,15 @@
 
 import os
 import shutil
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 
 from agentfs_bench import driver
 from agentfs_bench.candidates import CANDIDATES, Candidate
+
+from .daemon import Daemon, Sandbox, delete_subvolumes
 
 BUILD_DIRS = ("node_modules", "target")
 
@@ -47,3 +49,27 @@ def candidate(request: pytest.FixtureRequest, volume: Path, source: Path) -> Ite
     made.load(source)
     yield made
     made.close()
+
+
+@pytest.fixture
+def daemon(volume: Path) -> Iterator[Daemon]:
+    made = Daemon(volume)
+    made.start()
+    yield made
+    assert made.stop() == 0
+    log = made.log.read_text()
+    assert "panic" not in log and "cannot" not in log, log
+    delete_subvolumes(made.store)
+
+
+@pytest.fixture
+def sandbox() -> Iterator[Callable[[str], Sandbox]]:
+    made: list[Sandbox] = []
+
+    def create(name: str) -> Sandbox:
+        made.append(Sandbox(name))
+        return made[-1]
+
+    yield create
+    for each in made:
+        each.close()

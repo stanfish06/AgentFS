@@ -7,14 +7,21 @@ import socket
 import subprocess
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+REAL_ROOT = os.getuid() == 0 and (
+    Path("/proc/self/uid_map").read_text().split() == ["0", "0", "4294967295"]
+)
 AGENTFS = Path(__file__).parents[2] / "zig-out/bin/agentfs"
 CGROUPS = Path("/sys/fs/cgroup")
 # Agents run as an ordinary user
 AGENT = 1000
+# Inode number of the top folder of a subvolume
+SUBVOLUME_ROOT = 256
 
 
 class Refused(Exception):
@@ -23,6 +30,20 @@ class Refused(Exception):
     def __init__(self, answer: dict[str, Any]) -> None:
         super().__init__(answer["error"])
         self.folders: list[str] = answer.get("folders", [])
+
+
+def refused(call: Callable[[], object]) -> str:
+    """The error that a request has to end with."""
+    with pytest.raises(Refused) as caught:
+        call()
+    return str(caught.value)
+
+
+def delete_subvolumes(folder: Path) -> None:
+    """Delete every subvolume below a folder, innermost first."""
+    for here, _, _ in os.walk(folder, topdown=False):
+        if Path(here).stat().st_ino == SUBVOLUME_ROOT:
+            subprocess.run(["btrfs", "-q", "subvolume", "delete", here], check=True)
 
 
 class Daemon:
