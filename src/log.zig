@@ -19,6 +19,8 @@ pub const Counts = struct { added: usize = 0, changed: usize = 0, moved: usize =
 pub const Header = struct {
     /// State that the changes start from. Null for the first one of a workspace.
     from: ?[]const u8 = null,
+    /// Checkpoint of the parent that the view was made from
+    base: ?[]const u8 = null,
     created_ms: u64,
     op: Op,
     /// Who did it, as the application names them

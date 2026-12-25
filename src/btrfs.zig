@@ -44,8 +44,13 @@ const SubvolInfoArgs = extern struct {
     name: [256]u8 = @splat(0),
     parent_id: u64 = 0,
     dirid: u64 = 0,
-    rest: [28]u64 = undefined,
+    generation: u64 = 0,
+    flags: u64 = 0,
+    uuid: Uuid = undefined,
+    parent_uuid: Uuid = undefined,
+    rest: [22]u64 = undefined,
 };
+pub const Uuid = [16]u8;
 
 /// struct btrfs_ioctl_send_args
 const SendArgs = extern struct {
@@ -171,6 +176,15 @@ pub fn treeOf(fd: linux.fd_t) sys.Error!u64 {
     var args: InoLookupArgs = .{ .objectid = root_inode };
     try call(fd, ino_lookup, &args);
     return args.treeid;
+}
+
+/// The UUID of a subvolume, and that of the one it is a snapshot of. Zeros when it is none.
+pub const Origin = struct { uuid: Uuid, source: Uuid };
+
+pub fn originOf(subvolume: linux.fd_t) sys.Error!Origin {
+    var info: SubvolInfoArgs = .{};
+    try call(subvolume, get_subvol_info, &info);
+    return .{ .uuid = info.uuid, .source = info.parent_uuid };
 }
 
 /// Write to `pipe` the steps that turn the subvolume with the ID `old` into `new`, without
@@ -315,7 +329,7 @@ test "layouts and request numbers match linux/btrfs.h" {
     try std.testing.expectEqual(@offsetOf(c.struct_btrfs_ioctl_vol_args_v2, "flags"), @offsetOf(VolArgsV2, "flags"));
     try std.testing.expectEqual(@as(u64, @intCast(c.BTRFS_SUBVOL_RDONLY)), readonly_flag);
     try std.testing.expectEqual(@sizeOf(c.struct_btrfs_ioctl_get_subvol_info_args), @sizeOf(SubvolInfoArgs));
-    inline for (.{ "name", "parent_id", "dirid" }) |field| {
+    inline for (.{ "name", "parent_id", "dirid", "uuid", "parent_uuid" }) |field| {
         try std.testing.expectEqual(@offsetOf(c.struct_btrfs_ioctl_get_subvol_info_args, field), @offsetOf(SubvolInfoArgs, field));
     }
     try std.testing.expectEqual(28, @sizeOf(Handle));

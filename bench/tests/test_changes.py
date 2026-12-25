@@ -155,7 +155,10 @@ def test_log_outlives_checkpoints_and_views(daemon: Daemon) -> None:
     daemon.call("forget", checkpoint="child@2")
     (child / "f3").write_text("x")
     daemon.call("discard", view="child", by="anna")
-    # The parent's checkpoint is free now, and the branch's list was made from it
+    # The parent's checkpoint is free now, and the branch's list was made from it. But the
+    # parent needs one to go on from.
+    assert refused(lambda: daemon.call("forget", checkpoint="main@1")) == "CheckpointInUse"
+    daemon.call("checkpoint", view="main")
     daemon.call("forget", checkpoint="main@1")
     log = daemon.call("log", view="child")
     assert [(each["checkpoint"], each["from"], each["forgotten"]) for each in log] == [
@@ -171,7 +174,7 @@ def test_log_outlives_checkpoints_and_views(daemon: Daemon) -> None:
     (daemon.view() / "other").write_text("x")
     daemon.call("branch", **{"from": "main"}, view="child")
     daemon.call("checkpoint", view="child")
-    assert daemon.call("log", view="child", last=1)[0]["from"] == "main@2"
+    assert daemon.call("log", view="child", last=1)[0]["from"] == "main@3"
     assert summary(daemon, "child@5") == {}
 
 
@@ -247,7 +250,12 @@ def test_view_from_before_there_was_a_log(daemon: Daemon) -> None:
         daemon.call("checkpoint", view=view)
         (daemon.view(view) / "newer").write_text("x")
         daemon.call("checkpoint", view=view)
-    assert [each["from"] for each in daemon.call("log", view="main")][2:] == [None, "main@3"]
+    assert [each["from"] for each in daemon.call("log", view="main")] == [
+        None,
+        "main@1",
+        "main@2",
+        "main@3",
+    ]
     assert [each["from"] for each in daemon.call("log", view="child")] == ["main@2", "child@1"]
     assert summary(daemon, "main@4") == summary(daemon, "child@2") == {"newer": "added"}
     assert summary(daemon, "child@1") == {"new": "added"}

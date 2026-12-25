@@ -63,7 +63,7 @@ A request is one line of JSON on a Unix socket, and so is its answer: `{"ok":tru
 | `branch` | `workspace`, `from`, `view`, `by` | Opens a new view with the state and build output of `from` |
 | `restore` | `workspace`, `checkpoint`, `view` | Opens a new view with a saved state |
 | `discard` | `workspace`, `view`, `by`, `force` | Takes a last checkpoint, then deletes the view. With `force` also when no checkpoint can hold it |
-| `forget` | `workspace`, `checkpoint` | Deletes a checkpoint for good |
+| `forget` | `workspace`, `checkpoint` | Deletes a checkpoint for good, unless a view goes back to it or it is the last one of a view without a parent |
 
 `by` is the person or agent behind the request, as the application names them.
 

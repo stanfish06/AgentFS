@@ -111,9 +111,11 @@ def test_forget(daemon: Daemon) -> None:
         refused(lambda: daemon.call("restore", checkpoint=first, view="x")) == "UnknownCheckpoint"
     )
     daemon.call("discard", view="child")
-    daemon.call("forget", checkpoint=base)
-    assert daemon.call("checkpoints", view="main") == []
+    # A view without a parent keeps one checkpoint that the next one goes on from
+    assert refused(lambda: daemon.call("forget", checkpoint=base)) == "CheckpointInUse"
     assert daemon.call("checkpoint", view="main")["checkpoint"] == "main@3"
+    daemon.call("forget", checkpoint=base)
+    assert [each["checkpoint"] for each in daemon.call("checkpoints", view="main")] == ["main@3"]
 
 
 # --- build folders ---
@@ -372,9 +374,10 @@ def test_answers_survive_a_power_loss(disk: Disk) -> None:
     lose_power(daemon)
     assert {view["view"] for view in daemon.call("views")} == {"main", "old"}
     daemon.call("discard", view="old")
+    daemon.call("checkpoint", view="main")
     daemon.call("forget", checkpoint="main@1")
     lose_power(daemon)
-    assert daemon.call("checkpoints", view="main") == []
+    assert [each["checkpoint"] for each in daemon.call("checkpoints", view="main")] == ["main@2"]
     assert daemon.stop() == 0
 
 
