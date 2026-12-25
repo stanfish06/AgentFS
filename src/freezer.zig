@@ -82,6 +82,32 @@ pub const Freezer = struct {
         return pause;
     }
 
+    /// Thaw what a daemon that died left frozen.
+    pub fn recover(self: *Freezer, arena: Allocator, history: linux.fd_t) Error!void {
+        const frozen = try readList(arena, history, frozen_attribute);
+        if (frozen.len == 0) return;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (frozen) |cgroup| {
+            if (self.held.getPtr(cgroup)) |held| {
+                // Another view that shares it is being saved now, and thaws it after that
+                held.ours = true;
+                continue;
+            }
+            const control = openControl(cgroup) catch |err| if (isGone(err)) continue else return err;
+            defer sys.close(control);
+            try setFrozen(control, false);
+            std.log.info("thawed {s}", .{cgroup});
+        }
+        try sys.setAttribute(history, frozen_attribute, "");
+    }
+
+    fn drop(self: *Freezer, cgroup: []const u8) void {
+        const removed = self.held.fetchRemove(cgroup).?;
+        sys.close(removed.value.control);
+        self.gpa.free(removed.key);
+    }
+
     fn release(self: *Freezer, pause: *Pause) u64 {
         var thawed = true;
         {
@@ -97,9 +123,7 @@ pub const Freezer = struct {
                     thawed = false;
                     continue;
                 };
-                sys.close(held.control);
-                const removed = self.held.fetchRemove(cgroup).?;
-                self.gpa.free(removed.key);
+                self.drop(cgroup);
             }
         }
         const paused = if (pause.started == 0) 0 else sys.now() - pause.started;
@@ -123,19 +147,6 @@ pub const Pause = struct {
         return if (self.cgroups.len > 0) self.freezer.release(self) else 0;
     }
 };
-
-/// Thaw what a daemon that died had frozen. Call before serving requests.
-pub fn recover(arena: Allocator, history: linux.fd_t) Error!void {
-    const frozen = try readList(arena, history, frozen_attribute);
-    if (frozen.len == 0) return;
-    for (frozen) |cgroup| {
-        const control = openControl(cgroup) catch |err| if (isGone(err)) continue else return err;
-        defer sys.close(control);
-        try setFrozen(control, false);
-        std.log.info("thawed {s} after a crash", .{cgroup});
-    }
-    try sys.setAttribute(history, frozen_attribute, "");
-}
 
 pub fn readSandboxes(arena: Allocator, history: linux.fd_t) Error![][:0]const u8 {
     return readList(arena, history, sandboxes_attribute);

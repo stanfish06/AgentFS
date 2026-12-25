@@ -285,7 +285,7 @@ pub const Store = struct {
         const exclusive_nonblocking = 2 | 4;
         if (linux.errno(linux.flock(lock, exclusive_nonblocking)) == .AGAIN) return error.Busy;
         sys.makeDir(fd, "workspaces") catch |err| if (err != error.AlreadyExists) return err;
-        const store: Store = .{
+        var store: Store = .{
             .io = io,
             .root = root,
             .workspaces = try sys.openDirAt(fd, "workspaces"),
@@ -793,9 +793,9 @@ pub const Store = struct {
 
     /// Finish or undo what a crash interrupted. Runs before the first request.
     /// A workspace with a fault is logged and does not keep the others from being served.
-    fn recover(self: *const Store, arena: Allocator) Error!void {
+    fn recover(self: *Store, arena: Allocator) Error!void {
         const entries = try sys.list(arena, self.workspaces);
-        // Nothing may come before the thaw: its sandboxes stand still until then
+        // Nothing else may come before the thaw: its sandboxes stand still until then
         for ([_]enum { thaw, clean }{ .thaw, .clean }) |phase| {
             for (entries) |entry| {
                 (switch (phase) {
@@ -806,15 +806,18 @@ pub const Store = struct {
         }
     }
 
-    fn thawWorkspace(self: *const Store, arena: Allocator, name: [:0]const u8) Error!void {
+    fn thawWorkspace(self: *Store, arena: Allocator, name: [:0]const u8) Error!void {
         if (name[0] == '.') return;
         const ws = try self.openWorkspace(arena, name);
         defer ws.close();
-        for (try sys.list(arena, ws.checkpoints)) |view| {
-            const history = try sys.openDirAt(ws.checkpoints, view.name);
-            defer sys.close(history);
-            try freezer.recover(arena, history);
-        }
+        for (try sys.list(arena, ws.checkpoints)) |view| self.thawView(arena, ws, view.name) catch |err|
+            std.log.err("the sandboxes of {s}/{s} may still be paused: {t}", .{ name, view.name, err });
+    }
+
+    fn thawView(self: *Store, arena: Allocator, ws: Workspace, view: [:0]const u8) Error!void {
+        const history = try sys.openDirAt(ws.checkpoints, view);
+        defer sys.close(history);
+        try self.freezer.recover(arena, history);
     }
 
     fn cleanWorkspace(self: *const Store, arena: Allocator, name: [:0]const u8) Error!void {
