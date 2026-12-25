@@ -138,6 +138,11 @@ pub fn makeDir(parent: linux.fd_t, name: [:0]const u8) Error!void {
     _ = try check(linux.mkdirat(parent, name, 0o700));
 }
 
+/// Delete anything but a folder.
+pub fn deleteFile(parent: linux.fd_t, name: [:0]const u8) Error!void {
+    _ = try check(linux.unlinkat(parent, name, 0));
+}
+
 /// Remove an empty folder.
 pub fn removeDir(parent: linux.fd_t, name: [:0]const u8) Error!void {
     _ = try check(linux.unlinkat(parent, name, linux.AT.REMOVEDIR));
@@ -398,7 +403,7 @@ pub fn deleteFolder(parent: linux.fd_t, name: [:0]const u8) Error!void {
                 if (std.mem.eql(u8, entry, ".") or std.mem.eql(u8, entry, "..")) continue;
                 empty = false;
                 if (item.type != linux.DT.DIR) {
-                    _ = try check(linux.unlinkat(current, entry, 0));
+                    try deleteFile(current, entry);
                     continue;
                 }
                 if (removeDir(current, entry)) |_| continue else |err| if (err != error.NotEmpty) return err;

@@ -17,17 +17,22 @@ const Error = store.Error;
 const Item = merging.Item;
 const Merge = merging.Merge;
 
-/// A program that merges a file.
+/// Which program merges a file. The first rule that fits counts.
 pub const Rule = struct {
+    /// Without a slash it is about the name of a file, otherwise about its path in the view.
+    /// `*` stands for any characters and `?` for one, but not for a slash. `**` stands for
+    /// any folders.
+    path: []const u8,
     /// The program and its arguments, with the placeholders of git's merge drivers: %O, %A
     /// and %B are the common start, the version of the view and the one of its parent. %A gets
-    /// the result.
-    run: []const []const u8,
+    /// the result. Without a program, an agent or person has to merge such files.
+    run: []const []const u8 = &.{},
     seconds: u32 = 10,
 };
 
-/// For text
+/// For text that no other rule is about
 const by_lines: Rule = .{
+    .path = "*",
     .run = &.{ "git", "merge-file", "--quiet", "-L", "%X", "-L", "%S", "-L", "%Y", "%A", "%O", "%B" },
 };
 /// Text has no zero byte at the start, as for git
@@ -36,6 +41,16 @@ const text_start = 8000;
 const marker_size = "7";
 /// It goes into an attribute with what else there is to say
 const max_message = 2048;
+
+pub fn checkRules(rules: []const Rule) Error!void {
+    if (rules.len > 64) return error.InvalidRule;
+    for (rules) |rule| {
+        if (rule.path.len == 0 or rule.path.len > 512 or std.mem.endsWith(u8, rule.path, "/")) return error.InvalidRule;
+        if (rule.run.len > 64 or (rule.run.len > 0 and rule.run[0].len == 0)) return error.InvalidRule;
+        for (rule.run) |part| if (std.mem.findScalar(u8, part, 0) != null) return error.InvalidRule;
+        if (rule.seconds == 0 or rule.seconds > 60) return error.InvalidRule;
+    }
+}
 
 /// The steps of one rebase.
 pub const Steps = struct {
@@ -91,7 +106,7 @@ pub const Steps = struct {
             if (self.find(paths)) |step| {
                 item.useStep(step);
                 if (item.step != null and step.is_merged) try self.merged.append(self.arena, paths.own);
-            } else if (try ruleFor(merge, item, paths.own)) |rule| {
+            } else if (try self.ruleFor(merge, item, paths.own)) |rule| {
                 if (is_last) item.step = &too_late else try self.waiting.append(self.arena, .{ .rule = rule, .paths = paths });
             }
         }
@@ -113,10 +128,13 @@ pub const Steps = struct {
         for (try changed.list()) |change| _ = self.done.remove(change.was orelse change.path);
     }
 
-    fn ruleFor(merge: *Merge, item: *Item, path: []const u8) Error!?Rule {
+    fn ruleFor(self: *const Steps, merge: *Merge, item: *Item, path: []const u8) Error!?Rule {
         // A repository is one unit (D12)
         var parts = std.mem.splitScalar(u8, path, '/');
         while (parts.next()) |part| if (std.mem.eql(u8, part, ".git")) return null;
+        for (self.ws.merge) |rule| {
+            if (matches(rule.path, path)) return if (rule.run.len > 0) rule else null;
+        }
         for ([_]merging.State{ .base, .own, .their }) |state| {
             const file = try merge.open(item, state) orelse return null;
             defer file.close();
@@ -281,3 +299,63 @@ pub const Steps = struct {
         return if (std.unicode.utf8ValidateSlice(text)) text else try std.fmt.allocPrint(self.arena, "{f}", .{std.ascii.hexEscape(text, .lower)});
     }
 };
+
+/// Whether a rule with this pattern is about a file.
+fn matches(rule: []const u8, path: []const u8) bool {
+    const is_name = std.mem.findScalar(u8, rule, '/') == null;
+    const pattern = std.mem.trimStart(u8, rule, "/");
+    const text = if (is_name) std.fs.path.basename(path) else path;
+    var p: usize = 0;
+    var t: usize = 0;
+    // The last `*` and the last `**`, with where they are taken to end. It is enough to try
+    // other ends for these.
+    var star: ?[2]usize = null;
+    var folders: ?[2]usize = null;
+    while (true) {
+        const is_folder_start = t == 0 or text[t - 1] == '/';
+        if (is_folder_start and std.mem.startsWith(u8, pattern[p..], "**/")) {
+            p += 3;
+            star, folders = .{ null, .{ p, t } };
+        } else if (is_folder_start and std.mem.eql(u8, pattern[p..], "**")) {
+            return true;
+        } else if (p < pattern.len and pattern[p] == '*') {
+            p += 1;
+            star = .{ p, t };
+        } else if (p == pattern.len and t == text.len) {
+            return true;
+        } else if (p < pattern.len and t < text.len and (pattern[p] == text[t] or (pattern[p] == '?' and text[t] != '/'))) {
+            p += 1;
+            t += 1;
+        } else if (star != null and star.?[1] < text.len and text[star.?[1]] != '/') {
+            star.?[1] += 1;
+            p, t = star.?;
+        } else if (folders != null and std.mem.findScalarPos(u8, text, folders.?[1], '/') != null) {
+            folders.?[1] = std.mem.findScalarPos(u8, text, folders.?[1], '/').? + 1;
+            star = null;
+            p, t = folders.?;
+        } else {
+            return false;
+        }
+    }
+}
+
+test matches {
+    const cases = [_]struct { []const u8, []const []const u8, []const []const u8 }{
+        .{ "*.json", &.{ "a.json", ".json", "web/a.b.json" }, &.{ "a.jsonl", "json", "a.json/b" } },
+        .{ "uv.lock", &.{ "uv.lock", "bench/uv.lock" }, &.{ "uv.lock2", "uv_lock" } },
+        .{ "/uv.lock", &.{"uv.lock"}, &.{"bench/uv.lock"} },
+        .{ "data/*.csv", &.{"data/a.csv"}, &.{ "data/x/a.csv", "a.csv", "more/data/a.csv" } },
+        .{ "data/**", &.{ "data/a", "data/x/a" }, &.{ "data", "data2/a", "x/data/a" } },
+        .{ "**/data/*", &.{ "data/a", "x/data/a", "x/data/y/data/a" }, &.{ "data/x/a", "xdata/a" } },
+        .{ "a/**/b", &.{ "a/b", "a/x/b", "a/x/y/b" }, &.{ "ab", "a/xb", "a/b/c" } },
+        .{ "a?c", &.{ "abc", "x/a-c" }, &.{ "ac", "abbc" } },
+        .{ "a*b*c", &.{ "abc", "axbxbxc" }, &.{ "ab", "acb" } },
+        .{ "[id].tsx", &.{"app/[id].tsx"}, &.{"i.tsx"} },
+        .{ "**", &.{ "a", "a/b" }, &.{} },
+    };
+    for (cases) |case| {
+        const pattern, const yes, const no = case;
+        for (yes) |path| try std.testing.expect(matches(pattern, path));
+        for (no) |path| try std.testing.expect(!matches(pattern, path));
+    }
+}

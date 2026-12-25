@@ -54,6 +54,7 @@ A request is one line of JSON on a Unix socket, and so is its answer: `{"ok":tru
 | `op` | Fields | Does |
 | --- | --- | --- |
 | `create` | `workspace`, `uid`, `gid`, `build` | Creates a workspace with the empty view `main`. `build` lists its build folders |
+| `rules` | `workspace`, `rules` | Sets which program merges which files (D13), for example `[{"path":"*.list","run":["sort","-u","-o","%A","%A","%B"],"seconds":5}]`. Lists the rules when there are none in the request |
 | `workspaces` | | Lists workspaces |
 | `views` | `workspace` | Lists views with their folder, base checkpoint, number of conflicts and sandboxes |
 | `attach`, `detach` | `workspace`, `view`, `cgroup` | Says which processes work in a view, so a checkpoint can pause them |
@@ -137,7 +138,7 @@ sequenceDiagram
     application->>daemon: resolve
 ```
 
-A file has a place, a content and attributes. A part that one side changed is taken from that side (D18). When both changed the content, `git merge-file` tries to merge it if it is text (D13). Where that fails, or both changed the place or the attributes, the child keeps its own version and the file is a conflict. The next rebase or merge waits until each conflict is settled. Planned: programs that merge JSON, YAML and TOML by keys and CSV by rows (D13), and git for `.git` (D12). Until then the files of `.git` get no program.
+A file has a place, a content and attributes. A part that one side changed is taken from that side (D18). When both changed the content, a program tries to merge it (D13): the one that the first fitting rule of the workspace names, or `git merge-file` for text. Where that fails, or both changed the place or the attributes, the child keeps its own version and the file is a conflict. The next rebase or merge waits until each conflict is settled. Planned: programs that merge JSON, YAML and TOML by keys and CSV by rows (D13), and git for `.git` (D12). Until then the files of `.git` get no program.
 
 The sandboxes go on while the programs run. A file that changes meanwhile is merged again, at most three times in one rebase.
 
@@ -175,7 +176,7 @@ The daemon runs as root, because it freezes sandboxes, deletes nested subvolumes
 
 An agent that creates a subvolume inside a view would lose its files from every checkpoint, because btrfs leaves nested subvolumes out. The daemon refuses the checkpoint with `NestedSubvolume` instead and names up to 10 of the folders. The same happens after a build folder is renamed. Delete the folder or move its files into an ordinary one; `discard` with `force` gives them up.
 
-A merge program reads what agents wrote. It runs as the user `nobody`, without network, and sees no other process. It can write to its copies and to `/tmp`, which is empty at the start. All else is read-only. It gets 10 seconds, and all programs of one round get 120.
+A merge program reads what agents wrote. It runs as the user `nobody`, without network, and sees no other process. It can write to its copies and to `/tmp`, which is empty at the start. All else is read-only. It gets 10 seconds unless its rule says otherwise, and all programs of one round get 120.
 
 The daemon can only pause what it knows. The application has to:
 

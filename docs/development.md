@@ -67,6 +67,14 @@ agentfs log demo fix
 
 When both sides changed a text in different lines, git merges it and the answer lists it under `merged`. Other files that both changed are under `conflicts` with a folder that holds the three versions. Edit the file in the view until it is right, then run `agentfs resolve demo fix`.
 
+A rule names another program for some files. This one joins lists and sorts them:
+
+```bash
+agentfs rules demo '[{"path": "*.list", "run": ["sort", "-u", "-o", "%A", "%A", "%B"]}]'
+```
+
+`%A` is the version of the branch and gets the result, `%B` is that of the parent and `%O` the one both started from.
+
 Change something in the branch and merge it. The container sees the new file:
 
 ```bash

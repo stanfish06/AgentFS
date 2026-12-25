@@ -237,6 +237,7 @@ Context: Workspaces hold tables, sheets, documents and images as well as code.
 
 Decision: AgentFS finds the paths changed on both sides and calls a merge step for each, chosen by a rule on the path. The step gets three versions and returns a merged file or a description of the conflict. For `diff` it gets two and describes the difference. AgentFS ships steps for text by lines, JSON, YAML and TOML by keys, and CSV by rows. The application adds its own for other formats.
 
+- A rule is a path pattern and a command. The command has the placeholders of git's merge drivers, so a driver written for git works here. A rule without a command leaves the file to an agent or person.
 - The step for text is `git merge-file`. It joins changes in different lines.
 - The programs work on copies while the sandboxes go on. Their input comes from agents, so they run as `nobody`, without network and with all else read-only.
 
@@ -254,9 +255,9 @@ Consequences:
 
 ```text
 decision D13
-  at src/steps.zig "pub const Steps"
+  at src/steps.zig "pub const Rule"
   at src/runner.zig "fn isolate"
-  at bench/tests/test_steps.py "def test_lines"
+  at bench/tests/test_steps.py "def test_rules"
 ```
 
 ## D14. Folders of a live workspace can go idle

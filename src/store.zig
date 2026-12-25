@@ -2,7 +2,7 @@
 //!
 //! The folders are the only record of what exists:
 //!
-//!   workspaces/NAME/policy.json          build folders of the workspace
+//!   workspaces/NAME/policy.json          build folders of the workspace, rules for merging
 //!   workspaces/NAME/packages             package store, a subvolume
 //!   workspaces/NAME/views/VIEW           writable subvolume
 //!   workspaces/NAME/checkpoints/VIEW/N   read-only snapshot; the folder is the view's history
@@ -23,6 +23,7 @@ const conflicts = @import("conflicts.zig");
 const editing = @import("edit.zig");
 const freezer = @import("freezer.zig");
 const log = @import("log.zig");
+const steps = @import("steps.zig");
 const sys = @import("sys.zig");
 
 const Allocator = std.mem.Allocator;
@@ -34,12 +35,15 @@ const counter_attribute = "trusted.agentfs.counter";
 /// On the folder of checkpoints: number of the one to go back to while a request replaces
 /// files in the view, until that request is done. Empty otherwise.
 const writing_attribute = "trusted.agentfs.writing";
+const policy_name = "policy.json";
+const new_policy_name = ".new-policy.json";
 const max_note = 1024;
 const max_by = 256;
 
 pub const Error = freezer.Error || changes.Error || error{
     InvalidName,
     InvalidBuildPath,
+    InvalidRule,
     InvalidCheckpoint,
     NoteTooLong,
     UnknownWorkspace,
@@ -64,7 +68,7 @@ pub const Error = freezer.Error || changes.Error || error{
     CorruptMetadata,
 };
 
-const Policy = struct { build: []const [:0]const u8 };
+const Policy = struct { build: []const [:0]const u8, merge: []const steps.Rule = &.{} };
 pub const ViewFacts = struct {
     /// Checkpoint of the parent that it started from, or took in with its last rebase
     base: ?[]const u8 = null,
@@ -288,6 +292,7 @@ pub const Workspace = struct {
     log: linux.fd_t,
     conflicts: linux.fd_t,
     build: []const [:0]const u8,
+    merge: []const steps.Rule,
 
     pub fn close(self: Workspace) void {
         sys.close(self.folder);
@@ -360,7 +365,7 @@ pub const Store = struct {
 
         const folder = try sys.openDirAt(self.workspaces, temporary);
         defer sys.close(folder);
-        try writeFile(folder, "policy.json", try toJson(arena, .{ .build = options.build }));
+        try writeFile(folder, policy_name, try toJson(arena, .{ .build = options.build }));
         for ([_][:0]const u8{ "views", "checkpoints", "log", "conflicts" }) |part| try sys.makeDir(folder, part);
         const checkpoints = try sys.openDirAt(folder, "checkpoints");
         defer sys.close(checkpoints);
@@ -384,6 +389,22 @@ pub const Store = struct {
             .path = try self.viewPath(arena, name, main_view),
             .packages = try std.fmt.allocPrint(arena, "{s}/workspaces/{s}/packages", .{ self.root, name }),
         };
+    }
+
+    /// Read the rules for merging files, or replace them all.
+    pub fn rules(self: *Store, arena: Allocator, workspace: []const u8, new: ?[]const steps.Rule) Error![]const steps.Rule {
+        if (new) |list| try steps.checkRules(list);
+        var held = try self.locks.acquire(arena, workspace, "", null);
+        defer held.release();
+        const ws = try self.openWorkspace(arena, workspace);
+        defer ws.close();
+        const list = new orelse return ws.merge;
+        errdefer sys.deleteFile(ws.folder, new_policy_name) catch {};
+        try writeFile(ws.folder, new_policy_name, try toJson(arena, Policy{ .build = ws.build, .merge = list }));
+        _ = try sys.check(linux.syncfs(ws.folder));
+        try sys.replace(ws.folder, new_policy_name, ws.folder, policy_name);
+        try self.sync(ws.folder);
+        return list;
     }
 
     pub fn listWorkspaces(self: *Store, arena: Allocator) Error![]const []const u8 {
@@ -765,7 +786,7 @@ pub const Store = struct {
         try checkName(name);
         const folder = try orUnknown(sys.openDirAt(self.workspaces, try arena.dupeSentinel(u8, name, 0)), error.UnknownWorkspace);
         errdefer sys.close(folder);
-        const text = try readFile(arena, folder, "policy.json");
+        const text = try readFile(arena, folder, policy_name);
         const policy = std.json.parseFromSliceLeaky(Policy, arena, text, .{}) catch return error.CorruptMetadata;
         const views = try sys.openDirAt(folder, "views");
         errdefer sys.close(views);
@@ -782,6 +803,7 @@ pub const Store = struct {
             .log = logs,
             .conflicts = try openOrMake(folder, "conflicts"),
             .build = policy.build,
+            .merge = policy.merge,
         };
     }
 
@@ -933,6 +955,7 @@ pub const Store = struct {
         defer ws.close();
         try deleteUnfinished(arena, ws.views);
         sys.deleteFolder(ws.folder, "steps") catch |err| if (err != error.NotFound) return err;
+        sys.deleteFile(ws.folder, new_policy_name) catch |err| if (err != error.NotFound) return err;
         for (try sys.list(arena, ws.checkpoints)) |view| cleanHistory(arena, ws, view.name) catch |err|
             std.log.err("cannot clean up the checkpoints of {s}/{s}: {t}", .{ name, view.name, err });
         for (try listNames(arena, ws.conflicts)) |view| {

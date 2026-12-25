@@ -14,6 +14,7 @@ const usage =
     \\
     \\agentfs [--socket PATH] COMMAND
     \\    create WORKSPACE [--uid N] [--gid N] [--build PATH]...
+    \\    rules WORKSPACE [JSON]
     \\    workspaces
     \\    views WORKSPACE
     \\    checkpoints WORKSPACE VIEW
@@ -40,6 +41,7 @@ fn fieldsOf(op: agentfs.server.Op) struct { names: []const []const u8, required:
     return switch (op) {
         .workspaces => .{ .names = &.{}, .required = 0 },
         .create, .views => .{ .names = &.{"workspace"}, .required = 1 },
+        .rules => .{ .names = &.{ "workspace", "rules" }, .required = 1 },
         .checkpoints, .log, .conflicts, .discard => .{ .names = &.{ "workspace", "view" }, .required = 2 },
         .checkpoint, .merge => .{ .names = &.{ "workspace", "view", "note" }, .required = 2 },
         .diff => .{ .names = &.{ "workspace", "view", "with" }, .required = 2 },
@@ -143,7 +145,10 @@ fn call(init: std.process.Init, args: Arguments, socket: [:0]const u8) !u8 {
     try json.write(op);
     for (values, fields.names[0..values.len]) |value, name| {
         try json.objectField(name);
-        try json.write(@as([]const u8, value));
+        if (std.mem.eql(u8, name, "rules")) {
+            // A list, and not a text
+            try json.write(std.json.parseFromSliceLeaky(std.json.Value, arena, value, .{}) catch return error.Usage);
+        } else try json.write(@as([]const u8, value));
     }
     if (args.get("by")) |by| {
         try json.objectField("by");

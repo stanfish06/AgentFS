@@ -6,6 +6,7 @@ const linux = std.os.linux;
 const conflicts = @import("conflicts.zig");
 const diff = @import("diff.zig");
 const rebase = @import("rebase.zig");
+const steps = @import("steps.zig");
 const store = @import("store.zig");
 const sys = @import("sys.zig");
 
@@ -28,6 +29,7 @@ const Request = struct {
     strict: bool = false,
     cgroup: ?[]const u8 = null,
     build: ?[]const []const u8 = null,
+    rules: ?[]const steps.Rule = null,
     uid: ?u32 = null,
     gid: ?u32 = null,
     force: bool = false,
@@ -35,6 +37,7 @@ const Request = struct {
 
 pub const Op = enum {
     create,
+    rules,
     workspaces,
     views,
     checkpoints,
@@ -211,6 +214,7 @@ pub const Server = struct {
                 .uid = request.uid orelse 0,
                 .gid = request.gid orelse 0,
             })),
+            .rules => try writeResult(out, try s.rules(arena, workspace, request.rules)),
             .views => try writeResult(out, try s.listViews(arena, workspace)),
             .checkpoints => try writeResult(out, try s.listCheckpoints(arena, workspace, try need(request.view))),
             .log => try writeResult(out, try s.readLog(arena, workspace, try need(request.view), request.last)),
