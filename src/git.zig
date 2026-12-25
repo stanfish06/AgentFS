@@ -177,7 +177,7 @@ const Merger = struct {
         try self.mergeReferences();
         try self.writeReferences();
         try self.mergeIndex();
-        try self.restoreSettings();
+        try self.mergeSettings();
         return if (self.is_complete) 0 else has_conflicts;
     }
 
@@ -644,6 +644,21 @@ const Merger = struct {
 
     // --- the rest ---
 
+    /// Take the keys that only the other side changed. Where both did, the view keeps its own.
+    fn mergeSettings(self: *Merger) !void {
+        const base, const own, const their = .{ self.base.settings, self.own.settings, self.their.settings };
+        const path = "own.config";
+        var keys: std.StringArrayHashMapUnmanaged(void) = .empty;
+        for ([_]Settings{ base, their }) |settings| for (settings.keys()) |key| try keys.put(self.arena, key, {});
+        for (keys.keys()) |key| {
+            const new = valuesOf(their, key);
+            if (sameValues(new, valuesOf(base, key)) or !sameValues(valuesOf(own, key), valuesOf(base, key))) continue;
+            if (own.contains(key)) _ = try self.need("none", &.{ "config", "--file", path, "--unset-all", key }, "");
+            for (new) |value| _ = try self.need("none", &.{ "config", "--file", path, "--add", key, value }, "");
+        }
+        try self.restoreSettings();
+    }
+
     fn restoreSettings(self: *Merger) !void {
         const cwd = std.Io.Dir.cwd();
         try cwd.rename("own.config", cwd, "own/config", self.io);
@@ -667,6 +682,13 @@ fn same(a: ?[]const u8, b: ?[]const u8) bool {
 
 fn valuesOf(settings: Settings, key: []const u8) []const []const u8 {
     return if (settings.get(key)) |values| values.items else &.{};
+}
+
+fn sameValues(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    return for (a, b) |one, two| {
+        if (!std.mem.eql(u8, one, two)) break false;
+    } else true;
 }
 
 /// Null when it is not set, or to nothing

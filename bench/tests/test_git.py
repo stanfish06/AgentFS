@@ -202,6 +202,28 @@ def test_object_packed_in_two_ways(daemon: Daemon) -> None:
     assert answer["merged"] == [".git"] and not answer["conflicts"]
 
 
+def test_settings(daemon: Daemon) -> None:
+    """The view gets what only the parent changed, and keeps its value of a key that both did."""
+    main = make_project(daemon, {"a": lines()})
+    for key in ("both", "gone", "moved", "kept"):
+        git(main, "config", f"agent.{key}", "old")
+    child = daemon.branch("child")
+    git(child, "config", "agent.both", "child")
+    git(child, "config", "agent.own", "child")
+    git(child, "config", "--unset", "agent.kept")
+    git(main, "config", "agent.both", "main")
+    git(main, "config", "agent.moved", "main")
+    git(main, "config", "--unset", "agent.gone")
+    for part in ("heads", "tags"):
+        git(main, "config", "--add", "remote.hub.fetch", f"+refs/{part}/*:refs/hub/{part}/*")
+    git(main, "config", "url.a@host:x y.insteadOf", ' two\nlines # and "quotes" ')
+    expected = read_state(main).settings | {"agent.both": ["child"], "agent.own": ["child"]}
+    del expected["agent.kept"]
+    answer = rebase(daemon)
+    assert answer["merged"] == [".git"] and not answer["conflicts"]
+    assert read_state(child).settings == expected
+
+
 def test_programs_that_a_repository_names(daemon: Daemon) -> None:
     """Git starts none of them, or this rebase would fail or report a conflict."""
     main = make_project(daemon, {"a": lines(), ".gitattributes": "a merge=bad filter=bad\n"})
