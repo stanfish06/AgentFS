@@ -20,6 +20,7 @@ A record that begins with "Decided" was chosen by the project owner. One that be
 | D12 | Git merges a .git folder | Treating it as ordinary files |
 | D13 | Merge steps are programs chosen by path | One text merge for everything |
 | D14 | Folders of a live workspace can go idle | Whole branches only |
+| D15 | Agents link dependencies from one package store | Installed packages in each view |
 
 ## D1. The store is btrfs
 
@@ -122,23 +123,45 @@ Consequences: Zig is before 1.0, so an upgrade can need code changes. Its standa
 
 ## D8. A view is a writable btrfs snapshot
 
-Proposed. Replaces overlayfs mounts over btrfs subvolumes in the first draft.
+Decided. Replaces overlayfs mounts over btrfs subvolumes in the first draft.
 
-Context: The draft used overlayfs so that agents share the page cache of files they all read, and because its writable layer lists what changed.
+Context: Each agent needs its own version of a workspace without a full copy. The first draft stacked a writable overlayfs layer per agent on a shared read-only subvolume, so that agents share the page cache of files they all read and the layer lists what changed. We ran both mechanisms through the same checks and benchmark.
 
 Decision: A view is a writable snapshot of the workspace, and a branch is a snapshot of a view. `btrfs send --no-data` between two snapshots lists the changes, renames included.
 
+We chose correct behaviour over lower memory use. Ordinary programs go wrong on the overlay, and no option we tried fixes that. The memory a snapshot costs can be bought, or saved with shared dependencies.
+
 Alternatives:
 
-- overlayfs over subvolumes: `bench/tests/test_candidates.py` shows two faults on Linux 6.18. A new file and an unrelated file from the layer below can report the same device and inode number, because subvolumes number their files independently. `cp` then refuses with "are the same file". `xino`, `index` and `redirect_dir` do not change this. Renaming a folder from the layer below fails with EXDEV unless `redirect_dir` is on, which needs real root.
+- overlayfs over subvolumes: it fails in two ways on Linux 6.18.
+  - Two unrelated files can report the same device and inode number, because each subvolume numbers its files independently. `cp` then refuses with "are the same file", and any other program that compares files this way can be wrong too. `xino` and `redirect_dir` do not change this.
+  - Renaming a folder from the layer below fails with EXDEV unless `redirect_dir` is on, which needs real root.
+- A plain copy that shares blocks: correct, but a checkpoint of a web app with 17,000 files takes 670 ms instead of 2 ms.
 - A kernel module, as in YoloFS (arXiv 2604.13536): it has to follow every kernel release.
 - A FUSE file system: BranchFS reaches 19% of native read speed, or 82% with passthrough for file data only.
 
-Consequences: Speed does not decide between the two. In the benchmark (Linux 6.18 VM, 8 CPUs, 8 agents) builds took 5.6 s on snapshots and 5.4 to 5.5 s on overlays for Rust, 1.5 s and 1.4 to 1.5 s for a web app, and checkpoints with a full build folder took 2 ms on both.
+Evidence: medians of `bench/bench.toml` with 8 agents in the test VM (Linux 6.18, 8 CPUs).
 
-Memory is the price. Snapshots do not share the page cache, so 8 agents that read the same `node_modules` of 160 MB filled 1.7 GB, against 0.2 GB on overlays. One read-only subvolume of dependencies, mounted into every sandbox, would be cached once; whether package managers and build tools accept that is not tested yet.
+| | overlayfs, two layouts | snapshots |
+| --- | ---: | ---: |
+| Rust build, all agents at once | 5.4 to 5.5 s | 5.6 s |
+| Web build, all agents at once | 1.4 to 1.5 s | 1.5 s |
+| Checkpoint with a full build folder | 2 ms | 2 ms |
+| Page cache when all agents read one 160 MB `node_modules` | 0.2 GB | 1.7 GB |
 
-`btrfs send` needs root, which the daemon has.
+Consequences:
+
+- Memory is the price. Snapshots do not share the page cache, so it grows with each agent that reads the same files.
+- The page cache is shared only for files that are the same inode in every sandbox. D15 says how dependencies get there.
+- `btrfs send` needs root, which the daemon has.
+- The overlay candidates stay in `bench/` with their faults listed in `KNOWN_LIMITS`. If a later kernel fixes them, the checks fail and this record can be looked at again.
+
+```text
+decision D8
+  at bench/tests/test_candidates.py "KNOWN_LIMITS"
+  at bench/src/agentfs_bench/candidates.py "class Snapshots"
+  at src/btrfs.zig "pub fn snapshot"
+```
 
 ## D9. Build folders are subvolumes of their own
 
@@ -224,3 +247,33 @@ Alternatives:
 - Whole branches only: the workspace in use would only grow.
 
 Consequences: The daemon has to know when a folder was last used. How files come back is open, see `docs/architecture.md` (Open questions).
+
+## D15. Agents link dependencies from one package store
+
+Decided.
+
+Context: Snapshots do not share the page cache (D8), so installed packages are held in memory once per agent. Linux shares the cache only for files that are the same inode in every sandbox.
+
+Decision: Each workspace has one package store, mounted at the same path in all its sandboxes. The dependency folder in a view holds links into it: pnpm with `enableGlobalVirtualStore: true`, uv with `UV_LINK_MODE=symlink`. Cargo already reads crate sources from one `CARGO_HOME`.
+
+Alternatives:
+
+- Installed packages in each view: the default of pnpm and uv, which clone files on btrfs. Every agent then has its own copy in memory.
+- One dependency folder mounted read-only: agents cannot add a package, and Vite fails because it writes to `node_modules/.vite-temp`.
+
+Evidence: 8 snapshot views in the test VM (Linux 6.18, pnpm 12.9, uv 0.13), every agent reading all its packages.
+
+| Page cache for 8 agents | cloned into each view | linked from one store |
+| --- | ---: | ---: |
+| pnpm, a React app | 1.7 GB | 0.2 GB |
+| uv, openpyxl, pandas and pyarrow | 2.4 GB | 0.4 GB |
+
+With pnpm, all 8 agents added packages at the same time and none changed the packages of another view. `pnpm store prune` from another project broke no view.
+
+Consequences:
+
+- An agent that edits a file inside an installed package changes it for every agent of the workspace. A store therefore never crosses workspaces.
+- `uv cache clean` in one sandbox breaks the Python environment of every view, and `uv sync` does not notice; `uv sync --reinstall` repairs it. `uv cache prune` did no harm in our test. Sandboxes need a guard against `clean`.
+- A checkpoint holds links, not packages. Restoring an old one can need a package that the store no longer has, and then an install.
+- A read-only store works for pnpm builds, but nobody can add packages. uv refuses even an unchanged `uv sync`.
+- Tools that do not follow links out of the project folder may fail. Only Vite, TypeScript and Python imports were tried.

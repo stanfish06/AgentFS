@@ -69,7 +69,7 @@ flowchart TB
 - Compression: Zstandard level 1 as files are written, a higher level for idle files.
 - Quota: one simple quota per view. btrfs has them since kernel 6.7.
 
-Compile caches (sccache, ccache) and package stores (pnpm, uv, cargo) are one folder per workspace, mounted writable into its sandboxes, so agents use each other's results live. Every view is mounted at the same path in its sandbox, because build tools store absolute paths. An agent can put a wrong result into a shared cache, so a cache never crosses workspaces.
+Compile caches (sccache, ccache) and package stores (pnpm, uv, cargo) are one folder per workspace, mounted writable into its sandboxes, so agents use each other's results live. Views link to the package store instead of holding packages, which also keeps one copy in memory (D15). Every view is mounted at the same path in its sandbox, because build tools store absolute paths. An agent can put a wrong result into a shared cache, so a cache never crosses workspaces.
 
 ## Flows
 
@@ -131,13 +131,13 @@ The main measure is file speed while many agents read and write. `make bench` co
 | Branch of a workspace with 100,000 files | Under 1 s |
 | Checkpoint | Under 100 ms |
 
-With 8 agents in a VM, builds on snapshots took as long as on a plain copy, the median checkpoint took 2 ms after a build and 16 ms while other agents rewrote tables, and after 1,000 checkpoints of one view a checkpoint took 2.4 ms instead of 1.9 ms. Two weak spots showed up: memory for files that every agent reads (D8), and writes by several agents into one view (D6).
+With 8 agents in a VM, builds on snapshots took as long as on a plain copy, the median checkpoint took 2 ms after a build and 16 ms while other agents rewrote tables, and after 1,000 checkpoints of one view a checkpoint took 2.4 ms instead of 1.9 ms. Two weak spots showed up: memory for files that every agent reads (D8, D15), and writes by several agents into one view (D6).
 
 Known risk: agents that force writes to disk queue on the volume's commit. arXiv 2612.33321 measured 1.6 s for the slowest 1% with 64 sandboxes on btrfs. With 8 agents we measured 11 ms.
 
 ## Open questions
 
-1. How do agents share the page cache of dependencies? The idea in D8 is untested.
+1. How do sandboxes keep one agent from clearing or editing the package store that all of them use (D15)?
 2. How do put-aside files come back: unpacked by the daemon when asked, or on first access through fanotify pre-content events (kernel 6.14)?
 3. How does btrfs behave with 10,000 checkpoints on one volume?
 4. Do agents see earlier states as a read-only folder or only through tools?
