@@ -15,7 +15,14 @@ const Allocator = std.mem.Allocator;
 
 pub const Error = changes.Error;
 
-pub const Side = enum { own, their };
+pub const Side = enum {
+    own,
+    their,
+
+    pub fn state(self: Side) State {
+        return if (self == .own) .own else .their;
+    }
+};
 
 pub const Reason = enum {
     /// Both changed the content
@@ -33,11 +40,11 @@ pub const Reason = enum {
     circle,
 };
 
-const Place = struct {
+pub const Place = struct {
     folder: *Item,
     name: []const u8,
 
-    fn eql(a: Place, b: Place) bool {
+    pub fn eql(a: Place, b: Place) bool {
         return a.folder.real() == b.folder.real() and std.mem.eql(u8, a.name, b.name);
     }
 };
@@ -52,6 +59,8 @@ pub const Item = struct {
     own: ?Place = null,
     their: ?Place = null,
     result: ?Place = null,
+    /// Place in a view that is being brought to the result
+    now: ?Place = null,
     own_changed: Parts = .{},
     their_changed: Parts = .{},
     /// Where the result takes the parts from
@@ -66,6 +75,8 @@ pub const Item = struct {
     left_out: bool = false,
     /// Both sides made this folder or file, and the other item stands for it
     same_as: ?*Item = null,
+    /// Name of the file with its new content, until that takes its place
+    fresh: ?[:0]const u8 = null,
     walked: usize = 0,
 
     const Names = std.StringHashMapUnmanaged(*Item);
@@ -83,11 +94,20 @@ pub const Item = struct {
     }
 
     fn isMovedBy(self: *const Item, side: Side) bool {
-        return !(if (side == .own) self.own else self.their).?.eql(self.base.?);
+        return !self.placeIn(side.state()).?.eql(self.base.?);
+    }
+
+    /// Whether the result has another content or other attributes than one side. The parts
+    /// that both sides changed count as different, also when they hold the same.
+    pub fn differsFrom(self: *const Item, side: Side) Parts {
+        return .{
+            .content = self.kind != .folder and self.content != side and (self.own_changed.content or self.their_changed.content),
+            .attributes = self.attributes != side and (self.own_changed.attributes or self.their_changed.attributes),
+        };
     }
 };
 
-pub const State = enum { base, own, their, result };
+pub const State = enum { base, own, their, result, now };
 
 /// The files of each state. Null when it is only known from the log.
 pub const Files = struct { base: ?linux.fd_t = null, own: ?linux.fd_t = null, their: ?linux.fd_t = null };
@@ -222,29 +242,32 @@ pub const Merge = struct {
         return compare(self.gpa, one.folder, one.name, two.folder, two.name);
     }
 
-    const Opened = struct {
+    pub const Opened = struct {
         folder: linux.fd_t,
         name: [:0]const u8,
 
-        fn close(self: Opened) void {
+        pub fn close(self: Opened) void {
             sys.close(self.folder);
         }
     };
 
     /// Open the folder that holds an item. Null when the state has no such file.
-    fn open(self: *Merge, item: *Item, state: State) Error!?Opened {
+    pub fn open(self: *Merge, item: *Item, state: State) Error!?Opened {
         const files = switch (state) {
             .base => self.files.base,
             .own => self.files.own,
             .their => self.files.their,
-            .result => unreachable,
+            .result, .now => unreachable,
         } orelse return null;
         if (item != self.root and item.placeIn(state) == null) return null;
-        const path = try self.pathIn(item, state);
+        return try openIn(self.arena, files, try self.pathIn(item, state));
+    }
+
+    pub fn openIn(arena: Allocator, files: linux.fd_t, path: [:0]const u8) Error!Opened {
         const slash = std.mem.findScalarLast(u8, path, '/') orelse
             return .{ .folder = try sys.openBeneath(files, "."), .name = path };
         return .{
-            .folder = try sys.openBeneath(files, try self.arena.dupeSentinel(u8, path[0..slash], 0)),
+            .folder = try sys.openBeneath(files, try arena.dupeSentinel(u8, path[0..slash], 0)),
             .name = path[slash + 1 ..],
         };
     }
@@ -343,6 +366,45 @@ pub const Merge = struct {
 
     // --- what came out ---
 
+    /// Make the state of one side the result, whatever the other one did.
+    pub fn takeAll(self: *Merge, side: Side) void {
+        for (self.items.items) |item| {
+            item.result = item.placeIn(side.state());
+            item.content, item.attributes = .{ side, side };
+        }
+    }
+
+    /// What turns one side into the result, sorted by path.
+    pub fn changesFrom(self: *const Merge, side: Side) Error![]const changes.Change {
+        var found: std.ArrayList(changes.Change) = .empty;
+        for (self.items.items) |item| {
+            if (item.same_as != null) continue;
+            const before = item.placeIn(side.state());
+            const parts = item.differsFrom(side);
+            var change: changes.Change = .{ .path = undefined, .change = .changed, .kind = item.kind };
+            if (before != null and item.result != null) {
+                if (!before.?.eql(item.result.?)) change.change = .moved;
+            } else if (item != self.root) {
+                if (before == null and item.result == null) continue;
+                change.change = if (before == null) .added else .deleted;
+            }
+            change.path = try self.pathIn(item, if (change.change == .deleted) side.state() else .result);
+            if (change.change == .changed or change.change == .moved) {
+                change.content, change.attributes = .{ parts.content, parts.attributes };
+                if (change.change == .changed and !parts.content and !parts.attributes) continue;
+                const was = try self.pathIn(item, side.state());
+                if (!std.mem.eql(u8, was, change.path)) change.was = was;
+            }
+            try found.append(self.arena, change);
+        }
+        std.mem.sort(changes.Change, found.items, {}, struct {
+            fn before(_: void, a: changes.Change, b: changes.Change) bool {
+                return std.mem.lessThan(u8, a.path, b.path);
+            }
+        }.before);
+        return found.items;
+    }
+
     pub fn pathIn(self: *const Merge, item: *const Item, state: State) Error![:0]const u8 {
         var length: usize = 0;
         var place = item.placeIn(state);
@@ -410,9 +472,9 @@ fn expectMerge(own: []const Change, their: []const Change, result: []const [2][]
     var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    const ours: changes.Delta = try .parse(arena, own);
-    const theirs: changes.Delta = try .parse(arena, their);
-    const merge: Merge = try .init(arena, std.testing.allocator, &ours, &theirs, .{});
+    var ours: changes.Delta = try .parse(arena, own);
+    var theirs: changes.Delta = try .parse(arena, their);
+    var merge: Merge = try .init(arena, std.testing.allocator, &ours, &theirs, .{});
     try std.testing.expectEqualDeep(expected.clash, try merge.clashes());
     try std.testing.expectEqual(expected.revived, merge.revived);
     for (result) |pair| {
@@ -423,6 +485,17 @@ fn expectMerge(own: []const Change, their: []const Change, result: []const [2][]
         } else return error.TestUnexpectedResult;
         try std.testing.expectEqualStrings(to, if (item.result != null) try merge.pathIn(item, .result) else "gone");
     }
+
+    // From the base to the result, the way over each side has to lead to the same paths
+    try ours.then(&try .parse(arena, try merge.changesFrom(.own)));
+    try theirs.then(&try .parse(arena, try merge.changesFrom(.their)));
+    var over: [2]std.ArrayList([2][]const u8) = @splat(.empty);
+    for ([_]changes.Delta{ ours, theirs }, &over) |delta, *paths| for (try delta.list()) |change| {
+        if (change.change != .changed) try paths.append(arena, .{ change.was orelse @tagName(change.change), change.path });
+    };
+    try std.testing.expectEqualDeep(over[0].items, over[1].items);
+    merge.takeAll(.their);
+    try std.testing.expectEqual(0, (try merge.changesFrom(.their)).len);
 }
 
 test "each part comes from the side that changed it" {

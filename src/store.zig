@@ -1083,7 +1083,7 @@ fn openOrMake(parent: linux.fd_t, name: [:0]const u8) Error!linux.fd_t {
 
 // --- build folders ---
 
-fn nameOf(path: [:0]const u8) [:0]const u8 {
+pub fn nameOf(path: [:0]const u8) [:0]const u8 {
     const slash = std.mem.findScalarLast(u8, path, '/') orelse return path;
     return path[slash + 1 ..];
 }
@@ -1095,7 +1095,7 @@ fn folderOf(arena: Allocator, path: [:0]const u8) Error![:0]const u8 {
 
 /// Open the folder that holds a build folder. Null when it does not exist or is
 /// reached through a link, which AgentFS does not follow.
-fn openHolder(view: linux.fd_t, path: [:0]const u8) Error!?linux.fd_t {
+pub fn openHolder(view: linux.fd_t, path: [:0]const u8) Error!?linux.fd_t {
     var buffer: [linux.PATH_MAX]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
     return sys.openBeneath(view, try folderOf(fixed.allocator(), path)) catch |err| switch (err) {
@@ -1105,7 +1105,7 @@ fn openHolder(view: linux.fd_t, path: [:0]const u8) Error!?linux.fd_t {
 }
 
 /// `stub` is the empty folder that a snapshot has in the place of a build folder.
-fn buildFolderKind(view: linux.fd_t, path: [:0]const u8) Error!enum { none, ordinary, subvolume, stub } {
+pub fn buildFolderKind(view: linux.fd_t, path: [:0]const u8) Error!enum { none, ordinary, subvolume, stub } {
     const holder = try openHolder(view, path) orelse return .none;
     defer sys.close(holder);
     const found = sys.stat(holder, nameOf(path)) catch |err| return if (err == error.NotFound) .none else err;

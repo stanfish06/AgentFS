@@ -10,6 +10,7 @@ pub const mount = @import("mount.zig");
 pub const server = @import("server.zig");
 pub const store = @import("store.zig");
 pub const sys = @import("sys.zig");
+pub const write = @import("write.zig");
 
 test {
     _ = btrfs;
@@ -22,4 +23,5 @@ test {
     _ = server;
     _ = store;
     _ = sys;
+    _ = write;
 }
