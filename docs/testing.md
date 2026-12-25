@@ -43,7 +43,7 @@ flowchart LR
 | Git repositories | When both sides have new commits, the branch has all of them after a rebase and passes `git fsck`. `git status` names only what was not committed. After random work with git on both sides, commits, branches, tags, notes, stashes, settings and files are what `docs/repositories.md` says |
 | Merge | After random work, a branch and its parent hold the files that the model works out from both. A merge is refused only when a file would come out that neither has |
 | Agents at once | Six agents that merge into one parent and all edit one file lose no file and no line |
-| Rebase or merge cut off | When the daemon is killed, the power fails or the disk is full, each view has all its old files or all the new ones, and no sandbox runs on a mix |
+| Rebase or merge cut off | When the daemon is killed, the power fails or the disk is full, each view has all its old files or all the new ones, and no sandbox runs on a mix. A git repository with new commits on both sides has all of its old state or the merged one, and passes `git fsck` |
 
 ## Environment
 
