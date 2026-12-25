@@ -1,8 +1,9 @@
-"""What is left of a rebase after a crash, a power loss or on a full disk."""
+"""What is left of a rebase or a merge after a crash, a power loss or on a full disk."""
 
 import contextlib
 import os
 import random
+import shutil
 import signal
 import subprocess
 import threading
@@ -11,6 +12,7 @@ from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -30,6 +32,9 @@ def files(folder: Path) -> dict[str, tuple[object, ...]]:
 class Story:
     """A branch with work of its own, and a parent that changes many files in every round."""
 
+    request = "rebase"
+    ends = ("as before", "done")
+
     def __init__(self, daemon: Daemon) -> None:
         self.daemon = daemon
         daemon.call("create", uid=AGENT, gid=AGENT, build=["web/dist"])
@@ -38,21 +43,30 @@ class Story:
         self.child = daemon.branch("child")
         self.folder, self.round = "web", 0
         self.random = random.Random(3)
+        # The files before and after the request
+        self.before: Any = None
+        self.after: Any = None
 
-    def go_on(self) -> None:
-        """Change files on both sides, one of them in both. A folder gets another name."""
+    def change_many(self, view: Path) -> str:
+        """New content for all files, and another name for a folder."""
         self.round += 1
         text, old = f"round {self.round}", self.folder
         self.folder = {"web": "site", "site": "web"}[old]
-        if (self.main / old / "dist").exists():
-            (self.main / old / "dist").rmdir()
-        (self.main / old).rename(self.main / self.folder)
+        if (view / old / "dist").exists():
+            shutil.rmtree(view / old / "dist")
+        (view / old).rename(view / self.folder)
         for name in (self.folder, "docs"):
-            for path in (self.main / name).iterdir():
+            for path in (view / name).iterdir():
                 if path.is_file():
                     path.write_text(text)
-        write(self.main, {"both": text, f"docs/new {self.round}": text})
-        (self.main / f"docs/new {self.round - 5}").unlink(missing_ok=True)
+        write(view, {f"docs/new {self.round}": text})
+        (view / f"docs/new {self.round - 5}").unlink(missing_ok=True)
+        return text
+
+    def go_on(self) -> None:
+        """Change files on both sides, one of them in both."""
+        text = self.change_many(self.main)
+        write(self.main, {"both": text})
         self.target = self.daemon.call("checkpoint", view="main")["checkpoint"]
         own = {"both": f"own {text}", "own": text}
         write(self.child, own)
@@ -69,9 +83,12 @@ class Story:
         return next(view for view in self.daemon.call("views") if view["view"] == "child")
 
     def is_half_written(self) -> bool:
-        history = self.daemon.store / "workspaces/w/checkpoints/child"
         note = "trusted.agentfs.writing"
-        return note in os.listxattr(history) and os.getxattr(history, note) != b""
+        histories = (self.daemon.store / "workspaces/w/checkpoints").iterdir()
+        return any(
+            note in os.listxattr(history) and os.getxattr(history, note) != b""
+            for history in histories
+        )
 
     def check(self) -> str:
         """The branch has its old files or the new ones, and the rest of its state fits them."""
@@ -94,30 +111,82 @@ class Story:
         return took
 
 
-def test_killed_daemon(daemon: Daemon, sandbox: Callable[[str], Sandbox]) -> None:
+class MergeStory(Story):
+    """A branch that changes many files in every round, and a parent that changes another."""
+
+    request = "merge"
+    ends = ("as before", "only in the parent", "done")
+
+    def go_on(self) -> None:
+        write(self.main, {"other": self.change_many(self.child)})
+        if (self.main / "web/dist").exists():
+            (self.main / "web/dist/out").write_text("built")
+        self.base = self.state()["base"]
+        self.before = files(self.main), files(self.child)
+        self.after = self.before[1] | {"other": self.before[0]["other"]}
+
+    def check(self) -> str:
+        now, base = (files(self.main), files(self.child)), self.state()["base"]
+        if base != self.base:
+            assert now == (self.after, self.after) == (files(self.daemon.saved(base)), now[1])
+            return "done"
+        if now == self.before:
+            return "as before"
+        # The parent is written first and keeps the changes, whatever happens to the branch
+        assert now == (self.after, self.before[1])
+        return "only in the parent"
+
+    def finish(self) -> float:
+        start, state = time.monotonic(), self.check()
+        if state == "as before":
+            self.daemon.call("merge", view="child")
+        took = time.monotonic() - start
+        if state == "only in the parent":
+            assert self.daemon.call("merge", view="child")["checkpoint"] is None
+            assert self.daemon.call("rebase", view="child")["conflicts"] == []
+        assert self.check() == "done"
+        return took
+
+
+def attach_all(story: Story, sandbox: Callable[[str], Sandbox]) -> list[Sandbox]:
+    """A sandbox for each of the two views."""
+    boxes = []
+    for name in ("main", "child"):
+        box = sandbox(name)
+        box.run(["sleep", "600"], story.daemon.view(name))
+        story.daemon.call("attach", view=name, cgroup=str(box.cgroup))
+        boxes.append(box)
+    return boxes
+
+
+both_requests = pytest.mark.parametrize("kind", [Story, MergeStory])
+
+
+@both_requests
+def test_killed_daemon(
+    daemon: Daemon, sandbox: Callable[[str], Sandbox], kind: type[Story]
+) -> None:
     """Kill the daemon at random moments, sometimes again while it starts."""
-    story = Story(daemon)
-    box = sandbox("box")
-    box.run(["sleep", "600"], story.child)
-    daemon.call("attach", view="child", cgroup=str(box.cgroup))
+    story = kind(daemon)
+    boxes = attach_all(story, sandbox)
     story.go_on()
     usual = story.finish()
     ends = Counter[str]()
     for _ in range(80):
         story.go_on()
         with ThreadPoolExecutor(1) as pool:
-            job = pool.submit(daemon.call, "rebase", view="child")
+            job = pool.submit(daemon.call, story.request, view="child")
             time.sleep(story.random.uniform(0, usual * 1.2))
             daemon.stop(signal.SIGKILL)
             ends["answered"] += job.exception() is None
         ends["half written"] += story.is_half_written()
-        ends["paused"] += box.frozen
+        ends["paused"] += any(box.frozen for box in boxes)
         if story.random.random() < 0.5:
             daemon.launch()
             time.sleep(story.random.uniform(0, 0.03))
             daemon.stop(signal.SIGKILL)
         daemon.start()
-        assert not box.frozen and daemon.leftovers() == []
+        assert not any(box.frozen for box in boxes) and daemon.leftovers() == []
         end = story.check()
         assert end == "done" or job.exception() is not None
         ends[end] += 1
@@ -126,11 +195,12 @@ def test_killed_daemon(daemon: Daemon, sandbox: Callable[[str], Sandbox]) -> Non
     assert min(ends[each] for each in ("half written", "as before", "done", "answered")) > 0, ends
 
 
-def test_power_loss(disk: Disk) -> None:
+@both_requests
+def test_power_loss(disk: Disk, kind: type[Story]) -> None:
     """What the disk has at any moment is the old state or the new one."""
     daemon = disk.daemon
     daemon.start()
-    story = Story(daemon)
+    story = kind(daemon)
     daemon.call("branch", **{"from": "main"}, view="busy")
     ends = Counter[str]()
     for _ in range(3):
@@ -140,13 +210,13 @@ def test_power_loss(disk: Disk) -> None:
         copies, is_done = [], threading.Event()
 
         def save(is_done: threading.Event = is_done) -> None:
-            """Every checkpoint of another view writes out what is there of the rebase."""
+            """Every checkpoint of another view writes out what is there of the request."""
             while not is_done.is_set():
                 daemon.call("checkpoint", view="busy")
 
         with ThreadPoolExecutor(2) as pool:
             others = pool.submit(save)
-            job = pool.submit(daemon.call, "rebase", view="child")
+            job = pool.submit(daemon.call, story.request, view="child")
             try:
                 while not job.done():
                     copies.append(disk.copy(f"copy-{len(copies)}"))
@@ -171,7 +241,7 @@ def test_power_loss(disk: Disk) -> None:
         disk.mount()
         daemon.start()
         story.finish()
-    assert min(ends[each] for each in ("half written", "as before", "done")) > 0, ends
+    assert min(ends[each] for each in ("half written", *story.ends)) > 0, ends
     assert daemon.stop() == 0
 
 
@@ -203,14 +273,13 @@ class Filler:
         os.sync()
 
 
-def test_full_disk(disk: Disk, sandbox: Callable[[str], Sandbox]) -> None:
+@both_requests
+def test_full_disk(disk: Disk, sandbox: Callable[[str], Sandbox], kind: type[Story]) -> None:
     """Send a request again and again while the disk gets a little emptier."""
     daemon = disk.daemon
     daemon.start()
-    story = Story(daemon)
-    box = sandbox("box")
-    box.run(["sleep", "600"], story.child)
-    daemon.call("attach", view="child", cgroup=str(box.cgroup))
+    story = kind(daemon)
+    boxes = attach_all(story, sandbox)
     story.go_on()
     story.finish()
     story.go_on()
@@ -219,19 +288,21 @@ def test_full_disk(disk: Disk, sandbox: Callable[[str], Sandbox]) -> None:
     failures = 0
     while filler.names:
         try:
-            daemon.call("rebase", view="child")
+            daemon.call(story.request, view="child")
             break
         except Refused as error:
             # Not `HalfWritten`: it has to notice before it changes a file
-            assert str(error) == "NoSpace"
-            assert story.check() == "as before" and not box.frozen and daemon.leftovers() == []
+            assert str(error) == "NoSpace" and story.check() == "as before"
+            assert not any(box.frozen for box in boxes) and daemon.leftovers() == []
             if not failures:
                 # The way out of a full disk
                 daemon.call("forget", checkpoint="main@1")
             failures += 1
         filler.free(100)
-    assert failures > 0
-    assert story.check() == "done" and not box.frozen and daemon.leftovers() == []
+    assert failures > 0 and story.check() != "as before"
+    assert not any(box.frozen for box in boxes) and daemon.leftovers() == []
+    filler.free(len(filler.names))
+    story.finish()
     assert daemon.stop() == 0
 
 
@@ -266,6 +337,7 @@ def test_view_that_stays_half_written(halfway: tuple[Story, Sandbox, Path]) -> N
     daemon = story.daemon
     for request in (
         lambda: daemon.call("rebase", view="child"),
+        lambda: daemon.call("merge", view="child"),
         lambda: daemon.call("checkpoint", view="child"),
         lambda: daemon.call("branch", **{"from": "child"}, view="deep"),
         lambda: daemon.call("attach", view="child", cgroup=str(box.cgroup)),
