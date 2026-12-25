@@ -47,14 +47,17 @@ pub const Error = freezer.Error || changes.Error || error{
 
 const Policy = struct { build: []const [:0]const u8 };
 pub const ViewFacts = struct {
-    /// Checkpoint it started from
+    /// Checkpoint of the parent that it started from, or took in with its last rebase
     base: ?[]const u8 = null,
+    /// Number of its own checkpoint right after its last rebase. The log keeps for it what
+    /// the view had changed itself by then.
+    start: ?u64 = null,
     /// The view's own checkpoints have higher numbers. Lower ones are of an earlier view of
     /// the same name. Null in a view from before there was a log.
     starts_after: ?u64 = null,
 
     /// Whether `saved`, checkpoint `number`, is one of the view that `snapshot` was taken of.
-    fn covers(self: ViewFacts, snapshot: linux.fd_t, saved: linux.fd_t, number: u64) Error!bool {
+    pub fn covers(self: ViewFacts, snapshot: linux.fd_t, saved: linux.fd_t, number: u64) Error!bool {
         if (self.starts_after) |last| return number > last;
         const source = (try btrfs.originOf(snapshot)).source;
         return std.mem.eql(u8, &source, &(try btrfs.originOf(saved)).source);
@@ -616,7 +619,7 @@ pub const Store = struct {
         // Not the lock of the view, which goes on while a long list takes seconds
         var held = try self.locks.acquire(arena, ws.name, try std.fmt.allocPrint(arena, "{s}/log", .{history.view}), null);
         defer held.release();
-        if (try log.read(arena, history.log, number, part)) |entry| return entry;
+        if (try log.read(arena, history.log, .step, number, part)) |entry| return entry;
 
         var scratch: std.heap.ArenaAllocator = .init(self.locks.gpa);
         defer scratch.deinit();
@@ -624,7 +627,8 @@ pub const Store = struct {
         const new = try sys.openDirAt(history.checkpoints, try numberName(scratch.allocator(), number));
         defer sys.close(new);
         var entry: log.Entry = .{ .header = facts.header(), .changes = &.{} };
-        entry.header.base = (try readFacts(ViewFacts, scratch.allocator(), new, view_attribute)).base;
+        const view_facts = try readFacts(ViewFacts, scratch.allocator(), new, view_attribute);
+        entry.header.base, entry.header.start = .{ view_facts.base, view_facts.start };
         if (try stateBefore(scratch.allocator(), history, number, new)) |before| {
             const old = try openCheckpoint(scratch.allocator(), ws, before);
             defer sys.close(old);
@@ -633,10 +637,10 @@ pub const Store = struct {
             entry.header.from = try before.print(scratch.allocator());
             entry.header.files = log.count(entry.changes);
         }
-        try log.write(scratch.allocator(), history.log, number, entry);
+        try log.write(scratch.allocator(), history.log, .step, number, entry);
         // The parent's checkpoint can be deleted once this view is gone
-        if (entry.header.base != null and std.mem.eql(u8, entry.header.base.?, entry.header.from.?)) try log.keep(history.log, number);
-        return log.read(arena, history.log, number, part);
+        if (entry.header.base != null and std.mem.eql(u8, entry.header.base.?, entry.header.from.?)) try log.keep(history.log, .step, number);
+        return log.read(arena, history.log, .step, number, part);
     }
 
     /// Put the lists on disk that need a checkpoint: its own and that of the next one.
@@ -652,7 +656,7 @@ pub const Store = struct {
     /// A list that cannot be made is given up, because on a full disk deleting is what helps.
     fn keepList(self: *Store, arena: Allocator, ws: Workspace, history: History, number: u64) void {
         const entry = self.readEntry(arena, ws, history, number, .all) catch |err| return logMissingList(ws, history, number, err);
-        if (entry != null) log.keep(history.log, number) catch |err| logMissingList(ws, history, number, err);
+        if (entry != null) log.keep(history.log, .step, number) catch |err| logMissingList(ws, history, number, err);
     }
 
     fn changeSandboxes(
@@ -984,7 +988,7 @@ fn temporaryName(arena: Allocator, number: u64) Error![:0]const u8 {
 }
 
 /// The checkpoint numbers in one or more folders, in order.
-fn listNumbers(arena: Allocator, folders: []const linux.fd_t) Error![]u64 {
+pub fn listNumbers(arena: Allocator, folders: []const linux.fd_t) Error![]u64 {
     var numbers: std.ArrayList(u64) = .empty;
     for (folders) |folder| for (try listNames(arena, folder)) |name| {
         try numbers.append(arena, std.fmt.parseInt(u64, name, 10) catch return error.CorruptMetadata);
@@ -1031,22 +1035,22 @@ pub const History = struct {
 };
 
 /// The files of a view and its history. The caller holds the lock of the view.
-const Live = struct {
+pub const Live = struct {
     folder: linux.fd_t,
     history: History,
 
-    fn open(ws: Workspace, view: [:0]const u8) Error!Live {
+    pub fn open(ws: Workspace, view: [:0]const u8) Error!Live {
         const folder = try orUnknown(sys.openDirAt(ws.views, view), error.UnknownView);
         errdefer sys.close(folder);
         return .{ .folder = folder, .history = try .open(ws, view) };
     }
 
-    fn close(self: Live) void {
+    pub fn close(self: Live) void {
         sys.close(self.folder);
         self.history.close();
     }
 
-    fn facts(self: Live, arena: Allocator) Error!ViewFacts {
+    pub fn facts(self: Live, arena: Allocator) Error!ViewFacts {
         return readFacts(ViewFacts, arena, self.folder, view_attribute);
     }
 };

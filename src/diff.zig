@@ -44,8 +44,10 @@ pub fn diff(s: *store.Store, arena: Allocator, workspace: []const u8, view: []co
     defer reading.release();
     const start = try states.commonStart(own, their);
     const files = try states.open(start.at);
-    var own_changes = try states.changesSince(own, start.at, start.own_way);
-    var their_changes = try states.changesSince(their, start.at, start.their_way);
+    var own_changes = try states.changesSince(start.at, start.own_way);
+    if (own.unsaved) try own_changes.then(&try states.unsavedChanges(own));
+    var their_changes = try states.changesSince(start.at, start.their_way);
+    if (their.unsaved) try their_changes.then(&try states.unsavedChanges(their));
     if (files) |old| {
         if (own.files) |new| try own_changes.settle(s.locks.gpa, old, new);
         if (their.files) |new| try their_changes.settle(s.locks.gpa, old, new);
@@ -68,12 +70,17 @@ pub const State = struct {
     view: [:0]const u8,
     /// Number of the checkpoint. For a view as it is now, that of its newest one.
     number: u64,
-    /// Checkpoint that the view was made from
+    /// Checkpoint of the parent that the view goes back to, and the one of its own right after
     base: ?CheckpointId,
+    start: ?u64,
     /// Null when the checkpoint was deleted
     files: ?linux.fd_t,
-    /// Holds the view as it is now for the time of the request
-    temporary: ?[:0]const u8 = null,
+    /// It is a view as it is now, which can differ from its newest checkpoint
+    unsaved: bool = false,
+
+    pub fn id(self: State) CheckpointId {
+        return .{ .view = self.view, .number = self.number };
+    }
 };
 
 /// The states that a request looks at, with the folders they are in.
@@ -94,9 +101,18 @@ pub const States = struct {
 
     pub fn find(self: *States, name: []const u8) Error!State {
         if (std.mem.findScalar(u8, name, '@') == null) return self.now(name);
-        const id: CheckpointId = try .parse(self.arena, name);
+        return self.saved(try .parse(self.arena, name));
+    }
+
+    pub fn saved(self: *States, id: CheckpointId) Error!State {
         const header = try self.headerOf(id);
-        return .{ .view = id.view, .number = id.number, .base = try self.parse(header.base), .files = try self.open(id) };
+        return .{
+            .view = id.view,
+            .number = id.number,
+            .base = try self.parse(header.base),
+            .start = header.start,
+            .files = try self.open(id),
+        };
     }
 
     /// Take a snapshot of a view as it is, without a pause.
@@ -104,39 +120,94 @@ pub const States = struct {
         try store.checkName(name);
         var held = try self.store.locks.acquire(self.arena, self.ws.name, name, null);
         defer held.release();
-        const view = try self.arena.dupeSentinel(u8, name, 0);
-        const live = try store.orUnknown(sys.openDirAt(self.ws.views, view), error.UnknownView);
-        defer sys.close(live);
-        const history = try self.historyOf(view);
-        const facts = try store.readFacts(store.ViewFacts, self.arena, live, store.view_attribute);
+        const live: store.Live = try .open(self.ws, try self.arena.dupeSentinel(u8, name, 0));
+        defer live.close();
+        const history = try self.historyOf(live.history.view);
         const unique = self.store.temporaries.fetchAdd(1, .monotonic);
         const temporary = try std.fmt.allocPrintSentinel(self.arena, ".new-state-{d}", .{unique}, 0);
         try self.temporaries.ensureUnusedCapacity(self.arena, 1);
-        try btrfs.snapshotAt(live, history.checkpoints, temporary, .read_only);
+        try btrfs.snapshotAt(live.folder, history.checkpoints, temporary, .read_only);
         self.temporaries.appendAssumeCapacity(.{ .history = history, .name = temporary });
+        var state = try self.unsavedState(live, try store.lastNumber(history.checkpoints));
+        state.files = try self.keepOpen(try sys.openDirAt(history.checkpoints, temporary));
+        return state;
+    }
+
+    /// A view after its checkpoint `number`. To list what changed since that one, `files`
+    /// has to be replaced by those of a snapshot.
+    pub fn unsavedState(self: *States, live: store.Live, number: u64) Error!State {
+        const facts = try live.facts(self.arena);
         return .{
-            .view = view,
-            .number = try store.lastNumber(history.checkpoints),
+            .view = live.history.view,
+            .number = number,
             .base = try self.parse(facts.base),
-            .files = try self.keepOpen(try sys.openDirAt(history.checkpoints, temporary)),
-            .temporary = temporary,
+            .start = facts.start,
+            .files = live.folder,
+            .unsaved = true,
         };
     }
 
     fn parentOf(self: *States, state: State) Error!State {
-        if (state.base) |base| return self.now(base.view) catch |err|
-            // The parent was discarded
-            if (err == error.UnknownView) self.find(try base.print(self.arena)) else err;
-        const before = try self.newestOf(state) orelse return error.UnknownCheckpoint;
-        return self.find(try before.print(self.arena));
+        if (state.base) |base| return if (try self.isLive(base)) self.now(base.view) else self.saved(base);
+        return self.saved(try self.newestOf(state) orelse return error.UnknownCheckpoint);
+    }
+
+    // --- views and their checkpoints ---
+
+    /// Whether a checkpoint is of the view that has its name now, and not of an earlier one.
+    pub fn isLive(self: *States, id: CheckpointId) Error!bool {
+        const live = store.Live.open(self.ws, id.view) catch |err| return if (err == error.UnknownView) false else err;
+        defer live.close();
+        return self.isOfSameView(live.folder, id);
+    }
+
+    fn isOfSameView(self: *States, files: linux.fd_t, id: CheckpointId) Error!bool {
+        const facts = try store.readFacts(store.ViewFacts, self.arena, files, store.view_attribute);
+        const saved_files = store.openCheckpoint(self.arena, self.ws, id) catch |err|
+            return if (err == error.UnknownCheckpoint) id.number > (facts.starts_after orelse return err) else err;
+        defer sys.close(saved_files);
+        return facts.covers(files, saved_files, id.number);
+    }
+
+    /// The newest checkpoint of a view by its name.
+    pub fn newestOfView(self: *States, name: []const u8) Error!?CheckpointId {
+        const live: store.Live = try .open(self.ws, try self.arena.dupeSentinel(u8, name, 0));
+        defer live.close();
+        return self.newestOf(try self.unsavedState(live, try store.lastNumber(live.history.checkpoints)));
+    }
+
+    /// The newest checkpoint of the view that `id` was taken of. That view can be gone, and
+    /// a later one can have its name.
+    fn newestLike(self: *States, id: CheckpointId) Error!CheckpointId {
+        const history = try self.historyOf(id.view);
+        const numbers = try store.listNumbers(self.arena, &.{history.checkpoints});
+        var left = numbers.len;
+        while (left > 0 and numbers[left - 1] > id.number) : (left -= 1) {
+            const newer = history.id(numbers[left - 1]);
+            const files = store.openCheckpoint(self.arena, self.ws, newer) catch |err|
+                if (err == error.UnknownCheckpoint) continue else return err;
+            defer sys.close(files);
+            if (try self.isOfSameView(files, id)) return newer;
+        }
+        return id;
+    }
+
+    /// What a view with this base takes in next: the newest checkpoint of its parent. After
+    /// the last one of a parent that is gone, it goes on with the parent of that one.
+    pub fn nextFor(self: *States, base: CheckpointId) Error!?CheckpointId {
+        const newest = try self.newestLike(base);
+        if (!newest.eql(base) or try self.isLive(base)) return newest;
+        const above = try self.parse((try self.headerOf(base)).base) orelse return null;
+        return try self.newestLike(above);
     }
 
     // --- the way back ---
 
     /// A state on the way back, and the views between it and where the way began.
-    const Start = struct { at: CheckpointId, own_way: []const Step, their_way: []const Step };
-    /// Part of the way in one view: from checkpoint `from` down to the one the view was made from.
-    const Step = struct { from: CheckpointId, base: ?CheckpointId };
+    pub const Start = struct { at: CheckpointId, own_way: []const Step, their_way: []const Step };
+    /// Part of the way in one view: from checkpoint `from` down to `start`, the one after its
+    /// last rebase if it had any, and from there to `base` in the parent.
+    const Step = struct { from: CheckpointId, start: ?u64, base: ?CheckpointId };
 
     /// The nearest checkpoint that both states go back to.
     pub fn commonStart(self: *States, own: State, their: State) Error!Start {
@@ -152,23 +223,24 @@ pub const States = struct {
         return error.UnknownCheckpoint;
     }
 
-    fn wayBack(self: *States, state: State) Error![]const Step {
+    pub fn wayBack(self: *States, state: State) Error![]const Step {
         var way: std.ArrayList(Step) = .empty;
         var base = state.base;
         if (try self.newestOf(state)) |from| {
             // A view without a checkpoint of its own goes on from its base
-            if (base == null or !from.eql(base.?)) try way.append(self.arena, .{ .from = from, .base = base });
+            if (base == null or !from.eql(base.?)) try way.append(self.arena, .{ .from = from, .start = state.start, .base = base });
         }
         while (base) |from| {
-            base = try self.parse((try self.headerOf(from)).base);
-            try way.append(self.arena, .{ .from = from, .base = base });
+            const header = try self.headerOf(from);
+            base = try self.parse(header.base);
+            try way.append(self.arena, .{ .from = from, .start = header.start, .base = base });
         }
         return way.items;
     }
 
     /// The checkpoint that a state goes on from, or is.
     fn newestOf(self: *States, state: State) Error!?CheckpointId {
-        if (state.temporary == null) return .{ .view = state.view, .number = state.number };
+        if (!state.unsaved) return state.id();
         return store.stateBefore(self.arena, try self.historyOf(state.view), state.number + 1, state.files.?);
     }
 
@@ -185,16 +257,21 @@ pub const States = struct {
         return .{ .view = a.view, .number = x };
     }
 
-    /// Everything that changed from the checkpoint `start` to a state, along the way found.
-    pub fn changesSince(self: *States, state: State, start: CheckpointId, way: []const Step) Error!changes.Delta {
+    /// Everything that changed from the checkpoint `start` to the one the way begins with.
+    pub fn changesSince(self: *States, start: CheckpointId, way: []const Step) Error!changes.Delta {
         // Newest first
         var lists: std.ArrayList([]const changes.Change) = .empty;
-        if (state.temporary != null) try lists.append(self.arena, try self.sinceCheckpoint(state));
         for (way, 1..) |step, length| {
             const goal = if (length == way.len) start else step.base.?;
             var at = step.from;
             while (!at.eql(goal)) {
                 const history = try self.historyOf(at.view);
+                if (length < way.len and step.start == at.number) {
+                    // The step of the rebase itself starts from the state before it
+                    const own = try log.read(self.arena, history.log, .own, at.number, .all) orelse return error.CorruptMetadata;
+                    try lists.append(self.arena, own.changes);
+                    break;
+                }
                 const entry = try self.store.readEntry(self.arena, self.ws, history, at.number, .all) orelse return error.UnknownCheckpoint;
                 try lists.append(self.arena, entry.changes);
                 at = try self.parse(entry.header.from) orelse return error.CorruptMetadata;
@@ -209,7 +286,7 @@ pub const States = struct {
     }
 
     /// What changed in a view since its newest checkpoint.
-    fn sinceCheckpoint(self: *States, state: State) Error![]const changes.Change {
+    pub fn unsavedChanges(self: *States, state: State) Error!changes.Delta {
         const before = try self.newestOf(state) orelse return error.UnknownCheckpoint;
         const old = try self.open(before) orelse return error.UnknownCheckpoint;
         const delta: changes.Delta = try .compare(self.arena, old, state.files.?);
@@ -222,7 +299,7 @@ pub const States = struct {
                 try kept.append(self.arena, .{ .path = change.was orelse change.path, .change = .deleted, .kind = change.kind });
             }
         }
-        return kept.items;
+        return .parse(self.arena, kept.items);
     }
 
     fn isBuilt(self: *const States, path: []const u8) bool {
@@ -234,7 +311,7 @@ pub const States = struct {
 
     // --- metadata ---
 
-    fn parse(self: *States, id: ?[]const u8) Error!?CheckpointId {
+    pub fn parse(self: *States, id: ?[]const u8) Error!?CheckpointId {
         return if (id) |text| try .parse(self.arena, text) else null;
     }
 
