@@ -64,7 +64,7 @@ A request is one line of JSON on a Unix socket, and so is its answer: `{"ok":tru
 | `discard` | `workspace`, `view`, `force` | Takes a last checkpoint, then deletes the view. With `force` also when no checkpoint can hold it |
 | `forget` | `workspace`, `checkpoint` | Deletes a checkpoint for good |
 
-Planned: grant, diff, merge, put aside, subscribe.
+Planned: grant, diff, rebase, merge, put aside, subscribe.
 
 The application mounts the folder of a view into the sandbox itself. A restore never changes a view that is in use; the application moves the agent to the new view.
 
@@ -109,19 +109,21 @@ The pause is explained in D10. When a tool has replaced a build folder with an o
 
 ```mermaid
 sequenceDiagram
-    application->>daemon: merge child into parent
-    daemon->>btrfs: list changes of both since the branch
-    daemon->>child: merge the parent's changes, one step per path
-    alt a step reports a conflict
-        daemon->>application: conflict with the three versions
-    else merged
-        application->>child: build and test
-        daemon->>parent: freeze, checkpoint, write paths, thaw
+    application->>daemon: rebase child
+    daemon->>btrfs: list the changes of both since the base
+    daemon->>child: write the parent's changes, a merge step for files changed on both sides
+    daemon->>application: files in conflict, each with its three versions
+    application->>child: settle the conflicts, build and test
+    application->>daemon: merge child
+    alt the parent changed one of the same files since
+        daemon->>application: rebase first
+    else
+        daemon->>parent: freeze, checkpoint, write the child's changes, thaw
         daemon->>application: merged
     end
 ```
 
-A path changed on one side only is taken from that side. D11 to D13 explain the order, `.git` folders and the merge steps.
+A file changed on one side only is taken from that side. D11 to D13 explain the order, `.git` folders and the merge steps, D17 how the changes are found, and D18 the base.
 
 ## Security and permissions
 

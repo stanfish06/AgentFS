@@ -23,6 +23,7 @@ A record that begins with "Decided" was chosen by the project owner. One that be
 | D15 | Agents link dependencies from one package store | Installed packages in each view |
 | D16 | The folders of the store are the only record | A database beside the store |
 | D17 | Every checkpoint lists its changes | Comparing folders when asked |
+| D18 | A branch has one base that a rebase moves | Merge commits with several parents |
 
 ## D1. The store is btrfs
 
@@ -200,11 +201,11 @@ Consequences: The pause lasts as long as the snapshot, which grows with the data
 
 ## D11. A merge happens in a branch first
 
-Decided. Replaces writing merged files straight into the parent.
+Decided. Replaces writing merged files straight into the parent. An earlier version of this record asked for a new merge after any change in the parent.
 
 Context: The parent's agent may be working. A merge that fails halfway would leave it with a mix.
 
-Decision: The parent's state is merged into the child, where it can be built and tested. Then the daemon pauses the parent, takes a checkpoint, writes the changed paths and resumes it. If the parent changed since, the merge starts again.
+Decision: The parent's state is merged into the child, where it can be built and tested. Then the daemon pauses the parent, takes a checkpoint, writes the changed paths and resumes it. If the parent has changed one of the same files since, the branch has to take that in first (D18).
 
 Alternatives:
 
@@ -228,11 +229,11 @@ Consequences: Uncommitted changes are merged as files, like the rest of the work
 
 ## D13. Merge steps are programs chosen by path
 
-Proposed.
+Decided.
 
 Context: Workspaces hold tables, sheets, documents and images as well as code.
 
-Decision: AgentFS finds the paths changed on both sides and calls a merge step for each, chosen by a rule on the path. The step gets three versions and returns a merged file or a description of the conflict. AgentFS ships steps for text by lines, JSON, YAML and TOML by keys, and CSV by rows. The application adds its own for other formats.
+Decision: AgentFS finds the paths changed on both sides and calls a merge step for each, chosen by a rule on the path. The step gets three versions and returns a merged file or a description of the conflict. For `diff` it gets two and describes the difference. AgentFS ships steps for text by lines, JSON, YAML and TOML by keys, and CSV by rows. The application adds its own for other formats.
 
 Alternatives:
 
@@ -336,3 +337,30 @@ Consequences:
 - After 100,000 new files in one step the list takes 4 s. Only a diff or merge of that view waits for it.
 - A file with two names (a hard link) is listed as two files.
 - In a shared view (D6) a list covers all its agents together.
+
+## D18. A branch has one base that a rebase moves
+
+Decided. It changed one rule of D11.
+
+Context: The parent moves on while an agent works in a branch, and several branches want to go into one parent.
+
+Decision: A branch has one parent and one base, the parent's checkpoint it last took in.
+
+- `rebase` compares each file in three states: the base, the branch and the parent's newest checkpoint. It writes what the parent changed into the branch and moves the base. When it names another branch, that one becomes the parent.
+- `merge` writes only what the branch changed into the parent. It pauses the parent and takes a checkpoint of it first. Each parent takes one merge at a time.
+- `merge` asks for another rebase only when the parent has changed one of the same files since the last one.
+- A file that both sides changed goes to its merge step (D13). Without a result the branch keeps its own version, and the three versions lie in a folder for the agent or person of D4. `merge` refuses until every such file has an answer. An answer holds for the three versions it was made from, so changes to other files do not undo it.
+
+Alternatives:
+
+- Merge commits with several parents, as in git: two branches can then have several common starts, which have to be merged themselves first.
+- Another rebase after any change in the parent, as D11 had it: the parent moves while a branch is built and tested. In measurements of feder-cr/git-ai, 50 agents that raced for one branch needed 28 attempts for each change that got in, and 1 with a queue.
+- Move each checkpoint of the branch by itself, as `git rebase` does with commits: the same conflict can come up at every step.
+
+Evidence: a prototype ran 900 random histories of a parent with three branches. All 3,072 rebases without a conflict gave the result of a simple model. After each of 3,855 merges the branch was equal to the parent, and 1,998 of them went into a parent that had changed other files meanwhile. Writing 10 files into the paused parent took 0.8 ms, and 1,000 files 55 ms. A change of the parent by `rebase` is not tested yet.
+
+Consequences:
+
+- The parent can hold a combination of files that nobody built. An option of `merge` asks for an unchanged parent instead.
+- Merged files get the time of the merge. With their older times, `make` and `cargo` kept the old build output without a message.
+- The checkpoints of a branch stay as they are when it is rebased.
