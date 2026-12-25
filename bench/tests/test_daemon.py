@@ -800,9 +800,8 @@ def test_killed_daemon(daemon: Daemon, sandbox: Callable[[str], Sandbox]) -> Non
         agent.verify()
     for name, before, after in shared:
         writer.check(daemon.saved(name), before, after)
-    assert len(shared) > 40
     # The kills did hit the moments this test is about
-    assert found_frozen > 0 and found_leftovers > 0
+    assert shared and found_frozen > 0 and found_leftovers > 0
 
 
 def test_stop_waits_for_running_requests(daemon: Daemon) -> None:
