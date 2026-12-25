@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const linux = std.os.linux;
+const conflicts = @import("conflicts.zig");
 const diff = @import("diff.zig");
 const store = @import("store.zig");
 const sys = @import("sys.zig");
@@ -21,6 +22,7 @@ const Request = struct {
     by: []const u8 = "",
     last: ?u32 = null,
     with: ?[]const u8 = null,
+    path: ?[]const u8 = null,
     cgroup: ?[]const u8 = null,
     build: ?[]const []const u8 = null,
     uid: ?u32 = null,
@@ -37,6 +39,8 @@ pub const Op = enum {
     diff,
     checkpoint,
     branch,
+    conflicts,
+    resolve,
     restore,
     discard,
     forget,
@@ -192,6 +196,8 @@ pub const Server = struct {
                 .note = request.note,
             })),
             .branch => try writeResult(out, try s.branch(arena, workspace, try need(request.from), try need(request.view), request.by)),
+            .conflicts => try writeResult(out, try conflicts.read(s, arena, workspace, try need(request.view))),
+            .resolve => try writeResult(out, try conflicts.resolve(s, arena, workspace, try need(request.view), request.path)),
             .restore => try writeResult(out, try s.restore(arena, workspace, try need(request.checkpoint), try need(request.view))),
             .discard => try writeResult(out, try s.discard(arena, workspace, try need(request.view), request.by, request.force)),
             .forget => try writeResult(out, try s.forget(arena, workspace, try need(request.checkpoint))),

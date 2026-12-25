@@ -55,13 +55,15 @@ A request is one line of JSON on a Unix socket, and so is its answer: `{"ok":tru
 | --- | --- | --- |
 | `create` | `workspace`, `uid`, `gid`, `build` | Creates a workspace with the empty view `main`. `build` lists its build folders |
 | `workspaces` | | Lists workspaces |
-| `views` | `workspace` | Lists views with their folder, base checkpoint and sandboxes |
+| `views` | `workspace` | Lists views with their folder, base checkpoint, number of conflicts and sandboxes |
 | `attach`, `detach` | `workspace`, `view`, `cgroup` | Says which processes work in a view, so a checkpoint can pause them |
 | `checkpoint` | `workspace`, `view`, `note`, `by` | Saves the state of a view |
 | `checkpoints` | `workspace`, `view` | Lists the saved states of a view |
 | `log` | `workspace`, `view`, `last` | Lists what each checkpoint changed in number, who took it and when. With `last` only the newest ones |
 | `diff` | `workspace`, `view`, `with` | Lists what each of two branches changed since the checkpoint that both go back to, and the files that both changed. Compares with the parent unless `with` names another view. Both can also be checkpoints |
 | `branch` | `workspace`, `from`, `view`, `by` | Opens a new view with the state and build output of `from` |
+| `conflicts` | `workspace`, `view` | Lists the files that the last rebase could not decide, and for each a folder with its versions |
+| `resolve` | `workspace`, `view`, `path` | Settles the conflict of one path, or all without `path`. What the view holds now is the answer |
 | `restore` | `workspace`, `checkpoint`, `view` | Opens a new view with a saved state |
 | `discard` | `workspace`, `view`, `by`, `force` | Takes a last checkpoint, then deletes the view. With `force` also when no checkpoint can hold it |
 | `forget` | `workspace`, `checkpoint` | Deletes a checkpoint for good, unless a view goes back to it or it is the last one of a view without a parent |
@@ -88,6 +90,7 @@ flowchart TB
 
 - Checkpoints: kept until `forget`. Planned: every step for the last hours, fewer with age.
 - Change log: one file per checkpoint in `log/VIEW` with the files it changed (D17). It stays when the checkpoint or the view is deleted.
+- Conflicts: a folder in `conflicts/VIEW` for each file that a rebase could not decide, with the versions `base`, `own` and `their` as clones. `resolve` deletes it.
 - Build folders: kept while a branch is in use. Planned: dropped when it goes idle.
 - All other files: stay recoverable (D5). Idle ones are packed (D14).
 - Compression: Zstandard level 1 as files are written. Planned: a higher level for idle files.

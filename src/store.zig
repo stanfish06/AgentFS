@@ -7,6 +7,7 @@
 //!   workspaces/NAME/views/VIEW           writable subvolume
 //!   workspaces/NAME/checkpoints/VIEW/N   read-only snapshot; the folder is the view's history
 //!   workspaces/NAME/log/VIEW/N           what that checkpoint changed; stays when it is deleted
+//!   workspaces/NAME/conflicts/VIEW/N     what the rebase that ended with N could not decide
 //!
 //! Unfinished work has a name starting with ".new-" or ".old-". It gets its real name in
 //! one step at the end, and `recover` clears what a crash left. Facts about a view or a
@@ -17,6 +18,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const btrfs = @import("btrfs.zig");
 const changes = @import("changes.zig");
+const conflicts = @import("conflicts.zig");
 const freezer = @import("freezer.zig");
 const log = @import("log.zig");
 const sys = @import("sys.zig");
@@ -42,6 +44,7 @@ pub const Error = freezer.Error || changes.Error || error{
     NestedSubvolume,
     SandboxAttached,
     CheckpointInUse,
+    UnknownConflict,
     CorruptMetadata,
 };
 
@@ -78,6 +81,8 @@ pub const View = struct {
     view: []const u8,
     /// Checkpoint it started from
     base: ?[]const u8,
+    /// Files that the last rebase could not decide
+    conflicts: usize,
     path: []const u8,
     sandboxes: []const [:0]const u8,
 };
@@ -252,12 +257,14 @@ pub const Workspace = struct {
     views: linux.fd_t,
     checkpoints: linux.fd_t,
     log: linux.fd_t,
+    conflicts: linux.fd_t,
     build: []const [:0]const u8,
 
     pub fn close(self: Workspace) void {
         sys.close(self.views);
         sys.close(self.checkpoints);
         sys.close(self.log);
+        sys.close(self.conflicts);
     }
 };
 
@@ -324,7 +331,7 @@ pub const Store = struct {
         const folder = try sys.openDirAt(self.workspaces, temporary);
         defer sys.close(folder);
         try writeFile(folder, "policy.json", try toJson(arena, .{ .build = options.build }));
-        for ([_][:0]const u8{ "views", "checkpoints", "log" }) |part| try sys.makeDir(folder, part);
+        for ([_][:0]const u8{ "views", "checkpoints", "log", "conflicts" }) |part| try sys.makeDir(folder, part);
         const checkpoints = try sys.openDirAt(folder, "checkpoints");
         defer sys.close(checkpoints);
         try sys.makeDir(checkpoints, main_view);
@@ -365,6 +372,7 @@ pub const Store = struct {
             try found.append(arena, .{
                 .view = name,
                 .base = facts.base,
+                .conflicts = try conflicts.count(arena, ws, name, facts.start),
                 .path = try self.viewPath(arena, workspace, name),
                 .sandboxes = try freezer.readSandboxes(arena, history),
             });
@@ -507,6 +515,7 @@ pub const Store = struct {
         try self.sync(ws.views);
         // The view is gone from here on. What fails now is cleaned up at the next start.
         btrfs.deleteTreeAt(arena, ws.views, temporary) catch |err| logLeftover(temporary, err);
+        conflicts.clear(ws, name) catch |err| logLeftover(name, err);
         return .{ .checkpoint = last };
     }
 
@@ -693,12 +702,15 @@ pub const Store = struct {
         errdefer sys.close(views);
         const checkpoints = try sys.openDirAt(folder, "checkpoints");
         errdefer sys.close(checkpoints);
+        // An older workspace lacks the folders for what came later
+        const logs = try openOrMake(folder, "log");
+        errdefer sys.close(logs);
         return .{
             .name = name,
             .views = views,
             .checkpoints = checkpoints,
-            // A workspace from before there was a log has no folder for it
-            .log = try openOrMake(folder, "log"),
+            .log = logs,
+            .conflicts = try openOrMake(folder, "conflicts"),
             .build = policy.build,
         };
     }
@@ -785,7 +797,7 @@ pub const Store = struct {
     /// kernel fault noted at `syncDir`. Those that waited find most of the work done.
     /// START_SYNC with WAIT_SYNC is no way out: when it comes at the end of another commit,
     /// it can wait for the next regular one, 30 s later.
-    fn sync(self: *Store, folder: linux.fd_t) Error!void {
+    pub fn sync(self: *Store, folder: linux.fd_t) Error!void {
         self.syncing.lockUncancelable(self.io);
         defer self.syncing.unlock(self.io);
         try sys.syncDir(folder);
@@ -834,6 +846,16 @@ pub const Store = struct {
                     std.log.err("cannot finish {s}: {t}", .{ entry.name, err });
             }
             try deleteUnfinished(arena, history);
+        }
+        for (try listNames(arena, ws.conflicts)) |view| {
+            const live = sys.openDirAt(ws.views, view) catch |err| {
+                if (err != error.NotFound) return err;
+                try conflicts.clear(ws, view);
+                continue;
+            };
+            defer sys.close(live);
+            const facts = try readFacts(ViewFacts, arena, live, view_attribute);
+            if (try conflicts.count(arena, ws, view, facts.start) == 0) try conflicts.clear(ws, view);
         }
     }
 
@@ -1080,7 +1102,7 @@ pub fn stateBefore(arena: Allocator, history: History, number: u64, snapshot: li
     return if (facts.base) |base| try .parse(arena, base) else null;
 }
 
-fn openOrMake(parent: linux.fd_t, name: [:0]const u8) Error!linux.fd_t {
+pub fn openOrMake(parent: linux.fd_t, name: [:0]const u8) Error!linux.fd_t {
     return sys.openDirAt(parent, name) catch |err| {
         if (err != error.NotFound) return err;
         sys.makeDir(parent, name) catch |failure| if (failure != error.AlreadyExists) return failure;
@@ -1178,7 +1200,7 @@ fn copyBuildFolder(from: linux.fd_t, to: linux.fd_t, path: [:0]const u8) Error!v
 
 // --- metadata ---
 
-fn listNames(arena: Allocator, dir: linux.fd_t) Error![][:0]const u8 {
+pub fn listNames(arena: Allocator, dir: linux.fd_t) Error![][:0]const u8 {
     var names: std.ArrayList([:0]const u8) = .empty;
     for (try sys.list(arena, dir)) |entry| {
         if (entry.name[0] != '.') try names.append(arena, entry.name);
