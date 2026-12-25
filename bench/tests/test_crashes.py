@@ -40,6 +40,8 @@ class Story:
     rounds = 80
     # Whether every second kill waits until the daemon writes files
     is_aimed = False
+    # How many files leave a full disk before each new try
+    freed = 100
 
     def __init__(self, daemon: Daemon) -> None:
         self.daemon = daemon
@@ -166,6 +168,8 @@ class RepositoryStory(Story):
     rounds = 40
     # Git takes most of the time, so kills at random moments hardly hit the rest
     is_aimed = True
+    # btrfs takes seconds to look for space for each of the many files that git writes
+    freed = 500
 
     def __init__(self, daemon: Daemon) -> None:
         self.daemon = daemon
@@ -343,7 +347,7 @@ class Filler:
         os.sync()
 
 
-@pytest.mark.parametrize("kind", [Story, MergeStory])
+@each_kind
 def test_full_disk(disk: Disk, sandbox: Callable[[str], Sandbox], kind: type[Story]) -> None:
     """Send a request again and again while the disk gets a little emptier."""
     daemon = disk.daemon
@@ -369,7 +373,7 @@ def test_full_disk(disk: Disk, sandbox: Callable[[str], Sandbox], kind: type[Sto
                 # The way out of a full disk
                 daemon.call("forget", checkpoint="main@1")
             failures += 1
-        filler.free(100)
+        filler.free(story.freed)
     assert failures > 0 and story.check() != "as before"
     assert not any(box.frozen for box in boxes) and daemon.leftovers() == []
     filler.free(len(filler.names))

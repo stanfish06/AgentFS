@@ -31,6 +31,8 @@ pub const unfinished = 2;
 pub const unfinished_in_parent = 3;
 /// git could not do it, and there is no result.
 pub const failed = 4;
+/// The same because of a full disk
+pub const no_space = 5;
 
 /// Where the files of the repository are in the view, for `merge-content`
 const project_key = "AGENTFS_PROJECT";
@@ -59,6 +61,7 @@ pub fn run(init: std.process.Init) !u8 {
         // Whatever git had to say is there already
         if (err != error.GitFailed) merger.say("{t} in {s}", .{ err, merger.at });
         if (merger.task.by_hand) merger.say("HEAD of {s} is {s}.", .{ merger.task.their, merger.their.head.commit orelse "unknown" });
+        merger.tryToWrite() catch |other| if (other == error.NoSpaceLeft or other == error.DiskQuota) return no_space;
         return failed;
     };
 }
@@ -244,6 +247,17 @@ const Merger = struct {
 
     fn lastErrors(self: *Merger) ![]const u8 {
         return std.mem.trimEnd(u8, try std.Io.Dir.cwd().readFileAlloc(self.io, "errors", self.arena, .unlimited), "\n");
+    }
+
+    /// Find out whether the disk is full. git does not always say so when it cannot write.
+    fn tryToWrite(self: *Merger) !void {
+        const cwd = std.Io.Dir.cwd();
+        try cwd.createDirPath(self.io, "trial");
+        // btrfs keeps small files with their names, and has other space for large ones
+        for (0..1000) |number| try cwd.writeFile(self.io, .{ .sub_path = try std.fmt.allocPrint(self.arena, "trial/{d}", .{number}), .data = &@as([1500]u8, @splat('x')) });
+        const large = try self.arena.alloc(u8, 16 << 20);
+        @memset(large, 'x');
+        try cwd.writeFile(self.io, .{ .sub_path = "trial/large", .data = large });
     }
 
     /// Tell the reader of the conflict. The daemon takes what this program prints.

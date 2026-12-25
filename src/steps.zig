@@ -276,6 +276,8 @@ pub const Steps = struct {
         while (lines.next()) |line| {
             const result = std.json.parseFromSliceLeaky(runner.Result, self.arena, line, .{}) catch continue;
             if (result.job >= results.items.len) continue;
+            // The runner could not make the file for what the program prints
+            if (std.mem.eql(u8, result.failure, @errorName(error.NoSpaceLeft))) return error.NoSpace;
             switch (results.items[result.job]) {
                 .file => |done| try self.read(folder, round, result, files, done),
                 .repository => |done| try self.readRepository(folder, round, result, files, done),
@@ -341,6 +343,7 @@ pub const Steps = struct {
     fn readRepository(self: *Steps, folder: linux.fd_t, round: []const u8, result: runner.Result, files: merging.Files, done: *DoneRepository) Error!void {
         const outcome = &done.outcome;
         const code = try self.readEnd(folder, result, &outcome.step) orelse return;
+        if (code == git.no_space) return error.NoSpace;
         if (code == git.failed) return;
         if (code == git.unfinished or code == git.unfinished_in_parent) {
             const parent = self.labels.their[0..std.mem.findScalar(u8, self.labels.their, '@').?];
