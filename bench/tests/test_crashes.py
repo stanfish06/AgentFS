@@ -1,0 +1,330 @@
+"""What is left of a rebase after a crash, a power loss or on a full disk."""
+
+import contextlib
+import os
+import random
+import signal
+import subprocess
+import threading
+import time
+from collections import Counter
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from .daemon import AGENT, REAL_ROOT, Daemon, Disk, Refused, Sandbox, refused
+from .work import IMMUTABLE, File, look, set_flag, write
+
+if not REAL_ROOT:
+    pytest.skip("the daemon needs real root", allow_module_level=True)
+
+
+def files(folder: Path) -> dict[str, tuple[object, ...]]:
+    """What is in a view, without its build folder and inode numbers."""
+    found: dict[str, File] = look(folder)
+    return {path: file[1:] for path, file in found.items() if "dist" not in path.split("/")}
+
+
+class Story:
+    """A branch with work of its own, and a parent that changes many files in every round."""
+
+    def __init__(self, daemon: Daemon) -> None:
+        self.daemon = daemon
+        daemon.call("create", uid=AGENT, gid=AGENT, build=["web/dist"])
+        self.main = daemon.view()
+        write(self.main, {f"{folder}/{n}": "0" for folder in ("web", "docs") for n in range(40)})
+        self.child = daemon.branch("child")
+        self.folder, self.round = "web", 0
+        self.random = random.Random(3)
+
+    def go_on(self) -> None:
+        """Change files on both sides, one of them in both. A folder gets another name."""
+        self.round += 1
+        text, old = f"round {self.round}", self.folder
+        self.folder = {"web": "site", "site": "web"}[old]
+        if (self.main / old / "dist").exists():
+            (self.main / old / "dist").rmdir()
+        (self.main / old).rename(self.main / self.folder)
+        for name in (self.folder, "docs"):
+            for path in (self.main / name).iterdir():
+                if path.is_file():
+                    path.write_text(text)
+        write(self.main, {"both": text, f"docs/new {self.round}": text})
+        (self.main / f"docs/new {self.round - 5}").unlink(missing_ok=True)
+        self.target = self.daemon.call("checkpoint", view="main")["checkpoint"]
+        own = {"both": f"own {text}", "own": text}
+        write(self.child, own)
+        if (self.child / "web/dist").exists():
+            (self.child / "web/dist/out").write_text("built")
+
+        self.base = self.state()["base"]
+        self.before = files(self.child)
+        self.after = files(self.daemon.saved(self.target)) | {
+            name: file for name, file in self.before.items() if name in own
+        }
+
+    def state(self) -> dict[str, str]:
+        return next(view for view in self.daemon.call("views") if view["view"] == "child")
+
+    def is_half_written(self) -> bool:
+        history = self.daemon.store / "workspaces/w/checkpoints/child"
+        note = "trusted.agentfs.writing"
+        return note in os.listxattr(history) and os.getxattr(history, note) != b""
+
+    def check(self) -> str:
+        """The branch has its old files or the new ones, and the rest of its state fits them."""
+        now, base = files(self.child), self.state()["base"]
+        conflicts = [each["path"] for each in self.daemon.call("conflicts", view="child")]
+        if base == self.base:
+            assert now == self.before and conflicts == []
+            return "as before"
+        assert base == self.target and now == self.after and conflicts == ["both"]
+        return "done"
+
+    def finish(self) -> float:
+        """Do the rebase if it did not happen. Returns how long it took."""
+        start = time.monotonic()
+        if self.check() == "as before":
+            self.daemon.call("rebase", view="child")
+        took = time.monotonic() - start
+        assert self.check() == "done"
+        self.daemon.call("resolve", view="child")
+        return took
+
+
+def test_killed_daemon(daemon: Daemon, sandbox: Callable[[str], Sandbox]) -> None:
+    """Kill the daemon at random moments, sometimes again while it starts."""
+    story = Story(daemon)
+    box = sandbox("box")
+    box.run(["sleep", "600"], story.child)
+    daemon.call("attach", view="child", cgroup=str(box.cgroup))
+    story.go_on()
+    usual = story.finish()
+    ends = Counter[str]()
+    for _ in range(80):
+        story.go_on()
+        with ThreadPoolExecutor(1) as pool:
+            job = pool.submit(daemon.call, "rebase", view="child")
+            time.sleep(story.random.uniform(0, usual * 1.2))
+            daemon.stop(signal.SIGKILL)
+            ends["answered"] += job.exception() is None
+        ends["half written"] += story.is_half_written()
+        ends["paused"] += box.frozen
+        if story.random.random() < 0.5:
+            daemon.launch()
+            time.sleep(story.random.uniform(0, 0.03))
+            daemon.stop(signal.SIGKILL)
+        daemon.start()
+        assert not box.frozen and daemon.leftovers() == []
+        end = story.check()
+        assert end == "done" or job.exception() is not None
+        ends[end] += 1
+        usual = story.finish()
+        assert daemon.leftovers() == []
+    assert min(ends[each] for each in ("half written", "as before", "done", "answered")) > 0, ends
+
+
+def test_power_loss(disk: Disk) -> None:
+    """What the disk has at any moment is the old state or the new one."""
+    daemon = disk.daemon
+    daemon.start()
+    story = Story(daemon)
+    daemon.call("branch", **{"from": "main"}, view="busy")
+    ends = Counter[str]()
+    for _ in range(3):
+        story.go_on()
+        # Files that no program waited for can be lost
+        os.sync()
+        copies, is_done = [], threading.Event()
+
+        def save(is_done: threading.Event = is_done) -> None:
+            """Every checkpoint of another view writes out what is there of the rebase."""
+            while not is_done.is_set():
+                daemon.call("checkpoint", view="busy")
+
+        with ThreadPoolExecutor(2) as pool:
+            others = pool.submit(save)
+            job = pool.submit(daemon.call, "rebase", view="child")
+            try:
+                while not job.done():
+                    copies.append(disk.copy(f"copy-{len(copies)}"))
+                copies.append(disk.copy(f"copy-{len(copies)}"))
+            finally:
+                is_done.set()
+            others.result()
+        assert daemon.stop() == 0
+        disk.unmount()
+        for copy in copies:
+            copy.replace(disk.image)
+            disk.mount()
+            ends["half written"] += story.is_half_written()
+            daemon.start()
+            assert daemon.leftovers() == []
+            end = story.check()
+            ends[end] += 1
+            assert daemon.stop() == 0
+            disk.unmount()
+        # The last one was made after the answer
+        assert end == "done"
+        disk.mount()
+        daemon.start()
+        story.finish()
+    assert min(ends[each] for each in ("half written", "as before", "done")) > 0, ends
+    assert daemon.stop() == 0
+
+
+class Filler:
+    """Uses up the disk: the space for data once, and that for names as often as asked."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder, self.names = folder, list[Path]()
+        folder.mkdir()
+        with (folder / "big").open("wb", buffering=0) as big, contextlib.suppress(OSError):
+            while big.write(bytes(4 << 20)):
+                os.fsync(big.fileno())
+        # Lists of changes need some
+        os.truncate(folder / "big", (folder / "big").stat().st_size - (8 << 20))
+        os.sync()
+
+    def fill(self) -> None:
+        with contextlib.suppress(OSError):
+            while True:
+                path = self.folder / f"name {len(self.names)}"
+                path.touch()
+                self.names.append(path)
+                os.setxattr(path, "user.fill", os.urandom(3500))
+        os.sync()
+
+    def free(self, count: int) -> None:
+        for _ in range(min(count, len(self.names))):
+            self.names.pop().unlink()
+        os.sync()
+
+
+def test_full_disk(disk: Disk, sandbox: Callable[[str], Sandbox]) -> None:
+    """Send a request again and again while the disk gets a little emptier."""
+    daemon = disk.daemon
+    daemon.start()
+    story = Story(daemon)
+    box = sandbox("box")
+    box.run(["sleep", "600"], story.child)
+    daemon.call("attach", view="child", cgroup=str(box.cgroup))
+    story.go_on()
+    story.finish()
+    story.go_on()
+    filler = Filler(disk.mounted / "fill")
+    filler.fill()
+    failures = 0
+    while filler.names:
+        try:
+            daemon.call("rebase", view="child")
+            break
+        except Refused as error:
+            # Not `HalfWritten`: it has to notice before it changes a file
+            assert str(error) == "NoSpace"
+            assert story.check() == "as before" and not box.frozen and daemon.leftovers() == []
+            if not failures:
+                # The way out of a full disk
+                daemon.call("forget", checkpoint="main@1")
+            failures += 1
+        filler.free(100)
+    assert failures > 0
+    assert story.check() == "done" and not box.frozen and daemon.leftovers() == []
+    assert daemon.stop() == 0
+
+
+@pytest.fixture
+def halfway(daemon: Daemon, sandbox: Callable[[str], Sandbox]) -> tuple[Story, Sandbox, Path]:
+    """A branch that has some of the new files and cannot go back, because nobody can replace
+    the last one of them. Its sandbox is paused."""
+    story = Story(daemon)
+    box = sandbox("box")
+    box.run(["sleep", "600"], story.child)
+    daemon.call("attach", view="child", cgroup=str(box.cgroup))
+    stuck = story.child / "docs/0"
+    while not story.is_half_written():
+        if story.round:
+            daemon.start()
+            story.finish()
+        story.go_on()
+        inode = stuck.stat().st_ino
+        with ThreadPoolExecutor(1) as pool:
+            job = pool.submit(daemon.call, "rebase", view="child")
+            while stuck.stat().st_ino == inode and not job.done():
+                pass
+            daemon.stop(signal.SIGKILL)
+    set_flag(stuck, IMMUTABLE)
+    daemon.start()
+    return story, box, stuck
+
+
+def test_view_that_stays_half_written(halfway: tuple[Story, Sandbox, Path]) -> None:
+    """Nobody works in it or with it until a request can bring its files back."""
+    story, box, stuck = halfway
+    daemon = story.daemon
+    for request in (
+        lambda: daemon.call("rebase", view="child"),
+        lambda: daemon.call("checkpoint", view="child"),
+        lambda: daemon.call("branch", **{"from": "child"}, view="deep"),
+        lambda: daemon.call("attach", view="child", cgroup=str(box.cgroup)),
+        lambda: daemon.call("diff", view="child"),
+    ):
+        assert refused(request) == "HalfWritten" and box.frozen
+    assert "still half written" in daemon.log.read_text()
+    daemon.log.write_text("")
+    set_flag(stuck, 0)
+    daemon.call("rebase", view="child")
+    assert story.check() == "done" and not box.frozen and daemon.leftovers() == []
+
+
+def test_discard_a_half_written_view(halfway: tuple[Story, Sandbox, Path]) -> None:
+    story, box, _ = halfway
+    daemon = story.daemon
+    assert refused(lambda: daemon.call("discard", view="child", force=True)) == "SandboxAttached"
+    box.kill()
+    daemon.call("detach", view="child", cgroup=str(box.cgroup))
+    assert refused(lambda: daemon.call("discard", view="child")) == "HalfWritten"
+    last = daemon.call("discard", view="child", force=True)["checkpoint"]
+    # What it was before the rebase is not lost
+    assert files(daemon.saved(last)) == story.before
+    assert not box.frozen and daemon.leftovers() == []
+    # A new view of that name does not go back to it
+    write(daemon.branch("child"), {"new": "x"})
+    daemon.call("checkpoint", view="child")
+    daemon.log.write_text("")
+    daemon.stop(signal.SIGKILL)
+    daemon.start()
+    assert (daemon.view("child") / "new").read_text() == "x"
+
+
+def test_checkpoints_that_get_their_numbers_later(daemon: Daemon) -> None:
+    """The rebase itself is done. What it could not finish keeps the next request waiting."""
+    daemon.call("create", build=["dist"])
+    write(daemon.view(), {"a": "old"})
+    child = daemon.branch("child")
+    write(daemon.view(), {"a": "new"})
+    daemon.call("checkpoint", view="main")
+    # Ordinary build folders leave a checkpoint before it gets its number, but this one cannot
+    (child / "dist").rmdir()
+    write(child, {"dist/out": "built", "b": "own"})
+    set_flag(child / "dist/out", IMMUTABLE)
+    done = daemon.call("rebase", view="child")
+    assert done["checkpoint"] == "child@2" and (child / "a").read_text() == "new"
+    assert refused(lambda: daemon.call("diff", view="child")) == "NotPermitted"
+    assert "have no numbers yet" in daemon.log.read_text()
+    set_flag(child / "dist/out", 0)
+    for unfinished in daemon.leftovers():
+        command = ["btrfs", "property", "set", "-t", "subvol", unfinished, "ro", "false"]
+        subprocess.run(command, check=True)
+        set_flag(unfinished / "dist/out", 0)
+    daemon.call("checkpoint", view="child")
+    assert daemon.leftovers() == []
+    saved = [each["checkpoint"] for each in daemon.call("checkpoints", view="child")]
+    assert saved == ["child@1", "child@2", "child@3"]
+    for each, text in zip(saved, ("old", "new", "new"), strict=True):
+        assert look(daemon.saved(each)).keys() == {"a", "b"}
+        assert (daemon.saved(each) / "a").read_text() == text
+    compared = daemon.call("diff", view="child")
+    assert compared["start"] == "main@2" and [each["path"] for each in compared["own"]] == ["b"]

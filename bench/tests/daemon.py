@@ -147,11 +147,15 @@ class Sandbox:
     def frozen(self) -> bool:
         return (self.cgroup / "cgroup.freeze").read_text().strip() == "1"
 
-    def close(self) -> None:
-        (self.cgroup / "cgroup.freeze").write_text("0")
+    def kill(self) -> None:
+        """End every process, also when they are paused."""
         (self.cgroup / "cgroup.kill").write_text("1")
         while (self.cgroup / "cgroup.procs").read_text():
             time.sleep(0.005)
+
+    def close(self) -> None:
+        (self.cgroup / "cgroup.freeze").write_text("0")
+        self.kill()
         self.cgroup.rmdir()
 
 
