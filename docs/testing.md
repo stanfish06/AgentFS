@@ -38,7 +38,7 @@ flowchart LR
 | Change list | `btrfs send` names exactly the changed, deleted and renamed paths |
 | Change log | After random work, the list of a checkpoint turns the files before into the files after and names nothing else |
 | Compare branches | After random work in branches of branches, both lists of a `diff` turn the common start into each branch, also when views and checkpoints were deleted since |
-| Rebase | After random work in a parent and its branches, a branch holds the files that a model works out from the files alone, and each conflict has its three versions |
+| Rebase | After random work in a parent and its branches, a branch holds the files that a model works out from the files alone, with git for text that both changed, and each conflict has its three versions |
 | Merge programs | Text that both sides changed in different lines has both changes after a rebase. A program that fails, hangs or leaves no file makes a conflict with the reason. None can reach other files, processes or the network |
 | Merge | After random work, a branch and its parent hold the files that the model works out from both. A merge is refused only when a file would come out that neither has |
 | Agents at once | Six agents that merge into one parent and all edit one file lose no file and no line |

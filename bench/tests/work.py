@@ -27,6 +27,11 @@ Tree = dict[str, File]
 NO_CHECKSUMS, IMMUTABLE = 0x00800000, 0x10
 
 
+def is_text(content: bytes) -> bool:
+    """As git sees it, and with something in it."""
+    return content != b"" and 0 not in content[:8000]
+
+
 def look(folder: Path) -> Tree:
     """Everything below a folder."""
     return {
@@ -107,25 +112,47 @@ class Worker:
             if not path.exists(follow_symlinks=False):
                 return path
 
+    def content(self) -> bytes:
+        if self.random.random() < 0.5:
+            return self.random.randbytes(self.random.choice([0, 10, 5000, 40000]))
+        return b"".join(self.line() for _ in range(self.random.choice([3, 30])))
+
+    def line(self) -> bytes:
+        return b"%d\n" % self.random.randrange(10**9)
+
+    def change(self, content: bytes) -> bytes | None:
+        """Another line in a text, so that two views can change different ones."""
+        if not is_text(content):
+            return None
+        lines = content.splitlines(keepends=True)
+        lines[self.random.randrange(len(lines))] = self.line()
+        return b"".join(lines)
+
+    def busy_file(self) -> Path:
+        """Often one of a few, so that several views change the same ones."""
+        few = sorted(self.files, key=lambda path: path.name)[:5]
+        return self.random.choice(few if self.random.random() < 0.5 else self.files)
+
     def create(self) -> None:
         path = self.new("file")
         if self.random.random() < 0.3:
             path.mkdir()
             path /= "first"
-        path.write_bytes(self.random.randbytes(self.random.choice([0, 10, 5000, 40000])))
+        path.write_bytes(self.content())
 
     def edit(self) -> None:
-        with self.random.choice(self.files).open("r+b") as file:
-            file.seek(self.random.randrange(100))
-            file.write(self.random.randbytes(50))
-            if self.random.random() < 0.2:
+        with self.busy_file().open("r+b") as file:
+            text = self.change(file.read())
+            file.seek(0 if text else self.random.randrange(100))
+            file.write(text or self.random.randbytes(50))
+            if text or self.random.random() < 0.2:
                 file.truncate()
 
     def save(self) -> None:
         """Write a new file and rename it over the old one, as editors do."""
-        path = self.random.choice(self.files)
+        path = self.busy_file()
         temporary = path.with_name("temporary")
-        temporary.write_bytes(self.random.randbytes(3000))
+        temporary.write_bytes(self.change(path.read_bytes()) or self.random.randbytes(3000))
         temporary.replace(path)
 
     def link(self) -> None:
@@ -233,17 +260,17 @@ class Marker(Worker):
         if self.random.random() < 0.3:
             path.mkdir()
         else:
-            path.write_bytes(self.random.randbytes(self.random.choice([0, 10, 5000, 40000])))
+            path.write_bytes(self.content())
         self.mark(path)
 
     def link(self) -> None:
         self.new("link").symlink_to(self.new_mark())
 
     def save(self) -> None:
-        path = self.random.choice(self.files)
+        path = self.busy_file()
         mark = mark_of(path)
         temporary = path.with_name("temporary")
-        temporary.write_bytes(self.random.randbytes(3000))
+        temporary.write_bytes(self.change(path.read_bytes()) or self.random.randbytes(3000))
         if mark in self.moved:
             mark = self.new_mark()
         self.saved.add(mark)

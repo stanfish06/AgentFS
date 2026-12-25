@@ -4,13 +4,18 @@ Every file carries a mark, so the model knows which is which in all views. The d
 find that out from inode numbers and its lists of changes.
 """
 
+import hashlib
+import subprocess
 from collections import defaultdict
+from collections.abc import Callable
+from itertools import product
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from typing import Any, NamedTuple
 
 from .daemon import Daemon, Refused, refused
 from .lists import check, entry, read_changes
-from .work import Marker, Tree, look, look_at, mark_of, without_inodes
+from .work import Marker, Tree, is_text, look, look_at, mark_of, without_inodes
 
 
 class Known(NamedTuple):
@@ -26,6 +31,8 @@ class Known(NamedTuple):
 Files = dict[str, Known]
 # By path: the mark of each file, or its name in the model
 Marks = dict[str, str]
+# Makes one content out of the common start and those of both sides. All are digests.
+Step = Callable[[str, str, str], str | None]
 
 
 class Outcome(NamedTuple):
@@ -80,8 +87,11 @@ def follow(base: Files, way: list[Files]) -> Files:
     return before
 
 
-def combine(base: Files, own: Files, their: Files) -> tuple[Files, dict[str, set[str]]]:
-    """Every property by itself: what one side changed wins, and `own` where both did."""
+def combine(
+    base: Files, own: Files, their: Files, step: Step | None
+) -> tuple[Files, dict[str, set[str]]]:
+    """Every property by itself: what one side changed wins. Where both did, the merge step
+    gives the content, or else it is a clash and `own` wins."""
     result, clashes = Files(), defaultdict[str, set[str]](set)
     for name in base.keys() | own.keys() | their.keys():
         old, one, two = base.get(name), own.get(name), their.get(name)
@@ -90,6 +100,11 @@ def combine(base: Files, own: Files, their: Files) -> tuple[Files, dict[str, set
             assert new and not (one and two), "new on both sides"
             result[name] = new
         elif one and two:
+            contents = {file.content for file in (old, one, two)}
+            if step and len(contents) == 3 and {kind for kind, _ in contents} == {"file"}:
+                made = step(old.content[1], one.content[1], two.content[1])
+                if made:
+                    one, two = (side._replace(content=("file", made)) for side in (one, two))
             values = []
             for part, x, y, z in zip(Known._fields, old, one, two, strict=True):
                 if y not in (x, z) and x != z:
@@ -188,6 +203,8 @@ class Family:
         self.workers = {"main": Marker(daemon.view(), seed, self.names)}
         self.random = self.workers["main"].random
         self.trees, self.marks = dict[str, Tree](), dict[str, Marks]()
+        # By digest
+        self.texts = dict[str, bytes]()
         # Per view: its parent, the checkpoint it goes on from, its marks for those of its
         # parent, and all marks it ever had
         self.parents = dict[str, str]()
@@ -200,9 +217,26 @@ class Family:
     def tree(self, checkpoint: str) -> Tree:
         if checkpoint not in self.trees:
             folder = self.daemon.saved(checkpoint)
-            self.trees[checkpoint] = look(folder)
-            self.marks[checkpoint] = marks_in(folder, self.trees[checkpoint])
+            tree = self.trees[checkpoint] = look(folder)
+            self.marks[checkpoint] = marks_in(folder, tree)
+            for path, file in tree.items():
+                if file.kind == "file" and file.content not in self.texts:
+                    content = (folder / path).read_bytes()
+                    if is_text(content):
+                        self.texts[file.content] = content
         return self.trees[checkpoint]
+
+    def merge_lines(self, base: str, own: str, their: str) -> str | None:
+        """What git makes of a text, if it finds no conflict."""
+        versions = {"own": own, "base": base, "their": their}
+        if not all(digest in self.texts for digest in versions.values()):
+            return None
+        with TemporaryDirectory() as folder:
+            for name, digest in versions.items():
+                (Path(folder) / name).write_bytes(self.texts[digest])
+            command = ["git", "merge-file", "--stdout", "--quiet", *versions]
+            done = subprocess.run(command, cwd=folder, capture_output=True, check=False)
+        return None if done.returncode else hashlib.sha256(done.stdout).hexdigest()
 
     def way(self, first: str, last: str) -> list[str]:
         """All checkpoints of a view from one to another."""
@@ -268,7 +302,7 @@ class Family:
         assert self.tree(before) == own and self.tree(after) == look(self.daemon.view(view))
 
         same, earlier = self.check_lists(target, before, after, answer["files"])
-        self.check_conflicts((base, before, target), after, answer["conflicts"])
+        self.check_conflicts((base, before, target), after, answer)
         if above[0] == self.parents[view]:
             end = self.check_result(base, target, before, after, same, answer["conflicts"])
         else:
@@ -299,17 +333,17 @@ class Family:
         places = check(self.tree(target), self.tree(after), own, exact=True)
         return {now: self.marks[target][path] for path, now in places.items()}, earlier
 
-    def check_conflicts(
-        self, checkpoints: tuple[str, str, str], after: str, conflicts: Any
-    ) -> None:
+    def check_conflicts(self, checkpoints: tuple[str, str, str], after: str, answer: Any) -> None:
         """The three versions of each file are there, and nothing that a side wrote is lost."""
         base, own, their = (
             {file.content for file in self.tree(each).values() if file.kind == "file"}
             for each in checkpoints
         )
         there = {file.content for file in self.tree(after).values()}
-        for conflict in conflicts:
+        texts = [each & self.texts.keys() for each in (base, own, their)]
+        for conflict in answer["conflicts"]:
             versions = {each.name: look_at(each) for each in Path(conflict["folder"]).iterdir()}
+            assert ("merged" in versions) == conflict["merged"]
             for side, checkpoint in zip(("base", "own", "their"), checkpoints, strict=True):
                 path = conflict[side]
                 if path is None or conflict["kind"] == "folder":
@@ -326,9 +360,20 @@ class Family:
                     for path, file in self.tree(checkpoints[2]).items()
                     if PurePosixPath(path).is_relative_to(left_out)
                 }
-        assert own - base <= there and their - base <= there
+        # Any other version that is gone is part of a merged file
+        for lost in own - base - there:
+            assert any(
+                self.merge_lines(b, lost, t) in there for b, t in product(texts[0], texts[2])
+            )
+        for lost in their - base - there:
+            assert any(
+                self.merge_lines(b, o, lost) in there for b, o in product(texts[0], texts[1])
+            )
+        self.seen["files merged"] += len(answer["merged"])
 
-    def work_out(self, base: str, target: str, before: str) -> Outcome | None:
+    def work_out(
+        self, base: str, target: str, before: str, step: Step | None = None
+    ) -> Outcome | None:
         """What a view and its parent become. None when the model cannot tell."""
         view = before.split("@")[0]
         old = self.files(base)
@@ -338,12 +383,13 @@ class Family:
             their = follow(old, [self.files(each) for each in self.way(base, target)])
         except Unclear:
             return None
-        return Outcome(old, own, their, *fit_together(old, own, their, *combine(old, own, their)))
+        together = fit_together(old, own, their, *combine(old, own, their, step))
+        return Outcome(old, own, their, *together)
 
     def check_result(
         self, base: str, target: str, before: str, after: str, same: Marks, conflicts: Any
     ) -> str:
-        outcome = self.work_out(base, target, before)
+        outcome = self.work_out(base, target, before, self.merge_lines)
         if not outcome:
             return "unclear"
         _, _, their, expected, clashes, _ = outcome
@@ -407,9 +453,9 @@ class Family:
                 new[path] = None
         for path, old in new.items():
             mark = self.workers[view].mark(self.daemon.view(view) / path, old)
-            # A link with another target is a new file for the daemon
-            if self.tree(after)[path].kind != "link":
-                marks[path] = mark
+            # A link with another target is a new file for the daemon, and the old one is gone
+            is_link = self.tree(after)[path].kind == "link"
+            marks[path] = Marker.new_mark() if is_link else mark
         known.update(marks.values())
         return new != {}
 

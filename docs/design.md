@@ -387,7 +387,7 @@ Alternatives:
 - Another rebase after any change in the parent, as D11 had it: the parent moves while a branch is built and tested. In measurements of feder-cr/git-ai, 50 agents that raced for one branch needed 28 attempts for each change that got in, and 1 with a queue.
 - Move each checkpoint of the branch by itself, as `git rebase` does with commits: the same conflict can come up at every step.
 
-Evidence: `test_random_rebases` lets agents work in a parent and its branches, rebases these, also onto another parent, and compares every file with what a simple model says. In 320 such histories, all 2,032 rebases that the model covers gave its result. `test_random_merges` adds merges. In 80 histories, all 804 merges that the model covers left the branch and the parent with the files it gave, and 217 of them went into a parent that had changed other files meanwhile. The model also gave a reason for each of the 476 refusals it covers.
+Evidence: `test_random_rebases` lets agents work in a parent and its branches, rebases these, also onto another parent, and compares every file with what a simple model says. In 320 such histories, all 2,032 rebases that the model covers gave its result. In 90 more with text that several views edit, it covered 552 rebases with 92 files that git merged, and all gave its result. `test_random_merges` adds merges. In 80 histories, all 804 merges that the model covers left the branch and the parent with the files it gave, and 217 of them went into a parent that had changed other files meanwhile. The model also gave a reason for each of the 476 refusals it covers.
 
 Consequences:
 
