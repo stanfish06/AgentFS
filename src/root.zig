@@ -4,6 +4,7 @@ pub const btrfs = @import("btrfs.zig");
 pub const changes = @import("changes.zig");
 pub const freezer = @import("freezer.zig");
 pub const log = @import("log.zig");
+pub const merge = @import("merge.zig");
 pub const mount = @import("mount.zig");
 pub const server = @import("server.zig");
 pub const store = @import("store.zig");
@@ -14,6 +15,7 @@ test {
     _ = changes;
     _ = freezer;
     _ = log;
+    _ = merge;
     _ = mount;
     _ = server;
     _ = store;
