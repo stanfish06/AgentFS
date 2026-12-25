@@ -5,7 +5,7 @@
 # .vm/output.log has the output while it runs, .vm/console.log the boot messages.
 set -euo pipefail
 
-VM_TIMEOUT="${VM_TIMEOUT:-15m}" # the VM is stopped after this long
+VM_TIMEOUT="${VM_TIMEOUT:-45m}" # the VM is stopped after this long, in case a test hangs
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 [[ $# -eq 1 ]] || {
