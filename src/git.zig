@@ -512,7 +512,20 @@ const Merger = struct {
             }
         }
         if (self.head.branch) |branch| try self.mergeBranchOfHead(branch);
-        if (self.open) |open| _ = try self.keep(self.task.their, self.their.head.branch orelse "refs/HEAD", open.commit);
+        if (self.open) |open| if (!try self.isNamed(open.commit)) {
+            _ = try self.keep(self.task.their, self.their.head.branch orelse "refs/HEAD", open.commit);
+        };
+        try self.dropKept();
+    }
+
+    /// Whether a reference leads to a commit. The next fetch can move one to a remote.
+    fn isNamed(self: *Merger, id: []const u8) !bool {
+        for ([_][]const []const u8{ self.own.references.keys(), self.updates.keys() }) |names| for (names) |name| {
+            if (!std.mem.startsWith(u8, name, "refs/remotes/") and same(self.valueOf(name), id)) return true;
+        };
+        // The branch of the parent can be merged already, when the view has another one
+        const branch = self.valueOf(self.their.head.branch orelse return false) orelse return false;
+        return try self.isAncestor(id, branch) orelse false;
     }
 
     fn mergeBranchOfHead(self: *Merger, branch: []const u8) !void {
@@ -532,8 +545,44 @@ const Merger = struct {
     /// Decide about a reference that both sides moved.
     fn mergeReference(self: *Merger, name: []const u8, own: []const u8, their: []const u8) !void {
         if (std.mem.startsWith(u8, own, link) or std.mem.startsWith(u8, their, link)) return;
+        if (std.mem.startsWith(u8, name, kept)) {
+            // Commits of a third view wait on both sides
+            if (!(try self.isAncestor(their, own) orelse false)) _ = try self.keep(self.task.their, name, their);
+            return;
+        }
+        if (std.mem.startsWith(u8, name, "refs/heads/")) switch (try self.join(own, their, name, name)) {
+            .commit => |new| return if (!std.mem.eql(u8, new, own)) try self.updates.put(self.arena, name, new),
+            .conflict => |files| {
+                self.is_complete = false;
+                return self.say("{s} has commits in {s} that do not merge without help. Switch to it and run `git merge {s}`. Conflicts: {s}", .{
+                    short(name), self.task.their, try self.keep(self.task.their, name, their), try self.namesIn(files),
+                });
+            },
+            .no_commits => {},
+        };
+        // Whoever asked the other repository last knows how it is
+        if (std.mem.startsWith(u8, name, "refs/remotes/")) {
+            if (try self.isNewer(their, own)) try self.updates.put(self.arena, name, their);
+            return;
+        }
         self.is_complete = false;
         self.say("Both sides changed {s}. The one of {s} is {s} now.", .{ name, self.task.their, try self.keep(self.task.their, name, their) });
+    }
+
+    fn isNewer(self: *Merger, new: []const u8, old: []const u8) !bool {
+        if (try self.isAncestor(old, new) orelse false) return true;
+        if (try self.isAncestor(new, old) orelse false) return false;
+        // The branch was rewritten there
+        return try self.timeOf(new) > try self.timeOf(old);
+    }
+
+    fn timeOf(self: *Merger, commit_id: []const u8) !u64 {
+        return std.fmt.parseInt(u64, try self.need("own", &.{ "log", "-1", "--format=%ct", commit_id, "--" }, ""), 10);
+    }
+
+    /// What a reference has after the merge
+    fn valueOf(self: *const Merger, name: []const u8) ?[]const u8 {
+        return if (self.updates.get(name)) |value| value else self.own.references.get(name);
     }
 
     /// Give a commit that did not come in a name in the view. Returns it as git commands take
@@ -551,6 +600,17 @@ const Merger = struct {
         // A name in git cannot have two dots in a row, or end like a lock
         std.mem.replaceScalar(u8, folder[kept.len..], '.', '_');
         return folder;
+    }
+
+    /// Delete the names of commits that somebody merged since.
+    fn dropKept(self: *Merger) !void {
+        for (self.own.references.keys(), self.own.references.values()) |name, value| {
+            if (!std.mem.startsWith(u8, name, kept) or self.updates.contains(name)) continue;
+            const end = std.mem.findScalarPos(u8, name, kept.len, '/') orelse continue;
+            const first = try std.mem.concat(self.arena, u8, &.{ "refs/", name[end + 1 ..] });
+            const new = (if (std.mem.eql(u8, first, "refs/HEAD")) self.head.commit else self.valueOf(first)) orelse continue;
+            if (same(new, value) or try self.isAncestor(value, new) orelse false) try self.updates.put(self.arena, name, null);
+        }
     }
 
     fn writeReferences(self: *Merger) !void {

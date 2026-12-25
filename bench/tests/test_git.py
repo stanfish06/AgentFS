@@ -141,6 +141,68 @@ def test_unfinished_merge_in_the_parent(daemon: Daemon) -> None:
     assert rebase(daemon)["merged"] == [".git"]
 
 
+def test_commits_that_do_not_merge(daemon: Daemon) -> None:
+    """They have a name in the view, so no later merge drops them."""
+    child, main = start(daemon), daemon.view()
+    names = [f"a file with a rather long name {number}" for number in range(100)]
+    commit(main, "many", {name: lines() for name in names})
+    git(main, "branch", "feature")
+    rebase(daemon)
+    tips = {}
+    for view in (child, main):
+        git(view, "switch", "--quiet", "feature")
+        tips[view.name] = commit(view, "feature", {"a": lines(l3=view.name)})
+        git(view, "switch", "--quiet", "main")
+        commit(view, "all", {name: lines(l3=view.name) for name in names})
+    # However many files there are to talk about
+    message = about_git(rebase(daemon))["message"]
+    assert "`git merge agentfs/main/heads/feature`" in message
+    references = read_state(child).references
+    assert references["refs/heads/feature"] == tips["child"]
+    assert references["refs/agentfs/main/heads/feature"] == tips["main"]
+
+    git(child, "add", "--all")
+    git(child, "commit", "--quiet", "--no-edit")
+    git(child, "switch", "--quiet", "feature")
+    assert not can_git(child, "merge", "agentfs/main/heads/feature")
+    commit(child, "together", {"a": lines(l3="both")})
+    git(child, "switch", "--quiet", "main")
+    daemon.call("resolve", view="child")
+    daemon.call("merge", view="child")
+    assert read_state(main) == read_state(child)
+
+    # The names go once the commits came in
+    for view in (child, main):
+        commit(view, "next", {view.name: "next\n"})
+    assert not rebase(daemon)["conflicts"]
+    assert set(read_state(child).references) == {"refs/heads/feature", "refs/heads/main"}
+
+
+def test_branches_that_both_moved(daemon: Daemon) -> None:
+    """Git merges one that nobody is on as well. Of a branch of a remote, the newer one counts."""
+    main = make_project(daemon, {"a": lines()})
+    first = git(main, "rev-parse", "HEAD")
+    git(main, "branch", "feature")
+    child = daemon.branch("child")
+    tips = []
+    for view in (child, main):
+        git(view, "switch", "--quiet", "feature")
+        tips.append(commit(view, "feature", {view.name: lines()}))
+        git(view, "switch", "--quiet", "main")
+    own, their = tips
+    for view, here, there in ((child, own, first), (main, first, their)):
+        git(view, "update-ref", "refs/remotes/hub/here", here)
+        git(view, "update-ref", "refs/remotes/hub/there", there)
+    answer = rebase(daemon)
+    assert answer["merged"] == [".git"] and not answer["conflicts"]
+    assert git(child, "log", "-1", "--format=%P", "feature") == f"{own} {their}"
+    after = read_state(child)
+    assert (after.branch, after.commit, set(after.files)) == ("refs/heads/main", first, {"a"})
+    assert after.references["refs/remotes/hub/here"] == own
+    assert after.references["refs/remotes/hub/there"] == their
+    assert not after.dirty
+
+
 def test_submodule(daemon: Daemon) -> None:
     """Its repository is in `.git/modules`, and its files are elsewhere."""
     child, main = start(daemon), daemon.view()

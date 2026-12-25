@@ -9,7 +9,10 @@ A repository is one unit. When only one side changed it, the other side gets its
 | Part | After a rebase |
 | --- | --- |
 | HEAD | On the branch that the view had. It ends at a commit that contains the commits of both sides: one of the two, or a new merge commit as from `git pull`. When only the parent moved HEAD, the view follows it |
-| Other references | As on the side that made, moved or deleted them. What one side deleted comes back when the other one went on with it. One that both sides moved is a conflict |
+| Other references | As on the side that made, moved or deleted them. What one side deleted comes back when the other one went on with it |
+| Branches that both moved | At a commit that contains the commits of both, like HEAD |
+| Branches of a remote that both moved | The newer one |
+| Tags that both moved | The one of the view, and a conflict |
 | Index | What was staged on either side is still staged |
 | Files of the project | Merged one by one like all files, with the uncommitted changes of both sides |
 | Objects | Those of both sides |
@@ -31,7 +34,7 @@ git commit
 agentfs resolve WORKSPACE VIEW
 ```
 
-No commit gets lost. One that did not come together with the others has a name under `refs/agentfs` in the view, such as `refs/agentfs/main/heads/feature` for the branch `feature` of the view `main`. `git merge agentfs/main/heads/feature` takes it in.
+No commit gets lost. One that did not come together with the others has a name under `refs/agentfs` in the view, such as `refs/agentfs/main/heads/feature` for the branch `feature` of the view `main`. The message of the conflict says on which branch to run `git merge agentfs/main/heads/feature`. The next rebase after that removes the name.
 
 ## When git cannot merge
 
