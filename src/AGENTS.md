@@ -1,12 +1,16 @@
 # src
 
-The kernel layer: btrfs subvolumes, snapshots and mounts through direct system calls. The daemon will be built on it. Read `docs/architecture.md` (Storage, Failure handling) and records D7 to D10 in `docs/design.md`.
+The daemon, its command line client and the system calls below them. Read `docs/architecture.md` (Contracts, Storage, Failure handling) and records D7, D9, D10 and D16 in `docs/design.md`.
 
 ## Layout
 
-- `src/btrfs.zig`: create, snapshot and delete subvolumes, switch them between writable and read-only.
-- `src/mount.zig`: overlay and bind mounts. Overlays are only used by the benchmark.
-- `src/sys.zig`: maps errno values to errors, opens folders, splits paths.
+- `src/main.zig`: the `agentfs` program, daemon and client.
+- `src/server.zig`: the socket and the requests.
+- `src/store.zig`: workspaces, views, checkpoints and the clean-up after a crash.
+- `src/freezer.zig`: pauses sandboxes and remembers which.
+- `src/btrfs.zig`: subvolumes and snapshots.
+- `src/mount.zig`: overlay and bind mounts, used by the benchmark.
+- `src/sys.zig`: errors, folders, attributes and clocks.
 - `src/kernel_headers.h`: headers the tests compare our structs with.
 
 ## Rules
@@ -15,3 +19,7 @@ The kernel layer: btrfs subvolumes, snapshots and mounts through direct system c
 - Before using a system call wrapper from `std.os.linux`, compare its arguments with the kernel's (D7).
 - Structs passed to the kernel are `extern struct` with a test against `src/kernel_headers.h`.
 - An operation of several steps undoes the finished ones with `errdefer` (D7).
+- Open a path inside a view with `sys.openBeneath`. Programs in the sandbox control what is there.
+- Between freeze and thaw do only what has to happen while the sandboxes stand still (D10).
+- New state goes into an attribute or a folder, never into a second record (D16).
+- A change here needs `make checks-vm`.

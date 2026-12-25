@@ -9,7 +9,7 @@ NAMESPACE := unshare --mount $(if $(filter 0,$(shell id -u)),,--user --map-root-
 PYTHON := $(CURDIR)/bench/.venv/bin/python
 
 .PHONY: help setup build docs fmt lint test check volume volume-down volume-status volume-remove \
-	fetch checks checks-vm bench bench-quick bench-vm
+	daemon fetch checks checks-vm bench bench-quick bench-vm
 
 help: ## List targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -53,6 +53,12 @@ volume-status: ## Show the volume and the size of its image
 
 volume-remove: ## Delete the volume image, after a prompt
 	scripts/volume.sh remove
+
+daemon: build ## Run the daemon on the mounted volume (asks for your sudo password)
+	@mountpoint -q $(AGENTFS_VOLUME) || { echo "no volume at $(AGENTFS_VOLUME); run 'make volume'"; exit 1; }
+	mkdir -p $(AGENTFS_VOLUME)/store
+	sudo $(CURDIR)/zig-out/bin/agentfs serve --store $(AGENTFS_VOLUME)/store \
+		--socket $(CURDIR)/.volume/agentfs.sock --owner $(shell id -u)
 
 checks: build ## Run the correctness checks on the mounted volume
 	@mountpoint -q $(AGENTFS_VOLUME) || { echo "no volume at $(AGENTFS_VOLUME); run 'make volume'"; exit 1; }

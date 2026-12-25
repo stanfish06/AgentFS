@@ -21,7 +21,7 @@ flowchart LR
 | Docs | agentdoc | Links, cited sections, decision IDs, route budget | `make docs` |
 | Lint | zig fmt, ruff, ty, shellcheck, shfmt, nixfmt | Format, lint and types | `make lint` |
 | Unit | zig test | Struct layouts and request numbers against the kernel headers, path handling | `make test` |
-| Checks | pytest on real btrfs | The behaviour D8 to D10 rest on | `make checks-vm` or `make checks` |
+| Checks | pytest on real btrfs | The behaviour D8 to D10 rest on, and the daemon with real sandboxes | `make checks-vm` or `make checks` |
 | Benchmark | fio, real builds, `bench/small_files.zig` | Speed, memory and disk use of the candidates | `make bench` |
 
 ## End-to-end flows
@@ -32,11 +32,16 @@ flowchart LR
 | Checkpoint and restore | After random changes, every restored state equals the folder as it was |
 | Checkpoint under writers | Every write that returned before the pause is in the checkpoint, in order |
 | Shared view | Eight processes lock, append and rename in one view without losing a line |
+| Daemon killed | After 40 kills under load, every answered request is in effect, nothing unfinished is left and no sandbox stays frozen |
+| Power loss | A copy of the disk taken right after an answer holds what the answer reported |
+| Hostile view | Links, nested subvolumes and bad names never reach a file outside the view |
 | Change list | `btrfs send` names exactly the changed, deleted and renamed paths |
 
 ## Environment
 
 `make checks-vm` starts a throwaway VM with a blank btrfs disk. It needs KVM and no root. It runs the checks twice, as an ordinary user and as root.
+
+The tests of the daemon need real root and run only in the VM.
 
 `make checks` and `make bench` run on this machine and need the volume. `make volume` creates it as an image file in `.volume/` and asks for the sudo password to mount it. After a reboot, run it again.
 

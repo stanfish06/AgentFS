@@ -1,11 +1,17 @@
-//! AgentFS kernel layer: btrfs subvolumes and mounts through direct system calls.
+//! AgentFS: btrfs calls, the store of workspaces built on them, and its daemon.
 
 pub const btrfs = @import("btrfs.zig");
+pub const freezer = @import("freezer.zig");
 pub const mount = @import("mount.zig");
+pub const server = @import("server.zig");
+pub const store = @import("store.zig");
 pub const sys = @import("sys.zig");
 
 test {
     _ = btrfs;
+    _ = freezer;
     _ = mount;
+    _ = server;
+    _ = store;
     _ = sys;
 }

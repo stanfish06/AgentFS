@@ -21,6 +21,7 @@ A record that begins with "Decided" was chosen by the project owner. One that be
 | D13 | Merge steps are programs chosen by path | One text merge for everything |
 | D14 | Folders of a live workspace can go idle | Whole branches only |
 | D15 | Agents link dependencies from one package store | Installed packages in each view |
+| D16 | The folders of the store are the only record | A database beside the store |
 
 ## D1. The store is btrfs
 
@@ -91,7 +92,7 @@ Alternatives:
 
 - `.gitignore` as the list: idle branches would lose files nobody can rebuild.
 
-Consequences: An unknown large folder is kept until the policy file names it.
+Consequences: An unknown large folder is kept until the policy file names it. The daemon does not look for the folders of known languages yet, so today it drops only what the policy names. `discard` takes a last checkpoint before it deletes a view, and only `forget` deletes a state for good.
 
 ## D6. Agents can share one view
 
@@ -165,7 +166,7 @@ decision D8
 
 ## D9. Build folders are subvolumes of their own
 
-Proposed. Replaces deleting build folders from each checkpoint in the first draft.
+Decided. Replaces deleting build folders from each checkpoint in the first draft.
 
 Context: A checkpoint should not keep build output, because it would hold the disk space of every old build.
 
@@ -175,11 +176,15 @@ Alternatives:
 
 - Delete build folders from the checkpoint: the time grows with their size, and on overlayfs the old build folder of the layer below shows through, beside a newer lockfile.
 
-Consequences: The daemon has to know a build folder when it is created. A folder that a tool creates itself is an ordinary folder until the daemon converts it. A rename between a build folder and the rest of the view is a copy.
+Consequences: The daemon has to know the build folders, so the policy of a workspace lists their paths. It creates them as subvolumes when a view opens and at each checkpoint, where the path is free or an empty folder.
+
+A tool can delete a build folder and make an ordinary one. The daemon does not swap that one, because running programs hold it open. It takes the checkpoint with the folder and deletes it from there after the sandboxes run again, which costs time but no pause.
+
+A rename between a build folder and the rest of the view is a copy.
 
 ## D10. A checkpoint pauses the sandbox
 
-Proposed.
+Decided.
 
 Context: btrfs writes out one file after another before it takes a snapshot. A process that keeps writing meanwhile can leave a snapshot that holds a later write without an earlier one, and in 3 of 1,600 checks a write that had returned was missing.
 
@@ -190,11 +195,11 @@ Alternatives:
 - Snapshot between two tool calls without a pause: background processes keep writing.
 - `syncfs` before the snapshot: no returned write was missing, but the order between files still broke, and it writes out the data of every other agent.
 
-Consequences: The pause lasts as long as the snapshot, which grows with the data not yet on disk. The application has to allow the freeze, for example through the cgroup of the container.
+Consequences: The pause lasts as long as the snapshot, which grows with the data not yet on disk. The daemon uses the cgroup v2 freezer, which stops processes only between system calls. The application names the cgroup of each sandbox with `attach`; for Docker that is the cgroup of the container. Processes outside an attached cgroup are not paused.
 
 ## D11. A merge happens in a branch first
 
-Proposed. Replaces writing merged files straight into the parent.
+Decided. Replaces writing merged files straight into the parent.
 
 Context: The parent's agent may be working. A merge that fails halfway would leave it with a mix.
 
@@ -277,3 +282,25 @@ Consequences:
 - A checkpoint holds links, not packages. Restoring an old one can need a package that the store no longer has, and then an install.
 - A read-only store works for pnpm builds, but nobody can add packages. uv refuses even an unchanged `uv sync`.
 - Tools that do not follow links out of the project folder may fail. Only Vite, TypeScript and Python imports were tried.
+
+## D16. The folders of the store are the only record
+
+Proposed.
+
+Context: A crash between a snapshot and a note about it elsewhere would leave the two in disagreement.
+
+Decision: A view or checkpoint exists when its subvolume has its real name. Work in progress has a name starting with `.new-` or `.old-` and is renamed in one step at the end. A plain checkpoint needs no rename, because a snapshot appears in one step. Facts such as the note, the time and the base are attributes on the view, which the snapshot copies. Their names start with `trusted.`, so only root outside a container can read or change them.
+
+Alternatives:
+
+- A database beside the store: a second record that has to be repaired after each crash, and that a copy of the volume can miss.
+
+Evidence: `test_killed_daemon` kills the daemon 40 times while 6 agents work. After each restart every answered request is in effect and nothing unfinished is left.
+
+Consequences: Listing reads one attribute per view or checkpoint. A copy of the store must keep `trusted.*` attributes, which `btrfs send` does.
+
+```text
+decision D16
+  at src/store.zig "fn recover"
+  at bench/tests/test_daemon.py "def test_killed_daemon"
+```

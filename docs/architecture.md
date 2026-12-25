@@ -2,7 +2,7 @@
 
 How the parts of AgentFS fit together. The reasons behind each choice are records in `docs/design.md`; this file says what exists and how it connects.
 
-Built so far: the kernel layer in `src/` and the benchmark in `bench/`. Everything about the daemon is a plan.
+Built so far: the daemon with workspaces, branches, checkpoints and restore, and the benchmark. Merging, rights, events, quotas and idle files are plans, and the text says so where it matters.
 
 ## Scope
 
@@ -37,21 +37,40 @@ Sandboxes get a mounted folder and no other access to the store or the daemon.
 
 | Module | Stack | Owns |
 | --- | --- | --- |
-| `src/` | Zig | System calls for btrfs subvolumes and mounts; later the daemon |
-| `bench/` | Python and Zig | The comparison of mechanisms and the checks behind D8 to D10 |
+| `src/` | Zig | The daemon, its command line client and the system calls below them |
+| `bench/` | Python and Zig | The comparison of mechanisms, the checks behind D8 to D10 and the tests of the daemon |
 
 ## Contracts
 
 | Boundary | Defined in |
 | --- | --- |
+| Requests to the daemon | `src/server.zig` |
+| Folders of the store | `src/store.zig` |
 | `bench-driver` command line, used by the Python code | `bench/driver.zig` |
 | Benchmark options | `bench/src/agentfs_bench/config.py` |
 
-The daemon's requests are planned as JSON lines: create a workspace, grant, open a view, branch, checkpoint, list states, diff, restore, merge, discard, put aside, subscribe.
+A request is one line of JSON on a Unix socket, and so is its answer: `{"ok":true,"result":...}` or `{"ok":false,"error":"UnknownView"}`. What an `ok` answer reports is on disk. A connection is answered in order; open several to work in parallel.
+
+| `op` | Fields | Does |
+| --- | --- | --- |
+| `create` | `workspace`, `uid`, `gid`, `build` | Creates a workspace with the empty view `main`. `build` lists its build folders |
+| `workspaces` | | Lists workspaces |
+| `views` | `workspace` | Lists views with their folder, base checkpoint and sandboxes |
+| `attach`, `detach` | `workspace`, `view`, `cgroup` | Says which processes work in a view, so a checkpoint can pause them |
+| `checkpoint` | `workspace`, `view`, `note` | Saves the state of a view |
+| `checkpoints` | `workspace`, `view` | Lists the saved states of a view |
+| `branch` | `workspace`, `from`, `view` | Opens a new view with the state and build output of `from` |
+| `restore` | `workspace`, `checkpoint`, `view` | Opens a new view with a saved state |
+| `discard` | `workspace`, `view`, `force` | Takes a last checkpoint, then deletes the view. With `force` also when no checkpoint can hold it |
+| `forget` | `workspace`, `checkpoint` | Deletes a checkpoint for good |
+
+Planned: grant, diff, merge, put aside, subscribe.
+
+The application mounts the folder of a view into the sandbox itself. A restore never changes a view that is in use; the application moves the agent to the new view.
 
 ## Storage
 
-Everything is on one btrfs volume (D1). A view is a writable snapshot (D8), and each of its build folders is a nested subvolume (D9).
+Everything is on one btrfs volume (D1). The folders of the store are the only record of what exists (D16). A view is a writable snapshot (D8), and each of its build folders is a nested subvolume (D9).
 
 ```mermaid
 flowchart TB
@@ -63,11 +82,11 @@ flowchart TB
     tl -->|"snapshot"| tc
 ```
 
-- Checkpoints: every step for the last hours, fewer with age.
-- Build folders: kept while a branch is in use, dropped when it goes idle.
+- Checkpoints: kept until `forget`. Planned: every step for the last hours, fewer with age.
+- Build folders: kept while a branch is in use. Planned: dropped when it goes idle.
 - All other files: stay recoverable (D5). Idle ones are packed (D14).
-- Compression: Zstandard level 1 as files are written, a higher level for idle files.
-- Quota: one simple quota per view. btrfs has them since kernel 6.7.
+- Compression: Zstandard level 1 as files are written. Planned: a higher level for idle files.
+- Planned quota: one simple quota per view. btrfs has them since kernel 6.7.
 
 Compile caches (sccache, ccache) and package stores (pnpm, uv, cargo) are one folder per workspace, mounted writable into its sandboxes, so agents use each other's results live. Views link to the package store instead of holding packages, which also keeps one copy in memory (D15). Every view is mounted at the same path in its sandbox, because build tools store absolute paths. An agent can put a wrong result into a shared cache, so a cache never crosses workspaces.
 
@@ -84,7 +103,7 @@ sequenceDiagram
     daemon->>application: checkpoint name
 ```
 
-A step that changed nothing makes no checkpoint. The pause is explained in D10.
+The pause is explained in D10. When a tool has replaced a build folder with an ordinary one, the daemon deletes that from the checkpoint after the thaw (D9). Planned: a step that changed nothing makes no checkpoint.
 
 ### Merge
 
@@ -106,9 +125,19 @@ A path changed on one side only is taken from that side. D11 to D13 explain the 
 
 ## Security and permissions
 
-Rights are per workspace (D3). The daemon checks them when it opens a view: without read there is no view, and with read only the view is a read-only mount. It records the person, agent and step of every commit and merge.
+Only root and the user given with `--owner` can connect to the socket, and they can do everything. The application decides for its agents until rights are built.
 
-The daemon runs as root, because mounting and `btrfs send` need it. It treats every path inside a workspace as hostile: a sandbox can place symbolic links anywhere.
+Planned: rights are per workspace (D3). The daemon checks them when it opens a view: without read there is no view, and with read only the view is a read-only mount. It records the person, agent and step of every commit and merge.
+
+The daemon runs as root, because it freezes sandboxes, deletes nested subvolumes and later calls `btrfs send`. It treats every path inside a view as hostile: `openBeneath` in `src/sys.zig` opens it without following links. Only root can enter the folders of the store; a sandbox sees the one view mounted into it.
+
+An agent that creates a subvolume inside a view would lose its files from every checkpoint, because btrfs leaves nested subvolumes out. The daemon refuses the checkpoint with `NestedSubvolume` instead and names up to 10 of the folders. The same happens after a build folder is renamed. Delete the folder or move its files into an ordinary one; `discard` with `force` gives them up.
+
+The daemon can only pause what it knows. The application has to:
+
+- attach a sandbox before its first process writes to the view;
+- end every process of a sandbox before `detach` and `discard`, because later writes are lost;
+- not run `docker pause` during a request, because the kernel keeps one switch per cgroup and the daemon would undo it.
 
 ## Observability
 
@@ -118,7 +147,10 @@ Planned events: merge finished, merge conflict, checkpoint, quota near and reach
 
 - An operation of several steps undoes the finished ones when a later one fails.
 - A merge that fails while writing to the parent goes back to the checkpoint taken before it.
-- A sandbox must not stay frozen when the daemon dies. How is open.
+- When a sandbox does not freeze within 2 seconds, the checkpoint fails and every sandbox goes on. A process that waits for a dead disk does this.
+- When the daemon dies, a sandbox can be left frozen. The daemon notes what it freezes before it does so, and thaws it at the next start. The service manager has to restart it.
+- The next start deletes unfinished views and checkpoints. A workspace with a fault is logged and the others are served.
+- An answered request survives a crash of the daemon and a power loss, except the sandbox lists of `attach` and `detach`: the sandboxes are gone after a power loss too.
 - btrfs shares one volume between all agents, so a full volume stops all of them. Quotas limit each view.
 
 ## Performance
@@ -131,7 +163,7 @@ The main measure is file speed while many agents read and write. `make bench` co
 | Branch of a workspace with 100,000 files | Under 1 s |
 | Checkpoint | Under 100 ms |
 
-With 8 agents in a VM, builds on snapshots took as long as on a plain copy, the median checkpoint took 2 ms after a build and 16 ms while other agents rewrote tables, and after 1,000 checkpoints of one view a checkpoint took 2.4 ms instead of 1.9 ms. Two weak spots showed up: memory for files that every agent reads (D8, D15), and writes by several agents into one view (D6).
+With 8 agents in a VM, builds on snapshots took as long as on a plain copy, the median checkpoint took 2 ms after a build and 16 ms while other agents rewrote tables, and after 1,000 checkpoints of one view a checkpoint took 2.4 ms instead of 1.9 ms. Through the daemon, 8 agents that each rewrote five files per step in a workspace of 17,000 files waited 8 ms per checkpoint, and 18 ms at the 95th percentile. A branch took 23 ms, because its name has to reach the disk before the answer. Two weak spots showed up: memory for files that every agent reads (D8, D15), and writes by several agents into one view (D6).
 
 Known risk: agents that force writes to disk queue on the volume's commit. arXiv 2612.33321 measured 1.6 s for the slowest 1% with 64 sandboxes on btrfs. With 8 agents we measured 11 ms.
 

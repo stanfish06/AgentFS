@@ -1,6 +1,6 @@
 # bench
 
-Compares ways to branch and checkpoint a workspace on btrfs, and checks the behaviour the design rests on. Read `docs/testing.md` (Benchmark, Environment, Rules) and records D8 to D10 in `docs/design.md`.
+Compares ways to branch and checkpoint a workspace on btrfs, checks the behaviour the design rests on, and tests the daemon. Read `docs/testing.md` (Benchmark, Environment, Rules) and records D8 to D10 in `docs/design.md`.
 
 ## Layout
 
@@ -10,6 +10,7 @@ Compares ways to branch and checkpoint a workspace on btrfs, and checks the beha
 - `bench/src/agentfs_bench/sources.py`: the workspaces a run starts from and what agents do in them.
 - `bench/src/agentfs_bench/workloads.py`: the measurements.
 - `bench/tests/test_candidates.py`: the checks and the known limits of each candidate.
+- `bench/tests/test_daemon.py`: the behaviour of the daemon, with `bench/tests/daemon.py` to start it and its sandboxes.
 
 ## Rules
 

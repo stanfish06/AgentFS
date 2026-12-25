@@ -17,6 +17,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    b.installArtifact(b.addExecutable(.{
+        .name = "agentfs",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    }));
+
     const driver = b.addExecutable(.{
         .name = "bench-driver",
         .root_module = b.createModule(.{

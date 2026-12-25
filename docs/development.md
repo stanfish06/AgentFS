@@ -26,6 +26,33 @@ make checks-vm
 
 `make check` takes seconds and covers docs, format, lint, types and unit tests. `make checks-vm` tests behaviour on real btrfs in a throwaway VM and needs no root.
 
+## Try the daemon
+
+```bash
+make volume
+make daemon
+```
+
+`make daemon` runs in the foreground, asks for your sudo password and stops with Ctrl-C. In a second terminal, inside `nix develop`:
+
+```bash
+export AGENTFS_SOCKET=$PWD/.volume/agentfs.sock
+alias agentfs=$PWD/zig-out/bin/agentfs
+agentfs create demo --uid $(id -u) --gid $(id -g) --build target
+agentfs views demo
+```
+
+The answer names the folder of the view. Only root can enter the store, so mount that folder into a container, tell the daemon about the container, and take a checkpoint:
+
+```bash
+view=$PWD/.volume/mnt/store/workspaces/demo/views/main
+docker run -d --name box -u $(id -u) -w /work -v $view:/work alpine sh -c 'while :; do date >> log; sleep 1; done'
+agentfs attach demo main /sys/fs/cgroup$(cut -d: -f3 /proc/$(docker inspect -f '{{.State.Pid}}' box)/cgroup)
+agentfs checkpoint demo main "first try"
+agentfs restore demo main@1 old
+sudo cat $PWD/.volume/mnt/store/workspaces/demo/views/old/log
+```
+
 ## Run on your own machine
 
 ```bash
