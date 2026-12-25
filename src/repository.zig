@@ -28,6 +28,8 @@ pub const Part = enum {
     derived,
     /// There while a git command runs
     running,
+    /// HEAD, the index and the like of a linked worktree
+    worktree,
     /// Hooks, lists of patterns and files of other tools
     other,
 };
@@ -37,6 +39,7 @@ pub fn partOf(path: []const u8) Part {
     const name = std.fs.path.basename(path);
     if (std.mem.endsWith(u8, name, lock_end) or std.mem.eql(u8, path, "gc.pid")) return .running;
     if (std.mem.eql(u8, path, "info/refs")) return .derived;
+    if (std.mem.eql(u8, first, "worktrees")) return .worktree;
     if (std.mem.eql(u8, first, "objects")) {
         if (std.mem.startsWith(u8, name, "multi-pack-index")) return .derived;
         if (!std.mem.startsWith(u8, path, "objects/info/")) return .object;
@@ -238,7 +241,7 @@ const Copier = struct {
         self.path = path;
         // Objects of both sides come together
         const start = switch (partOf(path)) {
-            .state => self.version,
+            .state, .worktree => self.version,
             .object => if (std.mem.eql(u8, self.version, "base")) return false else if (self.dropped.contains(path)) "dropped" else "",
             .derived, .running, .other => return false,
         };
@@ -408,6 +411,7 @@ test partOf {
         .{ .object, &.{ "objects", "objects/ab/cdef", "objects/pack/pack-1.idx", "objects/pack/tmp_pack_x" } },
         .{ .derived, &.{ "objects/info/commit-graph", "objects/info/commit-graphs/graph-1.graph", "objects/pack/multi-pack-index", "info/refs" } },
         .{ .running, &.{ "index.lock", "refs/heads/main.lock", "objects/maintenance.lock", "gc.pid", "worktrees/x/index.lock" } },
+        .{ .worktree, &.{ "worktrees", "worktrees/x/HEAD", "worktrees/x/index" } },
         .{ .other, &.{ "", "hooks/pre-commit", "info/exclude", "objects/info/alternates", "lfs/objects/ab/cd", "modules/x/HEAD", "ai/log" } },
     };
     for (cases) |case| for (case[1]) |path| try std.testing.expectEqual(case[0], partOf(path));

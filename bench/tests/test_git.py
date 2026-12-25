@@ -279,6 +279,34 @@ def commit_to(view: Path, branch: str) -> str:
     return made
 
 
+def test_linked_worktrees(daemon: Daemon) -> None:
+    """The files of one are about the branch that is checked out there."""
+    child, main = start(daemon), daemon.view()
+    git(main, "branch", "feature")
+    rebase(daemon)
+    git(child, "worktree", "add", "--quiet", "linked", "feature")
+    commit_to(main, "feature")
+    before = read_state(child)
+    error = refusal(lambda: rebase(daemon))
+    assert (str(error), error.view, error.path) == ("GitFailed", "child", ".git")
+    assert "feature has other commits in main@3" in error.message and "linked" in error.message
+    assert read_state(child) == before
+    git(child, "-C", "linked", "switch", "--quiet", "--detach")
+    assert rebase(daemon)["merged"] == [".git"]
+    assert git(child, "-C", "linked", "status", "--porcelain") == ""
+    git(child, "worktree", "remove", "linked")
+    daemon.call("merge", view="child")
+
+    # One that the parent made and works in comes as a whole
+    git(main, "worktree", "add", "--quiet", "linked", "feature")
+    write(main / "linked", {"a": lines(l3="main")})
+    git(main, "-C", "linked", "commit", "--quiet", "--all", "--message", "in the worktree")
+    commit(child, "own", {"b": lines(l3="child")})
+    assert not rebase(daemon)["conflicts"]
+    assert git(child, "-C", "linked", "status", "--porcelain") == ""
+    assert git(child, "-C", "linked", "log", "-1", "--format=%s") == "in the worktree"
+
+
 def test_branches_that_both_moved(daemon: Daemon) -> None:
     """Git merges one that nobody is on as well. Of a branch of a remote, the newer one counts."""
     main = make_project(daemon, {"a": lines()})

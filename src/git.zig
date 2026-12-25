@@ -118,6 +118,8 @@ const State = struct {
     index: ?[]const u8 = null,
     /// What says that a merge or the like is not finished
     unfinished: ?[]const u8 = null,
+    /// The folders of the linked worktrees, by the branch that is checked out there
+    worktrees: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
 };
 
 /// What git made of two commits
@@ -177,6 +179,7 @@ const Merger = struct {
         try self.mergeHead();
         try self.listFiles();
         try self.mergeReferences();
+        try self.checkWorktrees();
         try self.writeReferences();
         try self.mergeIndex();
         try self.mergeStash();
@@ -283,6 +286,17 @@ const Merger = struct {
         if (state.index == null) state.unfinished = "Some files in the index still have to be merged.";
         for (repository.unfinished) |name| {
             if (try self.exists(version, name)) state.unfinished = try std.fmt.allocPrint(self.arena, "There is a {s}.", .{name});
+        }
+        if (!try self.exists(version, "worktrees")) return;
+        var folder: []const u8 = "";
+        var lines = std.mem.tokenizeScalar(u8, try self.need(version, &.{ "worktree", "list", "--porcelain", "-z" }, ""), 0);
+        while (lines.next()) |line| {
+            if (std.mem.startsWith(u8, line, "worktree ")) {
+                folder = line["worktree ".len..];
+                // It can be noted as seen from the repository
+                if (std.mem.startsWith(u8, folder, self.here)) folder = std.mem.trimStart(u8, folder[self.here.len..], "/");
+            }
+            if (std.mem.startsWith(u8, line, "branch ")) try state.worktrees.put(self.arena, line["branch ".len..], folder);
         }
     }
 
@@ -743,6 +757,24 @@ const Merger = struct {
             const first = try std.mem.concat(self.arena, u8, &.{ "refs/", name[end + 1 ..] });
             const new = (if (std.mem.eql(u8, first, "refs/HEAD")) self.head.commit else self.valueOf(first)) orelse continue;
             if (same(new, value) or try self.isAncestor(value, new) orelse false) try self.updates.put(self.arena, name, null);
+        }
+    }
+
+    /// git moves no branch that is checked out in a linked worktree. The files there would seem
+    /// to undo the new commits.
+    fn checkWorktrees(self: *Merger) !void {
+        for (self.own.worktrees.keys(), self.own.worktrees.values()) |branch, folder| {
+            const own, const base = .{ self.own.references.get(branch), self.base.references.get(branch) };
+            // When only the parent worked there, its files come as well
+            if (same(self.valueOf(branch), own) or (same(own, base) and self.base.worktrees.contains(branch))) continue;
+            self.say("{s} has other commits in {s}, and is checked out in the worktree {s}. Switch to something else there first.", .{ short(branch), self.task.their, folder });
+            return error.GitFailed;
+        }
+        for (self.their.worktrees.keys(), self.their.worktrees.values()) |branch, folder| {
+            if (self.own.worktrees.contains(branch) or self.base.worktrees.contains(branch)) continue;
+            if (same(self.valueOf(branch), self.their.references.get(branch))) continue;
+            self.say("{s} is checked out in the worktree {s} of {s}, and has other commits here. Rename the branch, or switch to something else there first.", .{ short(branch), folder, self.task.their });
+            return error.GitFailed;
         }
     }
 

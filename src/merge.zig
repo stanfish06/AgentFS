@@ -370,6 +370,8 @@ pub const Merge = struct {
                     shared.changed_by.insert(side);
                     if (state == .own and repository.isUnfinished(path)) shared.unfinished = item;
                 },
+                // A branch that is checked out there should not move alone
+                .worktree => shared.changed_by.insert(side),
                 .derived => shared.derived_by.insert(side),
                 .object => {
                     const other: Side = if (side == .own) .their else .own;
@@ -440,7 +442,7 @@ pub const Merge = struct {
         }
         switch (item.part) {
             .running => unreachable,
-            .other => return false,
+            .worktree, .other => return false,
             .state => {
                 if (!shared.isShared()) return false;
                 item.result = item.own;
