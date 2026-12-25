@@ -1,7 +1,6 @@
 """Behaviour of the daemon on real btrfs. Needs real root for cgroups and trusted
 attributes, so it runs in the test VM."""
 
-import fcntl
 import mmap
 import os
 import random
@@ -12,7 +11,7 @@ import subprocess
 import sys
 import time
 from array import array
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -24,6 +23,7 @@ from .daemon import (
     REAL_ROOT,
     SUBVOLUME_ROOT,
     Daemon,
+    Disk,
     Refused,
     Sandbox,
     refused,
@@ -33,7 +33,6 @@ if not REAL_ROOT:
     pytest.skip("the daemon needs real root", allow_module_level=True)
 
 Tree = dict[str, bytes]
-FICLONE = 0x40049409
 
 
 def read_tree(folder: Path) -> Tree:
@@ -287,7 +286,7 @@ def test_build_folder_that_is_hard_to_delete(
         daemon.call("checkpoint", view="main")
     daemon.call("discard", view="main", force=True)
     assert time.monotonic() - started < 20
-    assert daemon.call("views") == [] and leftovers(daemon.store) == []
+    assert daemon.call("views") == [] and daemon.leftovers() == []
 
 
 def test_a_fault_in_one_workspace_does_not_stop_the_others(
@@ -311,41 +310,6 @@ def test_a_fault_in_one_workspace_does_not_stop_the_others(
     daemon.log.write_text("")
 
 
-class Disk:
-    """A btrfs image of its own. A copy made while it is mounted is what a power loss
-    would leave: what btrfs has not written yet is missing."""
-
-    def __init__(self, folder: Path) -> None:
-        self.image, self.mounted = folder / "disk", folder / "mounted"
-        self.mounted.mkdir()
-        with self.image.open("wb") as file:
-            file.truncate(512 << 20)
-        subprocess.run(["mkfs.btrfs", "-q", self.image], check=True)
-
-    def mount(self) -> None:
-        # No commit of its own accord during the test
-        command = ["mount", "-t", "btrfs", "-o", "loop,commit=3000", self.image, self.mounted]
-        subprocess.run(command, check=True)
-
-    def unmount(self) -> None:
-        subprocess.run(["umount", self.mounted], check=True)
-
-    def copy(self, name: str) -> Path:
-        made = self.image.with_name(name)
-        with self.image.open("rb") as source, made.open("wb") as target:
-            fcntl.ioctl(target, FICLONE, source.fileno())
-        return made
-
-
-@pytest.fixture
-def disk(volume: Path) -> Iterator[Disk]:
-    made = Disk(volume)
-    made.mount()
-    yield made
-    if made.mounted.is_mount():
-        made.unmount()
-
-
 def test_answers_survive_a_power_loss(disk: Disk) -> None:
     def lose_power(daemon: Daemon) -> None:
         copy = disk.copy("copy")
@@ -355,7 +319,7 @@ def test_answers_survive_a_power_loss(disk: Disk) -> None:
         disk.mount()
         daemon.start()
 
-    daemon = Daemon(disk.mounted)
+    daemon = disk.daemon
     os.sync()
     daemon.start()
     daemon.call("create", build=["target"])
@@ -383,7 +347,7 @@ def test_answers_survive_a_power_loss(disk: Disk) -> None:
 
 def test_answers_to_many_agents_survive_a_power_loss(disk: Disk) -> None:
     """Agents that sync at the same moment must not get an answer before the disk has it."""
-    daemon = Daemon(disk.mounted)
+    daemon = disk.daemon
     daemon.start()
     daemon.call("create")
     agents = [f"agent{number}" for number in range(8)]
@@ -755,14 +719,6 @@ def test_same_name_at_once(daemon: Daemon) -> None:
     assert results.count("ok") == 10 and results.count("AlreadyExists") == 70
 
 
-def leftovers(store: Path) -> list[Path]:
-    return [
-        *store.glob("workspaces/.*"),
-        *store.glob("workspaces/*/*/.*"),
-        *store.glob("workspaces/*/checkpoints/*/.*"),
-    ]
-
-
 def test_killed_daemon(daemon: Daemon, sandbox: Callable[[str], Sandbox]) -> None:
     """Kill the daemon at random moments. What it acknowledged is there after a restart,
     nothing half-finished is, and no sandbox stays frozen."""
@@ -804,10 +760,10 @@ def test_killed_daemon(daemon: Daemon, sandbox: Callable[[str], Sandbox]) -> Non
             for job in jobs:
                 job.result()
         found_frozen += busy.frozen
-        found_leftovers += bool(leftovers(daemon.store))
+        found_leftovers += bool(daemon.leftovers())
         daemon.start()
         assert not busy.frozen
-        assert leftovers(daemon.store) == []
+        assert daemon.leftovers() == []
         existing = {view["view"] for view in daemon.call("views")}
         for agent in agents:
             # An interrupted branch or restore either happened or did not
@@ -844,7 +800,7 @@ def test_stop_waits_for_running_requests(daemon: Daemon) -> None:
         assert daemon.stop() == 0
         for job in jobs:
             job.result()
-    assert leftovers(daemon.store) == []
+    assert daemon.leftovers() == []
     assert not daemon.socket.exists()
     daemon.start()
     # A request without an answer was not carried out

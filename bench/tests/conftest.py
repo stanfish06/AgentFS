@@ -10,7 +10,10 @@ import pytest
 from agentfs_bench import driver
 from agentfs_bench.candidates import CANDIDATES, Candidate
 
-from .daemon import Daemon, Sandbox, delete_subvolumes
+from .daemon import Daemon, Disk, Sandbox, delete_subvolumes
+
+# Show the values when a check in it fails
+pytest.register_assert_rewrite("tests.lists")
 
 BUILD_DIRS = ("node_modules", "target")
 
@@ -73,3 +76,12 @@ def sandbox() -> Iterator[Callable[[str], Sandbox]]:
     yield create
     for each in made:
         each.close()
+
+
+@pytest.fixture
+def disk(volume: Path) -> Iterator[Disk]:
+    made = Disk(volume)
+    yield made
+    made.daemon.stop()
+    if made.mounted.is_mount():
+        made.unmount()

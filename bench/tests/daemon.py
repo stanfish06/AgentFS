@@ -1,5 +1,6 @@
 """Runs the daemon for a test, talks to it and starts processes in sandboxes."""
 
+import fcntl
 import json
 import os
 import signal
@@ -22,6 +23,7 @@ CGROUPS = Path("/sys/fs/cgroup")
 AGENT = 1000
 # Inode number of the top folder of a subvolume
 SUBVOLUME_ROOT = 256
+FICLONE = 0x40049409
 
 
 class Refused(Exception):
@@ -53,14 +55,20 @@ class Daemon:
         self.socket = Path(f"/run/agentfs-test-{os.getpid()}.sock")
         self.log = folder / "daemon.log"
         self._local = threading.local()
+        self.is_running = False
 
-    def start(self) -> None:
+    def launch(self) -> None:
+        """Start the process without waiting until it answers."""
         command = [AGENTFS, "serve", "--store", self.store, "--socket", self.socket]
         # A killed daemon leaves its socket file
         self.socket.unlink(missing_ok=True)
         with self.log.open("a") as log:
             self.process = subprocess.Popen(command, stderr=log)
+        self.is_running = True
         self._local = threading.local()
+
+    def start(self) -> None:
+        self.launch()
         deadline = time.monotonic() + 10
         while True:
             try:
@@ -72,6 +80,10 @@ class Daemon:
                 time.sleep(0.005)
 
     def stop(self, sig: signal.Signals = signal.SIGTERM) -> int:
+        """Returns 0 when it ended well, and also when it was not running."""
+        if not self.is_running:
+            return 0
+        self.is_running = False
         self.process.send_signal(sig)
         return self.process.wait(timeout=10)
 
@@ -101,6 +113,11 @@ class Daemon:
     def saved(self, checkpoint: str, workspace: str = "w") -> Path:
         view, number = checkpoint.split("@")
         return self.store / "workspaces" / workspace / "checkpoints" / view / number
+
+    def leftovers(self) -> list[Path]:
+        """What an unfinished request left behind."""
+        places = (".*", "*/*/.*", "*/checkpoints/*/.*")
+        return [path for place in places for path in self.store.glob(f"workspaces/{place}")]
 
 
 class Sandbox:
@@ -132,3 +149,31 @@ class Sandbox:
         while (self.cgroup / "cgroup.procs").read_text():
             time.sleep(0.005)
         self.cgroup.rmdir()
+
+
+class Disk:
+    """A btrfs image of its own. A copy made while it is mounted is what a power loss
+    would leave: what btrfs has not written yet is missing."""
+
+    def __init__(self, folder: Path) -> None:
+        self.image, self.mounted = folder / "disk", folder / "mounted"
+        self.mounted.mkdir()
+        with self.image.open("wb") as file:
+            file.truncate(512 << 20)
+        subprocess.run(["mkfs.btrfs", "-q", self.image], check=True)
+        self.mount()
+        self.daemon = Daemon(self.mounted)
+
+    def mount(self) -> None:
+        # No commit of its own accord during the test
+        command = ["mount", "-t", "btrfs", "-o", "loop,commit=3000", self.image, self.mounted]
+        subprocess.run(command, check=True)
+
+    def unmount(self) -> None:
+        subprocess.run(["umount", self.mounted], check=True)
+
+    def copy(self, name: str) -> Path:
+        made = self.image.with_name(name)
+        with self.image.open("rb") as source, made.open("wb") as target:
+            fcntl.ioctl(target, FICLONE, source.fileno())
+        return made
