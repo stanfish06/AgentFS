@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 from .daemon import AGENT, REAL_ROOT, Daemon, Disk, Refused, Sandbox, refused
+from .repositories import commit, git
 from .work import IMMUTABLE, File, lines, look, set_flag, write
 
 if not REAL_ROOT:
@@ -35,6 +36,10 @@ class Story:
 
     request = "rebase"
     ends = ("as before", "done")
+    # How often the daemon is killed
+    rounds = 80
+    # Whether every second kill waits until the daemon writes files
+    is_aimed = False
 
     def __init__(self, daemon: Daemon) -> None:
         self.daemon = daemon
@@ -155,6 +160,56 @@ class MergeStory(Story):
         return took
 
 
+class RepositoryStory(Story):
+    """Both sides commit to a git repository in every round (D12)."""
+
+    rounds = 40
+    # Git takes most of the time, so kills at random moments hardly hit the rest
+    is_aimed = True
+
+    def __init__(self, daemon: Daemon) -> None:
+        self.daemon = daemon
+        daemon.call("create", uid=AGENT, gid=AGENT)
+        self.main = daemon.view()
+        git(self.main, "init", "--quiet", "--initial-branch", "main")
+        commit(self.main, "first", {"shared": lines()})
+        self.child = daemon.branch("child")
+        self.round = 0
+        self.random = random.Random(3)
+
+    def go_on(self) -> None:
+        self.round += 1
+        text = f"round {self.round}"
+        old = (self.child / "shared").read_text().splitlines()
+        many = {f"docs/{number}": text for number in range(100)}
+        their = commit(self.main, text, many | {"shared": lines(l3=text)})
+        self.target = self.daemon.call("checkpoint", view="main")["checkpoint"]
+        # It has what the last rebase took in
+        own = commit(self.child, text, {"own": text, "shared": lines(l3=old[2], l15=text)})
+        self.commits = f"{own} {their}"
+        self.base = self.state()["base"]
+        self.before = files(self.child)
+
+    def check(self) -> str:
+        base = self.state()["base"]
+        if base == self.base:
+            assert files(self.child) == self.before
+            return "as before"
+        assert base == self.target and self.daemon.call("conflicts", view="child") == []
+        assert git(self.child, "show", "--no-patch", "--format=%P") == self.commits
+        assert git(self.child, "fsck", "--full", "--no-dangling", "--no-progress") == ""
+        assert git(self.child, "status", "--porcelain") == ""
+        return "done"
+
+    def finish(self) -> float:
+        start = time.monotonic()
+        if self.check() == "as before":
+            self.daemon.call("rebase", view="child")
+        took = time.monotonic() - start
+        assert self.check() == "done"
+        return took
+
+
 def attach_all(story: Story, sandbox: Callable[[str], Sandbox]) -> list[Sandbox]:
     """A sandbox for each of the two views."""
     boxes = []
@@ -166,10 +221,10 @@ def attach_all(story: Story, sandbox: Callable[[str], Sandbox]) -> list[Sandbox]
     return boxes
 
 
-both_requests = pytest.mark.parametrize("kind", [Story, MergeStory])
+each_kind = pytest.mark.parametrize("kind", [Story, MergeStory, RepositoryStory])
 
 
-@both_requests
+@each_kind
 def test_killed_daemon(
     daemon: Daemon, sandbox: Callable[[str], Sandbox], kind: type[Story]
 ) -> None:
@@ -179,11 +234,19 @@ def test_killed_daemon(
     story.go_on()
     usual = story.finish()
     ends = Counter[str]()
-    for _ in range(80):
+    # Spread over the whole request and a little longer
+    moments = [story.random.uniform(n, n + 1) / story.rounds * 1.3 for n in range(story.rounds)]
+    story.random.shuffle(moments)
+    for number, moment in enumerate(moments):
         story.go_on()
         with ThreadPoolExecutor(1) as pool:
             job = pool.submit(daemon.call, story.request, view="child")
-            time.sleep(story.random.uniform(0, usual * 1.2))
+            if story.is_aimed and number % 2:
+                while not story.is_half_written() and not job.done():
+                    pass
+                time.sleep(story.random.uniform(0, 0.01))
+            else:
+                time.sleep(usual * moment)
             daemon.stop(signal.SIGKILL)
             ends["answered"] += job.exception() is None
         ends["half written"] += story.is_half_written()
@@ -202,7 +265,7 @@ def test_killed_daemon(
     assert min(ends[each] for each in ("half written", "as before", "done", "answered")) > 0, ends
 
 
-@both_requests
+@each_kind
 def test_power_loss(disk: Disk, kind: type[Story]) -> None:
     """What the disk has at any moment is the old state or the new one."""
     daemon = disk.daemon
@@ -280,7 +343,7 @@ class Filler:
         os.sync()
 
 
-@both_requests
+@pytest.mark.parametrize("kind", [Story, MergeStory])
 def test_full_disk(disk: Disk, sandbox: Callable[[str], Sandbox], kind: type[Story]) -> None:
     """Send a request again and again while the disk gets a little emptier."""
     daemon = disk.daemon
@@ -299,7 +362,8 @@ def test_full_disk(disk: Disk, sandbox: Callable[[str], Sandbox], kind: type[Sto
             break
         except Refused as error:
             # Not `HalfWritten`: it has to notice before it changes a file
-            assert str(error) == "NoSpace" and story.check() == "as before"
+            assert str(error) == "NoSpace", error.message
+            assert story.check() == "as before"
             assert not any(box.frozen for box in boxes) and daemon.leftovers() == []
             if not failures:
                 # The way out of a full disk
