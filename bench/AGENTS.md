@@ -14,6 +14,7 @@ Compares ways to branch and checkpoint a workspace on btrfs, checks the behaviou
 - `bench/tests/test_changes.py`: the change log and comparisons of branches, with `bench/tests/work.py` to do random work and look at the files, and `bench/tests/lists.py` to check a list of changes against them.
 - `bench/tests/test_rebase.py`, `bench/tests/test_merge.py`: rebases with their conflicts, and merges, with `bench/tests/model.py` to work out the result from the files alone.
 - `bench/tests/test_git.py`: git repositories in views, with `bench/tests/repositories.py` to run git as an agent and to look at what it knows.
+- `bench/tests/test_histories.py`: random work with git in a view and its parent, checked against the rules in `docs/repositories.md`.
 - `bench/tests/test_steps.py`: the programs that merge files, their rules and what they can reach.
 - `bench/tests/test_crashes.py`: a daemon that is killed, a power loss and a full disk in the middle of a request.
 

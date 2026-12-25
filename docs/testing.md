@@ -40,7 +40,7 @@ flowchart LR
 | Compare branches | After random work in branches of branches, both lists of a `diff` turn the common start into each branch, also when views and checkpoints were deleted since |
 | Rebase | After random work in a parent and its branches, a branch holds the files that a model works out from the files alone, with git for text that both changed, and each conflict has its three versions |
 | Merge programs | Text that both sides changed in different lines has both changes after a rebase. A program that fails, hangs or leaves no file makes a conflict with the reason. None can reach other files, processes or the network |
-| Git repositories | When both sides have new commits, the branch has all of them after a rebase and passes `git fsck`. `git status` names only what was not committed |
+| Git repositories | When both sides have new commits, the branch has all of them after a rebase and passes `git fsck`. `git status` names only what was not committed. After random work with git on both sides, commits, branches, tags, notes, stashes, settings and files are what `docs/repositories.md` says |
 | Merge | After random work, a branch and its parent hold the files that the model works out from both. A merge is refused only when a file would come out that neither has |
 | Agents at once | Six agents that merge into one parent and all edit one file lose no file and no line |
 | Rebase or merge cut off | When the daemon is killed, the power fails or the disk is full, each view has all its old files or all the new ones, and no sandbox runs on a mix |
