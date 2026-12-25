@@ -356,7 +356,7 @@ Consequences:
 - After 100,000 new files in one step the list takes 4 s. Requests that need the list and the next request on the same connection wait for it.
 - A file with two names (a hard link) is listed as two files. btrfs reports about 4 KiB of names per file. When a changed file has more, the checkpoint gets no list, and the daemon logs an error.
 - In a shared view (D6) a list covers all its agents together.
-- A new file in the place of a deleted one counts as the same file with new content, because editors save like this. A file that is deleted and comes back in a later step counts as a new one.
+- A new file in the place of a deleted one counts as the same file with new content, because editors save like this. So does a new link, because no program can change one in any other way. A file that is deleted and comes back at another path in a later step counts as a new one.
 
 ```text
 decision D17

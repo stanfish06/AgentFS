@@ -355,7 +355,8 @@ pub const Delta = struct {
     }
 
     /// A file deleted and made again under the same name is the same file with new content.
-    /// Editors save like this. Goes from the top down, so the folders match first.
+    /// Editors save like this, and a link gets a new target in no other way. Goes from the
+    /// top down, so the folders match first.
     fn matchReplaced(self: *Delta) Error!void {
         var added: std.ArrayList(*Node) = .empty;
         for (self.nodes.items) |node| {
@@ -369,7 +370,7 @@ pub const Delta = struct {
         for (added.items) |node| {
             const place = node.new.?;
             const before = place.folder.old_names.get(place.name) orelse continue;
-            if (before.new != null or before.kind != node.kind or node.kind == .link) continue;
+            if (before.new != null or before.kind != node.kind) continue;
             before.new = place;
             before.content = node.kind != .folder;
             before.attributes = true;

@@ -452,10 +452,7 @@ class Family:
             elif path not in earlier and mark in known:
                 new[path] = None
         for path, old in new.items():
-            mark = self.workers[view].mark(self.daemon.view(view) / path, old)
-            # A link with another target is a new file for the daemon, and the old one is gone
-            is_link = self.tree(after)[path].kind == "link"
-            marks[path] = Marker.new_mark() if is_link else mark
+            marks[path] = self.workers[view].mark(self.daemon.view(view) / path, old)
         known.update(marks.values())
         return new != {}
 

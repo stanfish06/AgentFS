@@ -194,6 +194,34 @@ def test_conflicts(daemon: Daemon) -> None:
     assert not list((daemon.store / "workspaces/w/conflicts").iterdir())
 
 
+def test_replaced_links(daemon: Daemon) -> None:
+    """A link gets a new target by making a new one. Git also makes a new one with the old
+    target, when it brings back a commit."""
+    daemon.call("create")
+    main = daemon.view()
+
+    def point(view: Path, target: str, *names: str) -> None:
+        for name in names:
+            (view / name).unlink(missing_ok=True)
+            (view / name).symlink_to(target)
+
+    names = ("both", "gone", "own", "same", "their")
+    point(main, "old", *names)
+    child = daemon.branch("child")
+    point(main, "old", "gone", "own", "same")
+    point(main, "main", "both", "their")
+    point(child, "child", "both", "own")
+    (child / "gone").unlink()
+    daemon.call("checkpoint", view="main")
+    assert summary(daemon, "main@2") == dict.fromkeys(names, "changed")
+    conflicts = daemon.call("rebase", view="child")["conflicts"]
+    assert reasons(conflicts) == {"both": ["content"]}
+    versions = {each.name: str(each.readlink()) for each in Path(conflicts[0]["folder"]).iterdir()}
+    assert versions == {"base": "old", "own": "child", "their": "main"}
+    links = {each.name: str(each.readlink()) for each in child.iterdir()}
+    assert links == {"both": "child", "own": "child", "same": "old", "their": "main"}
+
+
 def test_moved_folders(daemon: Daemon) -> None:
     """Folders that move, go or change places take along what only the branch has in them."""
     daemon.call("create", build=["web/dist", "app/target", "old/target"])
