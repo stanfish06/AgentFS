@@ -14,7 +14,7 @@ A repository is one unit. When only one side changed it, the other side gets its
 | Branches of a remote that both moved | The newer one |
 | Tags that both moved | The one of the view, and a conflict |
 | Index | What was staged on either side is still staged |
-| Files of the project | Merged one by one like all files, with the uncommitted changes of both sides |
+| Files of the project | Merged one by one like all files, with the uncommitted changes of both sides. A file that both sides had committed gets the version of the new commit |
 | Objects | Those of both sides. What one side packed or deleted goes, unless the result needs it |
 | Settings | A key that only one side changed is as that side has it. Of a key that both changed, the value of the view |
 | Reflogs | Those of the view |

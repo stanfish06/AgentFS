@@ -155,6 +155,45 @@ pub const task_name = "task";
 /// A file that git.zig makes when the result needs what is in `dropped`
 pub const needs_name = "needs-dropped";
 
+/// The files of the project that HEAD is about after the merge, as JSON in `committed`
+pub const Committed = struct {
+    /// Its setting `core.worktree`
+    worktree: ?[]const u8 = null,
+    /// Whether git looks at the permission to run a file
+    has_modes: bool = true,
+    files: []const File,
+
+    /// The versions are null where the file does not exist.
+    pub const File = struct {
+        path: []const u8,
+        own: ?Version,
+        their: ?Version,
+        result: ?Version,
+        /// Name in `copies` of a result whose content neither side has
+        copy: ?usize,
+        /// Whether the last common commit and the two versions lead to this result: only one
+        /// side changed the file
+        is_expected: bool,
+    };
+    /// As `git ls-tree` prints it
+    pub const Version = struct {
+        mode: []const u8,
+        id: []const u8,
+
+        pub fn kind(self: Version) changes.Kind {
+            if (std.mem.startsWith(u8, self.mode, "100")) return .file;
+            return if (std.mem.eql(u8, self.mode, "120000")) .link else .other;
+        }
+
+        pub fn canRun(self: Version) bool {
+            return std.mem.eql(u8, self.mode, "100755");
+        }
+    };
+};
+pub const committed_name = "committed";
+pub const max_committed = 32 << 20;
+pub const copies_name = "copies";
+
 /// The folder in the view with the files of the repository in `path`, or null when it has none,
 /// like `project.git`. `worktree` is the setting `core.worktree`, which a submodule has.
 pub fn projectOf(arena: Allocator, path: []const u8, worktree: ?[]const u8) Allocator.Error!?[]const u8 {
@@ -309,11 +348,45 @@ const Reader = struct {
     }
 };
 
+/// Whether a file is as a commit has it. Without a version, it must not exist.
+pub fn isCommitted(arena: Allocator, gpa: Allocator, state: linux.fd_t, path: [:0]const u8, version: ?Committed.Version, has_modes: bool) merging.Error!bool {
+    const at = merging.Merge.openIn(arena, state, path) catch |err| return if (isAbsence(err)) version == null else err;
+    defer at.close();
+    const found = sys.stat(at.folder, at.name) catch |err| return if (isAbsence(err)) version == null else err;
+    const wanted = version orelse return false;
+    if (changes.kindOf(found.mode) != wanted.kind()) return false;
+    if (wanted.kind() == .file and has_modes and wanted.canRun() != (found.mode & 0o100 != 0)) return false;
+    return switch (wanted.id.len) {
+        40 => hasHash(std.crypto.hash.Sha1, gpa, at, found.size, wanted),
+        64 => hasHash(std.crypto.hash.sha2.Sha256, gpa, at, found.size, wanted),
+        else => false,
+    };
+}
+
 fn isAbsence(err: Error) bool {
     return switch (err) {
         error.NotFound, error.NotDirectory, error.SymbolicLink, error.CrossDevice => true,
         else => false,
     };
+}
+
+fn hasHash(comptime Hash: type, gpa: Allocator, at: merging.Merge.Opened, size: u64, wanted: Committed.Version) merging.Error!bool {
+    const buffer = try gpa.alloc(u8, 256 * 1024);
+    defer gpa.free(buffer);
+    var hash: Hash = .init(.{});
+    hash.update(std.fmt.bufPrint(buffer, "blob {d}\x00", .{size}) catch unreachable);
+    if (wanted.kind() == .link) {
+        hash.update(buffer[0..try sys.check(linux.readlinkat(at.folder, at.name, buffer.ptr, buffer.len))]);
+    } else {
+        const fd = try sys.openFile(at.folder, at.name);
+        defer sys.close(fd);
+        while (true) {
+            const got = try sys.readAll(fd, buffer);
+            hash.update(buffer[0..got]);
+            if (got < buffer.len) break;
+        }
+    }
+    return std.mem.eql(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower), wanted.id);
 }
 
 test projectOf {

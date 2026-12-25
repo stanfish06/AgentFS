@@ -86,6 +86,36 @@ pub const Outcome = struct {
     };
 };
 
+/// A file in the commit that git made of the two sides
+pub const Committed = struct {
+    kind: changes.Kind,
+    /// What each side had committed. Null when the file was not there.
+    own: ?repository.Committed.Version,
+    their: ?repository.Committed.Version,
+    has_modes: bool,
+    /// Null when the new commit does not have it
+    step: ?Step,
+    /// The only side with the same permission to run it as the new commit, if there is one
+    attributes: ?Side,
+    /// Whether the files are known to be like that, without changes that are in no commit
+    is_checked: bool,
+
+    /// Whether the result has the same already.
+    fn is(self: *const Committed, item: *const Item) bool {
+        for (about_content) |reason| if (item.clash.contains(reason)) return false;
+        const step = self.step orelse return item.result == null;
+        if (self.attributes) |side| if (item.differsFrom(side).attributes) return false;
+        return item.result != null and step.same_as != null and !item.differsFrom(step.same_as.?).content;
+    }
+
+    fn isIn(self: *const Committed, merge: *Merge, comptime side: Side, path: [:0]const u8) Error!bool {
+        const files = @field(merge.files, @tagName(side)).?;
+        return repository.isCommitted(merge.arena, merge.gpa, files, path, @field(self, @tagName(side)), self.has_modes);
+    }
+
+    const about_content = [_]Reason{ .content, .deleted_by_own, .deleted_by_their };
+};
+
 /// A git repository with changes
 pub const Repository = struct {
     /// Its folder on each side. Two items when both sides made it.
@@ -245,6 +275,8 @@ pub const Merge = struct {
     root: *Item,
     items: std.ArrayList(*Item) = .empty,
     repositories: std.ArrayList(*Repository) = .empty,
+    /// By path in the view
+    committed: std.StringHashMapUnmanaged(Committed) = .empty,
     /// Items that still have to get their place in the result
     waiting: std.ArrayList(*Item) = .empty,
     walks: usize = 0,
@@ -268,6 +300,7 @@ pub const Merge = struct {
     pub fn combine(self: *Merge) Error!void {
         for (self.items.items) |item| try self.decide(item);
         for (self.repositories.items) |shared| try self.decideRepository(shared);
+        try self.takeCommitted();
         try self.waiting.appendSlice(self.arena, self.items.items);
         while (true) {
             while (self.waiting.pop()) |item| try self.put(item);
@@ -477,6 +510,66 @@ pub const Merge = struct {
             if (item.result == null) item.result = item.own;
             item.useStep(&made.step);
             if (item.own == null and item.step == null) item.attributes = .their;
+        }
+    }
+
+    /// Give files that both sides had committed the content that they have in the new commit. A
+    /// file that a side moved, or that is in a folder with a new name, stays as it was decided.
+    fn takeCommitted(self: *Merge) Error!void {
+        if (self.committed.size == 0) return;
+        var own, var their = .{ try self.itemsIn(self.root, .own), try self.itemsIn(self.root, .their) };
+        var files = self.committed.iterator();
+        while (files.next()) |entry| {
+            const path, const file = .{ entry.key_ptr.*, entry.value_ptr };
+            var one, var two = .{ own.get(path), their.get(path) };
+            if (one == null and two == null) {
+                // Nobody touched it, but git follows files that got another name
+                if (!file.is_checked or file.own == null or file.their == null) continue;
+                const folder = std.fs.path.dirname(path) orelse "";
+                const holder = try self.folderIn(self.root, &own, folder);
+                if (holder != try self.folderIn(self.root, &their, folder)) continue;
+                one = try self.at(holder, std.fs.path.basename(path));
+                two = one;
+                one.?.kind = file.kind;
+            }
+            const item = one orelse two.?;
+            const has = .{ file.own != null, file.their != null };
+            if (item.kind != file.kind or (one != null) != has[0] or (two != null) != has[1]) continue;
+            const are_two = one != null and two != null and one != two;
+            if (are_two and (one.?.base != null or two.?.base != null or two.?.kind != file.kind)) continue;
+            if (!are_two and ((item.own != null) != has[0] or (item.their != null) != has[1])) continue;
+            if (!file.is_checked) {
+                if (!are_two and file.is(item)) continue;
+                const name = try self.arena.dupeSentinel(u8, path, 0);
+                if (!try file.isIn(self, .own, name) or !try file.isIn(self, .their, name)) continue;
+            }
+            const place = (item.own orelse item.their).?;
+            if (!self.isAt(place, path) or !self.isAt(item.result orelse place, path)) continue;
+            if (are_two) try self.unite(item, two.?);
+            for (Committed.about_content) |reason| item.clash.remove(reason);
+            if (item.own == null) item.attributes = .their;
+            if (file.attributes) |side| {
+                item.attributes = side;
+                item.clash.remove(.attributes);
+            }
+            item.result = if (file.step == null) null else place;
+            if (file.step) |*step| item.useStep(step);
+        }
+    }
+
+    /// Whether a place in the result is at `path`. A folder that would go comes back when
+    /// something is in it.
+    fn isAt(self: *const Merge, place: Place, path: []const u8) bool {
+        var here = place;
+        var rest = path;
+        while (true) {
+            if (!std.mem.endsWith(u8, rest, here.name)) return false;
+            rest = rest[0 .. rest.len - here.name.len];
+            const folder = here.folder.real();
+            if (folder == self.root) return rest.len == 0;
+            if (!std.mem.endsWith(u8, rest, "/")) return false;
+            rest = rest[0 .. rest.len - 1];
+            here = folder.result orelse folder.own orelse folder.their orelse return false;
         }
     }
 

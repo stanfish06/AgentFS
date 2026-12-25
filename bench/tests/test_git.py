@@ -50,6 +50,54 @@ def test_commits_of_both(daemon: Daemon) -> None:
     assert not daemon.leftovers()
 
 
+def test_untouched_file_that_git_merged(daemon: Daemon) -> None:
+    """Git follows files that got another name. Its commit can change a file that no side did."""
+    main = make_project(daemon, {"a": lines()})
+    write(main, {"b": lines(l1="b")})
+    os.chown(main / "b", AGENT, AGENT)
+    child = daemon.branch("child")
+    # For git, a became b
+    (child / "a").unlink()
+    commit(child, "own")
+    commit(main, "their", {"a": lines(l15="main")})
+    answer = rebase(daemon)
+    assert answer["merged"] == [".git", "b"] and not answer["conflicts"]
+    assert git(child, "show", "HEAD:b") + "\n" == lines(l1="b", l15="main")
+    assert (child / "b").read_text() == lines(l1="b", l15="main")
+    assert git(child, "status", "--porcelain") == ""
+
+
+def test_same_commits_on_both_sides(daemon: Daemon) -> None:
+    """From the last common checkpoint alone, both sides seem to have changed the same place."""
+    main = make_project(daemon, {"a": lines(), "b": lines(), "run": lines()})
+    link(main, "a")
+    commit(main, "link")
+    git(main, "switch", "--quiet", "--create", "other")
+    (main / "run").chmod(0o755)
+    link(main, "b")
+    commit(main, "other", {"a": lines(l3="other")})
+    git(main, "switch", "--quiet", "main")
+    child = daemon.branch("child")
+    for view in (main, child):
+        git(view, "merge", "--quiet", "--ff-only", "other")
+    # The view goes on with one file, and takes the change back in the others
+    (child / "run").chmod(0o644)
+    link(child, "a")
+    commit(child, "own", {"a": lines(l3="other", l4="child")})
+    commit(main, "their", {"b": lines(l3="main")})
+    assert not rebase(daemon)["conflicts"]
+    assert (child / "a").read_text() == lines(l3="other", l4="child")
+    assert stat.S_IMODE((child / "run").stat().st_mode) == 0o644
+    assert str((child / "link").readlink()) == "a"
+    assert git(child, "status", "--porcelain") == ""
+
+
+def link(view: Path, target: str) -> None:
+    (view / "link").unlink(missing_ok=True)
+    (view / "link").symlink_to(target)
+    os.chown(view / "link", AGENT, AGENT, follow_symlinks=False)
+
+
 def test_locks(daemon: Daemon) -> None:
     """A lock says that git is at work in a view."""
     child, main = start(daemon), daemon.view()

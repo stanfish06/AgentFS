@@ -90,6 +90,7 @@ pub const Steps = struct {
         outcome: merging.Outcome,
         /// Whether git came to an end
         is_done: bool = false,
+        committed: std.StringHashMapUnmanaged(merging.Committed) = .empty,
     };
 
     pub fn close(self: *Steps) void {
@@ -119,7 +120,12 @@ pub const Steps = struct {
         }
         try merge.combine();
         for (merge.items.items) |item| {
-            if (item.kind != .file or item.base == null or !item.clash.contains(.content)) continue;
+            if (item.kind != .file) continue;
+            if (item.step != null and item.repository == null) {
+                try self.merged.append(self.arena, try merge.pathIn(item, .result));
+                continue;
+            }
+            if (item.base == null or !item.clash.contains(.content)) continue;
             const paths: Paths = .{
                 .base = try merge.pathIn(item, .base),
                 .own = try merge.pathIn(item, .own),
@@ -146,6 +152,8 @@ pub const Steps = struct {
         if (self.done_repositories.get(paths.own)) |known| if (std.mem.eql(u8, known.paths.their, paths.their)) {
             shared.outcome = &known.outcome;
             if (known.outcome.step.is_merged and known.outcome.files.len > 0) try self.merged.append(self.arena, paths.own);
+            var files = known.committed.iterator();
+            while (files.next()) |entry| try merge.committed.put(self.arena, entry.key_ptr.*, entry.value_ptr.*);
             return;
         };
         // Without the commits of the parent, the repository would be behind the files
@@ -169,6 +177,10 @@ pub const Steps = struct {
         for (try changed.list()) |change| {
             const path = change.was orelse change.path;
             _ = self.done.remove(path);
+            var repositories = self.done_repositories.valueIterator();
+            while (repositories.next()) |known| for ([_][]const u8{ path, change.path }) |name| {
+                _ = known.*.committed.remove(name);
+            };
             if (std.mem.find(u8, path, ".git") == null) continue;
             var folder: ?[]const u8 = path;
             while (folder) |name| : (folder = std.fs.path.dirname(name)) _ = self.done_repositories.remove(name);
@@ -339,6 +351,60 @@ pub const Steps = struct {
         outcome.needs_dropped = !try store.isGone(own, repository.needs_name);
         const path = try std.fmt.allocPrintSentinel(self.arena, "{s}/{s}/own", .{ round, name }, 0);
         outcome.files = try repository.readBack(self.arena, self.store.locks.gpa, self.folder, path, files, done.paths);
+        try self.readCommitted(own, path[0 .. path.len - "/own".len], files, done);
+    }
+
+    /// Look which files are in both views as they are in their commits.
+    fn readCommitted(self: *Steps, folder: linux.fd_t, name: []const u8, files: merging.Files, done: *DoneRepository) Error!void {
+        const gpa = self.store.locks.gpa;
+        const found = sys.stat(folder, repository.committed_name) catch |err| return if (err == error.NotFound) {} else err;
+        const fd = try sys.openFile(folder, repository.committed_name);
+        defer sys.close(fd);
+        if (found.size > repository.max_committed) return error.CorruptMetadata;
+        const text = try self.arena.alloc(u8, found.size);
+        const committed = std.json.parseFromSliceLeaky(repository.Committed, self.arena, text[0..try sys.readAll(fd, text)], .{}) catch return error.CorruptMetadata;
+        const project = try repository.projectOf(self.arena, done.paths.own, committed.worktree) orelse return;
+        for (committed.files) |file| {
+            const path = try std.fmt.allocPrintSentinel(self.arena, "{s}{s}{s}", .{ project, if (project.len > 0) "/" else "", file.path }, 0);
+            // The others only have to be read when the merge comes to another result
+            if (!file.is_expected) {
+                if (!try repository.isCommitted(self.arena, gpa, files.own.?, path, file.own, committed.has_modes)) continue;
+                if (!try repository.isCommitted(self.arena, gpa, files.their.?, path, file.their, committed.has_modes)) continue;
+            }
+            const side: ?merging.Side = if (file.copy != null) null else if (hasId(file.own, file.result)) .own else .their;
+            try done.committed.put(self.arena, path, .{
+                .kind = kindOf(file) orelse continue,
+                .own = file.own,
+                .their = file.their,
+                .has_modes = committed.has_modes,
+                .is_checked = !file.is_expected,
+                .attributes = if (committed.has_modes) sideWithMode(file) else null,
+                .step = if (file.result == null) null else .{
+                    .files = self.folder,
+                    .path = if (file.copy) |number| try std.fmt.allocPrintSentinel(self.arena, "{s}/{s}/{d}", .{ name, repository.copies_name, number }, 0) else null,
+                    .is_merged = true,
+                    .same_as = side,
+                },
+            });
+        }
+    }
+
+    fn kindOf(file: repository.Committed.File) ?changes.Kind {
+        for ([_]?repository.Committed.Version{ file.result, file.own, file.their }) |version| if (version) |found| return found.kind();
+        return null;
+    }
+
+    fn hasId(a: ?repository.Committed.Version, b: ?repository.Committed.Version) bool {
+        if (a == null or b == null) return false;
+        return std.mem.eql(u8, a.?.id, b.?.id);
+    }
+
+    /// The side with the permission of the result, when the other one has another.
+    fn sideWithMode(file: repository.Committed.File) ?merging.Side {
+        const result = file.result orelse return null;
+        const own = file.own != null and file.own.?.canRun() == result.canRun();
+        const their = file.their != null and file.their.?.canRun() == result.canRun();
+        return if (own == their) null else if (own) .own else .their;
     }
 
     /// Look at what a program left. All programs have ended by now, but they can have put

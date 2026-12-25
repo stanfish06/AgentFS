@@ -174,6 +174,7 @@ const Merger = struct {
         };
         try self.setIdentity();
         try self.mergeHead();
+        try self.listFiles();
         try self.mergeReferences();
         try self.writeReferences();
         try self.mergeIndex();
@@ -469,8 +470,24 @@ const Merger = struct {
     // --- files ---
 
     /// A file in a commit. Null when it is not there.
-    const Blob = ?struct { mode: []const u8, id: []const u8 };
+    const Blob = ?repository.Committed.Version;
     const Changed = std.StringArrayHashMapUnmanaged([2]Blob);
+
+    fn sameBlob(a: Blob, b: Blob) bool {
+        if (a == null or b == null) return a == null and b == null;
+        return std.mem.eql(u8, a.?.id, b.?.id) and std.mem.eql(u8, a.?.mode, b.?.mode);
+    }
+
+    /// Whether a path has the same kind of file wherever there is one, and what the daemon can
+    /// look at: no submodule.
+    fn areAlike(versions: [3]Blob) bool {
+        var kind: ?changes.Kind = null;
+        for (versions) |version| if (version) |blob| {
+            if (blob.kind() == .other or (kind orelse blob.kind()) != blob.kind()) return false;
+            kind = blob.kind();
+        };
+        return kind != null;
+    }
 
     fn changesBetween(self: *Merger, old: []const u8, new: []const u8) !Changed {
         var found: Changed = .empty;
@@ -488,6 +505,78 @@ const Merger = struct {
             try found.put(self.arena, path, versions);
         }
         return found;
+    }
+
+    /// List the files that differ between the commits of the two sides, or from the new one. The
+    /// daemon merges the files of the two views from their last common checkpoint, which can give
+    /// something else than git: one side can have thrown away what the other one committed, or
+    /// both pulled the same commits. A file that both sides had committed gets what is in the
+    /// new commit.
+    fn listFiles(self: *Merger) !void {
+        const own = self.own.head.commit orelse return;
+        const their = self.their.head.commit orelse return;
+        if (std.mem.eql(u8, own, their) or isSet(self.own.settings, "core.bare", false)) return;
+        const to_new = try self.changesBetween(own, try self.newTree());
+        const to_their = try self.changesBetween(own, their);
+        const from_base = try self.changesBetween(try self.treeOf(self.base.head.commit), own);
+        var skipped: std.StringHashMapUnmanaged(void) = .empty;
+        if (self.open) |open| for (open.files.conflicts) |entry| try skipped.put(self.arena, pathOf(entry), {});
+
+        var files: std.ArrayList(repository.Committed.File) = .empty;
+        var wanted: std.ArrayList(u8) = .empty;
+        var count: usize = 0;
+        // The daemon merges the expected ones like this anyway, so they come last
+        for ([_]bool{ false, true }) |is_expected| for ([_]Changed{ to_new, to_their }, 0..) |changed, round| {
+            for (changed.keys(), changed.values()) |path, versions| {
+                if ((round == 1 and to_new.contains(path)) or skipped.contains(path)) continue;
+                const one = versions[0];
+                const two = if (to_their.get(path)) |change| change[1] else one;
+                const result = if (to_new.get(path)) |change| change[1] else one;
+                const start = if (from_base.get(path)) |change| change[0] else one;
+                if (is_expected != if (sameBlob(two, start)) sameBlob(result, one) else sameBlob(one, start) and sameBlob(result, two)) continue;
+                if (!areAlike(.{ one, two, result })) continue;
+                const is_new = result != null and !hasContent(one, result.?) and !hasContent(two, result.?);
+                try files.append(self.arena, .{
+                    .path = path,
+                    .own = one,
+                    .their = two,
+                    .result = result,
+                    .copy = if (is_new) count else null,
+                    .is_expected = is_expected,
+                });
+                if (!is_new) continue;
+                count += 1;
+                try wanted.print(self.arena, "{s}\n", .{result.?.id});
+            }
+        };
+        if (files.items.len == 0) return;
+
+        const cwd = std.Io.Dir.cwd();
+        try cwd.createDir(self.io, repository.copies_name, .default_dir);
+        const contents: Ended = if (count == 0) .{ .code = 0, .text = "" } else try self.git("own", &.{ "cat-file", "--batch" }, wanted.items);
+        if (contents.code != 0) return self.fail("cat-file");
+        var rest = contents.text;
+        for (0..count) |number| {
+            // "ID blob SIZE", then the content
+            const end = std.mem.findScalar(u8, rest, '\n') orelse return self.fail("cat-file");
+            const size = std.fmt.parseInt(usize, rest[(std.mem.findScalarLast(u8, rest[0..end], ' ') orelse 0) + 1 .. end], 10) catch return self.fail("cat-file");
+            const name = try std.fmt.allocPrint(self.arena, "{s}/{d}", .{ repository.copies_name, number });
+            try cwd.writeFile(self.io, .{ .sub_path = name, .data = rest[end + 1 ..][0..size] });
+            rest = rest[end + 1 + size + 1 ..];
+        }
+        // The daemon keeps the list in memory. Without the last ones, it still gets most right.
+        while (true) : (files.items.len /= 2) {
+            const text = try std.json.Stringify.valueAlloc(self.arena, repository.Committed{
+                .worktree = lastOf(self.own.settings, "core.worktree"),
+                .has_modes = isSet(self.own.settings, "core.filemode", true),
+                .files = files.items,
+            }, .{});
+            if (text.len <= repository.max_committed) return cwd.writeFile(self.io, .{ .sub_path = repository.committed_name, .data = text });
+        }
+    }
+
+    fn hasContent(blob: Blob, wanted: repository.Committed.Version) bool {
+        return blob != null and std.mem.eql(u8, blob.?.id, wanted.id);
     }
 
     /// The files of the new HEAD. When it needs help, those that git could merge.
