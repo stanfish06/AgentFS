@@ -181,6 +181,7 @@ pub const Merge = struct {
     /// Two folders of `their` are one in the result
     joined: bool = false,
 
+    /// Read the two sides. After that, `combine` decides what they become.
     pub fn init(arena: Allocator, gpa: Allocator, own: *const changes.Delta, their: *const changes.Delta, files: Files) Error!Merge {
         const root = try arena.create(Item);
         root.* = .{};
@@ -188,8 +189,12 @@ pub const Merge = struct {
         try self.items.append(arena, root);
         try self.collect(own, .own);
         try self.collect(their, .their);
+        return self;
+    }
+
+    pub fn combine(self: *Merge) Error!void {
         for (self.items.items) |item| try self.decide(item);
-        try self.waiting.appendSlice(arena, self.items.items);
+        try self.waiting.appendSlice(self.arena, self.items.items);
         while (true) {
             while (self.waiting.pop()) |item| try self.put(item);
             if (!try self.breakCircle()) break;
@@ -198,7 +203,6 @@ pub const Merge = struct {
             // Both moved it into folders that are one now
             if (item.clash.contains(.moved) and item.own.?.eql(item.their.?)) item.clash.remove(.moved);
         }
-        return self;
     }
 
     // --- the three states ---
@@ -576,6 +580,7 @@ fn expectMerge(own: []const Change, their: []const Change, result: []const [2][]
     var ours: changes.Delta = try .parse(arena, own);
     var theirs: changes.Delta = try .parse(arena, their);
     var merge: Merge = try .init(arena, std.testing.allocator, &ours, &theirs, .{});
+    try merge.combine();
     try std.testing.expectEqualDeep(expected.clash, try merge.clashes());
     try std.testing.expectEqual(expected.revived, merge.revived);
     try std.testing.expectEqual(expected.mixed or expected.revived or expected.clash.len > 0, merge.isMixed());

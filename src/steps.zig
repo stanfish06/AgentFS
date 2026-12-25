@@ -91,11 +91,13 @@ pub const Steps = struct {
         sys.deleteFolder(all, self.view) catch |err| if (err != error.NotFound) return err;
     }
 
-    /// Put into a merge what the programs made. Returns whether they have seen every file
-    /// that they can merge. In the last round, the others stay as they are.
+    /// Put into a merge what the programs made, and let it decide the rest. Returns whether
+    /// they have seen every file that they can merge. In the last round, the others stay as
+    /// they are.
     pub fn apply(self: *Steps, merge: *Merge, is_last: bool) Error!bool {
         self.waiting.clearRetainingCapacity();
         self.merged.clearRetainingCapacity();
+        try merge.combine();
         for (merge.items.items) |item| {
             if (item.kind != .file or item.base == null or !item.clash.contains(.content)) continue;
             const paths: Paths = .{

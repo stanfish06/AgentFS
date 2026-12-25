@@ -343,6 +343,7 @@ const Merging = struct {
             .own = child.files,
             .their = parent.files,
         });
+        try self.together.combine();
         self.step = try self.together.changesFrom(.their);
         self.taken_in = try self.together.changesFrom(.own);
         if (self.step.len == 0) return null;

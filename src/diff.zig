@@ -52,11 +52,12 @@ pub fn diff(s: *store.Store, arena: Allocator, workspace: []const u8, view: []co
         if (own.files) |new| try own_changes.settle(s.locks.gpa, old, new);
         if (their.files) |new| try their_changes.settle(s.locks.gpa, old, new);
     }
-    const together: merge.Merge = try .init(arena, s.locks.gpa, &own_changes, &their_changes, .{
+    var together: merge.Merge = try .init(arena, s.locks.gpa, &own_changes, &their_changes, .{
         .base = files,
         .own = own.files,
         .their = their.files,
     });
+    try together.combine();
     return .{
         .start = try start.at.print(arena),
         .own = try own_changes.list(),

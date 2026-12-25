@@ -303,6 +303,7 @@ test Writer {
     });
     const files: merging.Files = .{ .own = view.handle, .their = parent.handle };
     var merge: Merge = try .init(arena, std.testing.allocator, &own_changes, &their_changes, files);
+    try merge.combine();
     var bin: Bin = .{ .arena = arena, .folder = tmp.dir.handle, .name = "old" };
     const open_file = try view.openFile(io, "docs/y", .{});
     defer open_file.close(io);
