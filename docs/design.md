@@ -24,6 +24,8 @@ A record that begins with "Decided" was chosen by the project owner. One that be
 | D16 | The folders of the store are the only record | A database beside the store |
 | D17 | Every checkpoint lists its changes | Comparing folders when asked |
 | D18 | A branch has one base that a rebase moves | Merge commits with several parents |
+| D19 | A branch can hold only the files it needs | Every file shown, content fetched when opened |
+| D20 | A branch can take files from another branch | Copying files by hand |
 
 ## D1. The store is btrfs
 
@@ -364,3 +366,43 @@ Consequences:
 - The parent can hold a combination of files that nobody built. An option of `merge` asks for an unchanged parent instead.
 - Merged files get the time of the merge. With their older times, `make` and `cargo` kept the old build output without a message.
 - The checkpoints of a branch stay as they are when it is rebased.
+
+## D19. A branch can hold only the files it needs
+
+Decided.
+
+Context: A workspace can hold many thousand files when a branch needs a few. A full branch takes 23 ms and no disk space, but an agent that searches it pays for every file. After 8 agents had each searched 200,000 files, the file cache held 5.4 GB and the kernel 2.0 GB more. With 100 files each it was 9 MB.
+
+Decision: `branch` takes an optional list of files and folders. The view then holds clones of these only, and the answer says what it left out. `widen` adds more from the same base. A file that is not there counts as unchanged, never as deleted. `rebase` brings in only what changed on the chosen paths. A new file whose path is taken in the parent is a conflict. A full branch stays the default.
+
+Alternatives:
+
+- Every file shown, content fetched when opened, as in Google's CitC and Meta's EdenFS: it puts FUSE into the path of every read (D8).
+- Mount only some folders of a full branch: a file cannot be moved from one to another, and a file mounted by itself cannot be saved by editors that replace it.
+- Show everything and allow writes to some paths: that is rights per path (D3).
+
+Consequences:
+
+- Most builds need the whole workspace. To test a sparse branch, open a full one and rebase it onto the sparse one.
+- An agent that misses a file can make one up (arXiv 2608.16630), so the application has to pass on what was left out.
+- Cloning takes 38 ms for 1,000 files. For many thousand files a full branch is faster.
+- Git reports the missing files as deleted, so `.git` is left out unless it is named.
+
+## D20. A branch can take files from another branch
+
+Proposed.
+
+Context: An agent in one branch can need a few files that another branch has changed, before that branch is merged. `rebase` onto the other branch brings everything it did.
+
+Decision: `take` brings the other branch's changes on chosen paths into the branch, from its newest checkpoint. Files that both branches changed go through a merge step, as in a rebase. A sparse branch (D19) holds these paths from then on. The change log keeps for every file the checkpoints its versions come from, across branches.
+
+- When the other branch changes the file again and is merged, the newer version comes in with the next `rebase` without a conflict.
+- `merge` refuses to carry a file into the parent that another branch has not merged yet, unless the request says to take it along.
+
+To read a file of another branch without taking it, open the folder of that branch's checkpoint.
+
+Alternatives:
+
+- Copying files by hand, as `git checkout BRANCH -- FILE` and `jj restore --from` do: nothing remembers the source. The next change of the other branch is then a conflict in a file this branch never edited, and unfinished work can reach the parent unnoticed.
+
+Consequences: Perforce keeps such a record for each file as well. A checkpoint that a version comes from can be forgotten; then a merge falls back to an older common version, which can bring a conflict that was not needed.

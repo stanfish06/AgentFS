@@ -64,7 +64,7 @@ A request is one line of JSON on a Unix socket, and so is its answer: `{"ok":tru
 | `discard` | `workspace`, `view`, `force` | Takes a last checkpoint, then deletes the view. With `force` also when no checkpoint can hold it |
 | `forget` | `workspace`, `checkpoint` | Deletes a checkpoint for good |
 
-Planned: grant, diff, rebase, merge, put aside, subscribe.
+Planned: grant, diff, rebase, merge, widen, take, put aside, subscribe.
 
 The application mounts the folder of a view into the sandbox itself. A restore never changes a view that is in use; the application moves the agent to the new view.
 
