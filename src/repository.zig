@@ -147,9 +147,13 @@ pub const Task = struct {
     their: []const u8,
     /// Of the repository, in the view
     path: []const u8,
+    /// The side that deleted objects, when it was only one. They are in `dropped` then.
+    dropped_by: ?merging.Side,
     rules: []const steps.Rule,
 };
 pub const task_name = "task";
+/// A file that git.zig makes when the result needs what is in `dropped`
+pub const needs_name = "needs-dropped";
 
 /// The folder in the view with the files of the repository in `path`, or null when it has none,
 /// like `project.git`. `worktree` is the setting `core.worktree`, which a submodule has.
@@ -161,9 +165,10 @@ pub fn projectOf(arena: Allocator, path: []const u8, worktree: ?[]const u8) Allo
 /// Copy what git needs of the three states into `folder`. It has them in `base`, `own` and
 /// `their`, and the objects of both sides together in `objects`. Returns why it cannot, when a
 /// repository has something in it that git would not make.
-pub fn layOut(arena: Allocator, gpa: Allocator, folder: linux.fd_t, files: merging.Files, paths: Paths, task: Task) Error!?[]const u8 {
+pub fn layOut(arena: Allocator, gpa: Allocator, folder: linux.fd_t, files: merging.Files, paths: Paths, dropped: []const []const u8, task: Task) Error!?[]const u8 {
     var copier: Copier = .{ .arena = arena, .gpa = gpa, .to = folder };
-    for ([_][:0]const u8{ "objects", "base", "own", "their" }) |name| try copier.makeFolder(name);
+    if (task.dropped_by != null) for (dropped) |path| try copier.dropped.put(arena, path, {});
+    for ([_][:0]const u8{ "objects", "dropped", "base", "own", "their" }) |name| try copier.makeFolder(name);
     inline for (.{ "base", "own", "their" }, .{ task.base, task.own, task.their }) |version, state| {
         const path: ?[:0]const u8 = @field(paths, version);
         if (path != null and @field(files, version) != null) {
@@ -185,6 +190,7 @@ const Copier = struct {
     arena: Allocator,
     gpa: Allocator,
     to: linux.fd_t,
+    dropped: std.StringHashMapUnmanaged(void) = .empty,
     version: []const u8 = "",
     /// What it looked at last
     path: []const u8 = "",
@@ -194,7 +200,7 @@ const Copier = struct {
         // Objects of both sides come together
         const start = switch (partOf(path)) {
             .state => self.version,
-            .object => if (std.mem.eql(u8, self.version, "base")) return false else "",
+            .object => if (std.mem.eql(u8, self.version, "base")) return false else if (self.dropped.contains(path)) "dropped" else "",
             .derived, .running, .other => return false,
         };
         const is_object = partOf(path) == .object;
@@ -202,6 +208,7 @@ const Copier = struct {
         switch ((try sys.stat(from, name)).mode & linux.S.IFMT) {
             linux.S.IFDIR => {
                 try self.makeFolder(target);
+                if (is_object and self.dropped.size > 0) try self.makeFolder(try joined(self.arena, "dropped", path));
                 return true;
             },
             linux.S.IFREG => {

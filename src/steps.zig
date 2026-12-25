@@ -84,7 +84,7 @@ pub const Steps = struct {
     const Paths = struct { base: [:0]const u8, own: [:0]const u8, their: [:0]const u8 };
     const File = struct { rule: Rule, paths: Paths };
     const Done = struct { paths: Paths, step: merging.Step };
-    const Repository = struct { paths: repository.Paths };
+    const Repository = struct { shared: *const merging.Repository, paths: repository.Paths };
     const DoneRepository = struct {
         paths: repository.Paths,
         outcome: merging.Outcome,
@@ -153,7 +153,7 @@ pub const Steps = struct {
             self.trouble.* = .{ .view = self.view, .path = paths.own, .message = "the repository changed again and again while it was merged" };
             return error.GitBusy;
         }
-        try self.waiting_repositories.append(self.arena, .{ .paths = paths });
+        try self.waiting_repositories.append(self.arena, .{ .shared = shared, .paths = paths });
     }
 
     fn find(self: *const Steps, paths: Paths) ?*const merging.Step {
@@ -231,11 +231,13 @@ pub const Steps = struct {
             try sys.makeDir(folder, name);
             const own = try sys.openDirAt(folder, name);
             defer sys.close(own);
-            if (try repository.layOut(self.arena, self.store.locks.gpa, own, files, waiting.paths, .{
+            const dropped_by = waiting.shared.dropped_by;
+            if (try repository.layOut(self.arena, self.store.locks.gpa, own, files, waiting.paths, waiting.shared.dropped.items, .{
                 .base = self.labels.base,
                 .own = self.view,
                 .their = self.labels.their,
                 .path = waiting.paths.own,
+                .dropped_by = if (dropped_by.count() != 1) null else if (dropped_by.contains(.own)) .own else .their,
                 .rules = self.ws.merge,
             })) |reason| {
                 done.outcome.step.message = reason;
@@ -332,6 +334,9 @@ pub const Steps = struct {
         done.is_done = true;
         outcome.step.is_merged = code == 0;
         const name = try std.fmt.allocPrintSentinel(self.arena, "{d}", .{result.job}, 0);
+        const own = try sys.openDirAt(folder, name);
+        defer sys.close(own);
+        outcome.needs_dropped = !try store.isGone(own, repository.needs_name);
         const path = try std.fmt.allocPrintSentinel(self.arena, "{s}/{s}/own", .{ round, name }, 0);
         outcome.files = try repository.readBack(self.arena, self.store.locks.gpa, self.folder, path, files, done.paths);
     }

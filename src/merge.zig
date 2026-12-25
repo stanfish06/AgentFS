@@ -74,6 +74,8 @@ pub const Outcome = struct {
     step: Step,
     /// The files that differ from `own`, each folder before what is in it
     files: []const Made = &.{},
+    /// Whether the result can need objects that one side deleted
+    needs_dropped: bool = true,
 
     pub const Made = struct {
         /// Path in the folder of the repository
@@ -93,6 +95,9 @@ pub const Repository = struct {
     changed_by: std.EnumSet(Side) = .empty,
     /// Who wrote files that are made from the objects
     derived_by: std.EnumSet(Side) = .empty,
+    /// Who deleted objects that the other side still has, and the paths of these
+    dropped_by: std.EnumSet(Side) = .empty,
+    dropped: std.ArrayList([]const u8) = .empty,
     /// Says that `own` began a merge, a rebase or the like and is in the middle of it
     unfinished: ?*Item = null,
     outcome: ?*const Outcome = null,
@@ -106,8 +111,14 @@ pub const Repository = struct {
         return self.isShared() and self.own != null and self.their != null;
     }
 
-    /// The side whose derived files the result gets. Its objects are all there.
+    /// Whether the result can need objects that one side deleted.
+    fn needsAll(self: *const Repository) bool {
+        return self.isShared() and (self.dropped_by.count() != 1 or self.outcome == null or self.outcome.?.needs_dropped);
+    }
+
+    /// The side whose derived files are about objects that the result has.
     fn derivedFrom(self: *const Repository) Side {
+        if (!self.needsAll() and self.dropped_by.count() == 1) return if (self.dropped_by.contains(.own)) .own else .their;
         return if (self.derived_by.contains(.their) and !self.derived_by.contains(.own)) .their else .own;
     }
 };
@@ -327,7 +338,15 @@ pub const Merge = struct {
                     if (state == .own and repository.isUnfinished(path)) shared.unfinished = item;
                 },
                 .derived => shared.derived_by.insert(side),
-                .object, .running, .other => {},
+                .object => {
+                    const other: Side = if (side == .own) .their else .own;
+                    if (item.kind == .folder or state != .base or item.placeIn(other.state()) == null) continue;
+                    // What the other side did since can need it
+                    shared.changed_by.insert(side);
+                    shared.dropped_by.insert(side);
+                    try shared.dropped.append(self.arena, path);
+                },
+                .running, .other => {},
             }
         };
     }
@@ -400,12 +419,14 @@ pub const Merge = struct {
             },
             .object => {
                 if (!shared.isShared()) return false;
-                // The result can need those of both sides, also one that a side deleted
-                if (item.own == null and (item.base == null or item.kind != .folder)) {
+                // Those of both sides are kept. One that a side deleted counts as deleted, unless
+                // the result needs it.
+                const needs_all = shared.needsAll();
+                if (item.own == null and (item.base == null or (needs_all and item.kind != .folder))) {
                     item.result = item.their;
                     item.content, item.attributes = .{ .their, .their };
                 } else {
-                    item.result = item.own;
+                    item.result = if (item.their == null and item.base != null and !needs_all) null else item.own;
                     item.alike = .{ .content = true, .attributes = true };
                 }
             },

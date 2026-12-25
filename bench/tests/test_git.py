@@ -274,6 +274,29 @@ def commit_in_lib(view: Path, files: dict[str, str]) -> None:
     git(view, "-C", "lib", "commit", "--quiet", "--message", view.name)
 
 
+@pytest.mark.parametrize("who", ["child", "main", "both"])
+def test_garbage_collection(daemon: Daemon, who: str) -> None:
+    """Objects that a side packed do not stay as files of their own."""
+    child, main = start(daemon), daemon.view()
+    for number in range(3):
+        commit(main, f"their {number}", {"b": lines(l3=str(number))})
+        commit(child, f"own {number}", {"a": lines(l3=str(number))})
+    rebase(daemon)
+    daemon.call("merge", view="child")
+
+    commit(child, "own", {"a": lines(l3="child")})
+    commit(main, "their", {"b": lines(l3="main")})
+    for view in (child, main):
+        if who in (view.name, "both"):
+            git(view, "gc", "--quiet", "--prune=now")
+    assert rebase(daemon)["merged"] == [".git"]
+    assert is_whole(child)
+    left = dict(line.split(": ") for line in git(child, "count-objects", "-v").splitlines())
+    assert left["prune-packable"] == "0", left
+    daemon.call("merge", view="child")
+    assert read_state(main) == read_state(child) and is_whole(main)
+
+
 def test_maintenance(daemon: Daemon) -> None:
     """Git makes files to find objects faster. Those of one side are about its objects."""
     main = make_project(daemon, {"a": lines(), "b": lines()})
@@ -289,6 +312,23 @@ def test_maintenance(daemon: Daemon) -> None:
     daemon.call("merge", view="child")
     assert read_state(main) == read_state(child) and is_whole(main)
     git(main, "multi-pack-index", "verify")
+
+
+def test_commit_that_only_a_log_names(daemon: Daemon) -> None:
+    """Git keeps it for a while, so the view can go back to it."""
+    child, main = start(daemon), daemon.view()
+    dropped = commit(main, "dropped", {"a": lines(l3="dropped")})
+    rebase(daemon)
+    for view in (child, main):
+        git(view, "reset", "--quiet", "--hard", "HEAD~1")
+    git(main, "reflog", "expire", "--expire=now", "--all")
+    git(main, "gc", "--quiet", "--prune=now")
+    assert not can_git(main, "cat-file", "-e", dropped)
+    commit(child, "own", {"a": lines(l3="child")})
+    commit(main, "their", {"b": lines(l3="main")})
+    assert rebase(daemon)["merged"] == [".git"]
+    git(child, "reset", "--quiet", "--hard", dropped)
+    assert (child / "a").read_text() == lines(l3="dropped") and is_whole(child)
 
 
 def test_object_packed_in_two_ways(daemon: Daemon) -> None:

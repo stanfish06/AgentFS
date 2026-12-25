@@ -153,7 +153,7 @@ const Merger = struct {
         // It counts before the attributes that the project itself sets
         try cwd.writeFile(self.io, .{ .sub_path = "own/info/attributes", .data = "* merge=agentfs\n" });
         try self.environ.put("GIT_NO_LAZY_FETCH", "1");
-        try self.useObjects("own/objects");
+        try self.useObjects("own/objects", self.task.dropped_by != null);
         inline for (.{ "their", "base", "own" }) |version| {
             self.at = @field(self.task, version);
             // Git reads no configuration that comes from a sandbox
@@ -177,6 +177,7 @@ const Merger = struct {
         try self.mergeReferences();
         try self.writeReferences();
         try self.mergeIndex();
+        try self.checkObjects();
         try self.mergeSettings();
         return if (self.is_complete) 0 else has_conflicts;
     }
@@ -243,11 +244,12 @@ const Merger = struct {
         sys.writeAll(linux.STDOUT_FILENO, line) catch {};
     }
 
-    /// Say where git writes objects. It finds those of both sides.
-    fn useObjects(self: *Merger, folder: []const u8) !void {
+    /// Say where git writes objects, and whether it finds those that one side deleted.
+    fn useObjects(self: *Merger, folder: []const u8, with_dropped: bool) !void {
         const here = self.here;
         try self.environ.put("GIT_OBJECT_DIRECTORY", try std.fs.path.join(self.arena, &.{ here, folder }));
-        try self.environ.put("GIT_ALTERNATE_OBJECT_DIRECTORIES", try std.fs.path.join(self.arena, &.{ here, "objects" }));
+        const dropped = if (with_dropped) try std.fmt.allocPrint(self.arena, ":{s}/dropped/objects", .{here}) else "";
+        try self.environ.put("GIT_ALTERNATE_OBJECT_DIRECTORIES", try std.fmt.allocPrint(self.arena, "{s}/objects{s}", .{ here, dropped }));
     }
 
     fn exists(self: *Merger, version: []const u8, name: []const u8) !bool {
@@ -293,8 +295,8 @@ const Merger = struct {
         }
         try self.environ.put("GIT_INDEX_FILE", try std.fs.path.join(self.arena, &.{ self.here, "index" }));
         defer _ = self.environ.swapRemove("GIT_INDEX_FILE");
-        try self.useObjects(objects);
-        defer self.useObjects("own/objects") catch unreachable;
+        try self.useObjects(objects, self.task.dropped_by != null);
+        defer self.useObjects("own/objects", self.task.dropped_by != null) catch unreachable;
         const place = if (is_there) version else "own";
         if ((try self.need(place, &.{ "ls-files", "--unmerged" }, "")).len > 0) return null;
         return try self.need(place, &.{ "write-tree", "--missing-ok" }, "");
@@ -739,6 +741,35 @@ const Merger = struct {
     }
 
     // --- the rest ---
+
+    /// When one side deleted objects, look whether the result can do without them.
+    fn checkObjects(self: *Merger) !void {
+        if (self.task.dropped_by != null and try self.needsDropped()) {
+            try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = repository.needs_name, .data = "" });
+        }
+    }
+
+    fn needsDropped(self: *Merger) !bool {
+        // That side has all that it needs itself, so only what comes on top can miss something
+        const state = if (self.task.dropped_by.? == .own) &self.own else &self.their;
+        var lines: std.ArrayList(u8) = .empty;
+        for (state.references.values()) |value| if (!std.mem.startsWith(u8, value, link)) try lines.print(self.arena, "^{s}\n", .{value});
+        if (state.head.commit) |id| try lines.print(self.arena, "^{s}\n", .{id});
+        if (self.open) |open| try lines.print(self.arena, "{s}\n", .{open.commit});
+        // git skips commits that only a log names when they are not there. So it makes the list
+        // while all objects are.
+        const list = try self.git("own", &.{ "rev-list", "--objects", "--missing=allow-any", "--all", "--reflog", "--indexed-objects", "--stdin" }, lines.items);
+        if (list.code != 0) return true;
+        var ids: std.ArrayList(u8) = .empty;
+        var objects = std.mem.tokenizeScalar(u8, list.text, '\n');
+        while (objects.next()) |line| try ids.print(self.arena, "{s}\n", .{line[0 .. std.mem.findScalar(u8, line, ' ') orelse line.len]});
+        const empty = try self.treeOf(null);
+        try self.useObjects("own/objects", false);
+        if (std.mem.find(u8, try self.need("own", &.{ "cat-file", "--batch-check" }, ids.items), " missing") != null) return true;
+        // git knows the empty tree also when it is not there
+        const path = try std.fmt.allocPrint(self.arena, "{s}/{s}", .{ empty[0..2], empty[2..] });
+        return std.mem.find(u8, ids.items, empty) != null and try self.exists("dropped/objects", path);
+    }
 
     /// Take the keys that only the other side changed. Where both did, the view keeps its own.
     fn mergeSettings(self: *Merger) !void {
