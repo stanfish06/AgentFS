@@ -105,6 +105,8 @@ const get_subvol_rootref = ioctlRequest(.both, 61, RootrefArgs);
 
 /// Inode number of the root folder of every subvolume
 pub const root_inode = 256;
+/// Inode number of the empty folder that a snapshot has in the place of a nested subvolume
+pub const stub_inode = 2;
 
 fn setName(buffer: []u8, name: []const u8) sys.Error!void {
     // The kernel accepts names up to BTRFS_SUBVOL_NAME_MAX; NAME_MAX is the real limit

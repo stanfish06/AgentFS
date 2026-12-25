@@ -157,7 +157,7 @@ Planned events: merge finished, merge conflict, checkpoint, quota near and reach
 - A merge that fails while writing to the parent goes back to the checkpoint taken before it.
 - When a sandbox does not freeze within 2 seconds, the checkpoint fails and every sandbox goes on. A process that waits for a dead disk does this.
 - When the daemon dies, a sandbox can be left frozen. The daemon notes what it freezes before it does so, and thaws it at the next start. The service manager has to restart it.
-- The next start deletes unfinished views and checkpoints. A workspace with a fault is logged and the others are served.
+- The next start deletes unfinished views and gives a checkpoint its number when a crash came before that. A workspace with a fault is logged and the others are served.
 - A list of changes that a crash cut off is made again when it is needed. `forget` puts the lists made from a checkpoint on disk before it deletes that checkpoint.
 - An answered request survives a crash of the daemon and a power loss, except the sandbox lists of `attach` and `detach`: the sandboxes are gone after a power loss too.
 - btrfs shares one volume between all agents, so a full volume stops all of them. Quotas limit each view.

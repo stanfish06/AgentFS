@@ -530,36 +530,23 @@ pub const Store = struct {
         return found.items;
     }
 
-    /// Delete a checkpoint for good, unless a view goes back to it: the view started from it,
-    /// or from a checkpoint of a view that did. A merge needs it to compare with. A view
-    /// without a parent keeps its last checkpoint, or nobody knows what the next one changed.
+    /// Delete a checkpoint for good, unless `isNeeded`.
     pub fn forget(self: *Store, arena: Allocator, workspace: []const u8, id: []const u8) Error!void {
         const parsed = try CheckpointId.parse(arena, id);
         const ws = try self.openWorkspace(arena, workspace);
         defer ws.close();
         var held = try self.locks.acquire(arena, workspace, parsed.view, null);
         defer held.release();
-        for (try self.listViews(arena, workspace)) |view| {
-            var next = view.base;
-            while (next) |name| {
-                const base: CheckpointId = try .parse(arena, name);
-                if (base.eql(parsed)) return error.CheckpointInUse;
-                const history: History = History.open(ws, base.view) catch break;
-                defer history.close();
-                const entry = try self.readEntry(arena, ws, history, base.number, .header) orelse break;
-                next = entry.header.base;
-            }
-        }
         const history = try orUnknown(sys.openDirAt(ws.checkpoints, parsed.view), error.UnknownCheckpoint);
         defer sys.close(history);
         const saved = try listNumbers(arena, &.{history});
         if (std.mem.findScalar(u64, saved, parsed.number) == null) return error.UnknownCheckpoint;
-        if (saved.len == 1 and try self.startsFromNothing(arena, ws, parsed.view)) return error.CheckpointInUse;
         // Its own list and the next one can only be made while it exists
         try self.keepListsAt(arena, ws, parsed);
         // Wait for the requests that read it
         var alone = try self.locks.acquire(arena, workspace, saved_lock, null);
         defer alone.release();
+        if (try self.isNeeded(arena, ws, parsed, saved.len == 1)) return error.CheckpointInUse;
         btrfs.deleteSubvolumeAt(history, try numberName(arena, parsed.number)) catch |err|
             return if (err == error.NotFound) error.UnknownCheckpoint else err;
         try self.sync(history);
@@ -586,10 +573,28 @@ pub const Store = struct {
 
     // --- shared steps ---
 
-    fn startsFromNothing(_: *Store, arena: Allocator, ws: Workspace, view: [:0]const u8) Error!bool {
-        const live = sys.openDirAt(ws.views, view) catch |err| return if (err == error.NotFound) false else err;
-        defer sys.close(live);
-        return (try readFacts(ViewFacts, arena, live, view_attribute)).base == null;
+    /// Whether a view goes back to a checkpoint: the view started from it, or from a
+    /// checkpoint of a view that did. A merge needs it to compare with. In a view without a
+    /// parent, the next list of changes needs an earlier checkpoint, so it keeps one.
+    fn isNeeded(self: *Store, arena: Allocator, ws: Workspace, id: CheckpointId, is_last: bool) Error!bool {
+        for (try listNames(arena, ws.views)) |name| {
+            const live = Live.open(ws, name) catch |err| if (err == error.UnknownView) continue else return err;
+            defer live.close();
+            const facts = live.facts(arena) catch |err| if (try isGone(ws.views, name)) continue else return err;
+            if (std.mem.eql(u8, name, id.view)) {
+                if (facts.base == null and is_last) return true;
+            }
+            var next = facts.base;
+            while (next) |text| {
+                const base: CheckpointId = try .parse(arena, text);
+                if (base.eql(id)) return true;
+                const history: History = History.open(ws, base.view) catch break;
+                defer history.close();
+                const entry = try self.readEntry(arena, ws, history, base.number, .header) orelse break;
+                next = entry.header.base;
+            }
+        }
+        return false;
     }
 
     /// Make the missing lists of a view: all of them, or the newest ones up to the first
@@ -663,10 +668,9 @@ pub const Store = struct {
         defer ws.close();
         var held = try self.locks.acquire(arena, workspace, view, null);
         defer held.release();
-        const name = try arena.dupeSentinel(u8, view, 0);
-        sys.close(try orUnknown(sys.openDirAt(ws.views, name), error.UnknownView));
-        const history = try sys.openDirAt(ws.checkpoints, name);
-        defer sys.close(history);
+        const live: Live = try .open(ws, try arena.dupeSentinel(u8, view, 0));
+        defer live.close();
+        const history = live.history.checkpoints;
         var kept: std.ArrayList([:0]const u8) = .empty;
         for (try freezer.readSandboxes(arena, history)) |other| {
             if (!std.mem.eql(u8, other, cgroup)) try kept.append(arena, other);
@@ -709,44 +713,47 @@ pub const Store = struct {
         about: About,
         child: ?[:0]const u8,
     ) Error!Taken {
-        if (about.note.len > max_note or about.by.len > max_by) return error.NoteTooLong;
-        const live = try orUnknown(sys.openDirAt(ws.views, view), error.UnknownView);
-        defer sys.close(live);
-        const history = try sys.openDirAt(ws.checkpoints, view);
-        defer sys.close(history);
-        // The owner of a subvolume can make it read-only
-        if (try btrfs.getAccess(live) == .read_only) try btrfs.setAccessOf(live, .writable);
-        for (ws.build) |path| try ensureBuildFolder(live, path);
-
-        const id: CheckpointId = .{ .view = view, .number = try nextNumber(arena, history) };
-        // The snapshot copies the attribute
-        try sys.setAttribute(live, checkpoint_attribute, try toJson(arena, CheckpointFacts{
-            .created_ms = sys.wallClock(),
-            .note = about.note,
-            .op = about.op,
-            .by = about.by,
-        }));
-
-        var job: Capture = .{
-            .store = self,
-            .arena = arena,
-            .ws = ws,
-            .live = live,
-            .history = history,
-            .number = try numberName(arena, id.number),
-            .temporary = try std.fmt.allocPrintSentinel(arena, ".new-{d}", .{id.number}, 0),
-            .child = if (child) |name| try std.fmt.allocPrintSentinel(arena, ".new-{s}", .{name}, 0) else null,
-        };
-        var pause = try self.freezer.begin(arena, history);
+        const live: Live = try .open(ws, view);
+        defer live.close();
+        var job = try self.prepare(arena, ws, live, about, child);
+        var pause = try self.freezer.begin(arena, live.history.checkpoints);
         const result = job.takeSnapshots();
         const paused = pause.end();
         errdefer job.undo();
         try result;
 
         try job.finishCheckpoint();
-        const name = try id.print(arena);
+        const name = try job.id.print(arena);
         if (child) |new| try self.finishView(arena, ws, job.child.?, new, name);
         return .{ .checkpoint = name, .paused_us = paused / std.time.ns_per_us };
+    }
+
+    /// What a checkpoint needs before the snapshot, while the sandboxes still run.
+    fn prepare(self: *Store, arena: Allocator, ws: Workspace, live: Live, about: About, child: ?[:0]const u8) Error!Capture {
+        if (about.note.len > max_note or about.by.len > max_by) return error.NoteTooLong;
+        // The owner of a subvolume can make it read-only
+        if (try btrfs.getAccess(live.folder) == .read_only) try btrfs.setAccessOf(live.folder, .writable);
+        for (ws.build) |path| try ensureBuildFolder(live.folder, path);
+        const id = live.history.id(try nextNumber(arena, live.history.checkpoints));
+        // The snapshot copies the attribute
+        try sys.setAttribute(live.folder, checkpoint_attribute, try toJson(arena, CheckpointFacts{
+            .created_ms = sys.wallClock(),
+            .note = about.note,
+            .op = about.op,
+            .by = about.by,
+        }));
+        return .{
+            .store = self,
+            .arena = arena,
+            .ws = ws,
+            .live = live.folder,
+            .history = live.history.checkpoints,
+            .id = id,
+            .number = try numberName(arena, id.number),
+            .temporary = try temporaryName(arena, id.number),
+            .child = if (child) |name| try std.fmt.allocPrintSentinel(arena, ".new-{s}", .{name}, 0) else null,
+            .is_hidden = child != null,
+        };
     }
 
     /// Give a new view its facts and build folders, then its real name.
@@ -814,8 +821,30 @@ pub const Store = struct {
         for (try sys.list(arena, ws.checkpoints)) |view| {
             const history = try sys.openDirAt(ws.checkpoints, view.name);
             defer sys.close(history);
+            for (try sys.list(arena, history)) |entry| {
+                const number = std.mem.cutPrefix(u8, entry.name, ".new-") orelse continue;
+                finishSnapshot(arena, ws, history, std.fmt.parseInt(u64, number, 10) catch continue) catch |err|
+                    std.log.err("cannot finish {s}: {t}", .{ entry.name, err });
+            }
             try deleteUnfinished(arena, history);
         }
+    }
+
+    /// Delete the ordinary build folders from a snapshot and give it its number as name.
+    /// Needs no wait for the disk, because the next start finishes it as well.
+    fn finishSnapshot(arena: Allocator, ws: Workspace, history: linux.fd_t, number: u64) Error!void {
+        const temporary = try temporaryName(arena, number);
+        const fd = try sys.openDirAt(history, temporary);
+        defer sys.close(fd);
+        for (ws.build) |path| {
+            if (try buildFolderKind(fd, path) != .ordinary) continue;
+            try btrfs.setAccessOf(fd, .writable);
+            const holder = (try openHolder(fd, path)).?;
+            defer sys.close(holder);
+            try sys.deleteFolder(holder, nameOf(path));
+        }
+        try btrfs.setAccessOf(fd, .read_only);
+        try sys.rename(history, temporary, try numberName(arena, number));
     }
 
     fn deleteUnfinished(arena: Allocator, folder: linux.fd_t) Error!void {
@@ -845,11 +874,13 @@ const Capture = struct {
     ws: Workspace,
     live: linux.fd_t,
     history: linux.fd_t,
+    id: CheckpointId,
     number: [:0]const u8,
     temporary: [:0]const u8,
     child: ?[:0]const u8,
-    /// Build folders that are ordinary folders, so the snapshot contains them
-    ordinary: std.ArrayList([:0]const u8) = .empty,
+    /// The snapshot has a temporary name until `finishCheckpoint`. Either the request can
+    /// still fail, or the snapshot holds ordinary build folders, which do not belong into it.
+    is_hidden: bool,
     made_checkpoint: bool = false,
     made_child: bool = false,
 
@@ -857,25 +888,22 @@ const Capture = struct {
         var built: std.ArrayList(u64) = .empty;
         for (self.ws.build) |path| switch (try buildFolderKind(self.live, path)) {
             .subvolume => try built.append(self.arena, try buildFolderTree(self.live, path)),
-            .ordinary => try self.ordinary.append(self.arena, path),
-            .none => {},
+            .ordinary => self.is_hidden = true,
+            .none, .stub => {},
         };
         var children: btrfs.Children = .{ .subvolume = self.live };
         while (try children.next()) |child| {
             if (std.mem.findScalar(u64, built.items, child) == null) return error.NestedSubvolume;
         }
 
-        // Ordinary build folders are deleted from it later, and it gets its name then
-        const complete = self.ordinary.items.len == 0;
-        const name = if (complete) self.number else self.temporary;
-        try btrfs.snapshotAt(self.live, self.history, name, if (complete) .read_only else .writable);
+        try btrfs.snapshotAt(self.live, self.history, self.name(), .read_only);
         self.made_checkpoint = true;
 
         const child = self.child orelse return;
         {
             // From the checkpoint and not from the view. They would differ when a process
             // that nobody attached goes on writing, and the list of changes needs both equal.
-            const saved = try sys.openDirAt(self.history, name);
+            const saved = try sys.openDirAt(self.history, self.name());
             defer sys.close(saved);
             try btrfs.snapshotAt(saved, self.ws.views, child, .writable);
         }
@@ -887,28 +915,24 @@ const Capture = struct {
         }
     }
 
-    /// Delete ordinary build folders from the checkpoint. The sandboxes run again by now.
+    /// Name of the snapshot now
+    fn name(self: *const Capture) [:0]const u8 {
+        return if (self.is_hidden) self.temporary else self.number;
+    }
+
+    /// Give the checkpoint its real name. The sandboxes run again by now.
     fn finishCheckpoint(self: *Capture) Error!void {
-        if (self.ordinary.items.len == 0) return;
-        const fd = try sys.openDirAt(self.history, self.temporary);
-        defer sys.close(fd);
-        for (self.ordinary.items) |path| {
-            const parent = try sys.openBeneath(fd, try folderOf(self.arena, path));
-            defer sys.close(parent);
-            try sys.deleteFolder(parent, nameOf(path));
-        }
-        try btrfs.setAccessOf(fd, .read_only);
-        try sys.rename(self.history, self.temporary, self.number);
-        try self.store.sync(self.history);
-        self.ordinary.clearRetainingCapacity();
+        if (!self.is_hidden) return;
+        try Store.finishSnapshot(self.arena, self.ws, self.history, self.id.number);
+        self.is_hidden = false;
     }
 
     fn undo(self: *Capture) void {
         if (self.made_child) btrfs.deleteTreeAt(self.arena, self.ws.views, self.child.?) catch |err|
             logLeftover(self.child.?, err);
-        if (!self.made_checkpoint) return;
-        const name = if (self.ordinary.items.len == 0) self.number else self.temporary;
-        btrfs.deleteTreeAt(self.arena, self.history, name) catch |err| logLeftover(name, err);
+        // With its real name it stays, because another view can go back to it by now
+        if (!self.made_checkpoint or !self.is_hidden) return;
+        btrfs.deleteTreeAt(self.arena, self.history, self.temporary) catch |err| logLeftover(self.temporary, err);
     }
 };
 
@@ -952,6 +976,11 @@ pub fn lastNumber(history: linux.fd_t) Error!u64 {
 
 pub fn numberName(arena: Allocator, number: u64) Error![:0]const u8 {
     return std.fmt.allocPrintSentinel(arena, "{d}", .{number}, 0);
+}
+
+/// Name of a snapshot that still holds ordinary build folders
+fn temporaryName(arena: Allocator, number: u64) Error![:0]const u8 {
+    return std.fmt.allocPrintSentinel(arena, ".new-{d}", .{number}, 0);
 }
 
 /// The checkpoint numbers in one or more folders, in order.
@@ -998,6 +1027,27 @@ pub const History = struct {
 
     pub fn id(self: History, number: u64) CheckpointId {
         return .{ .view = self.view, .number = number };
+    }
+};
+
+/// The files of a view and its history. The caller holds the lock of the view.
+const Live = struct {
+    folder: linux.fd_t,
+    history: History,
+
+    fn open(ws: Workspace, view: [:0]const u8) Error!Live {
+        const folder = try orUnknown(sys.openDirAt(ws.views, view), error.UnknownView);
+        errdefer sys.close(folder);
+        return .{ .folder = folder, .history = try .open(ws, view) };
+    }
+
+    fn close(self: Live) void {
+        sys.close(self.folder);
+        self.history.close();
+    }
+
+    fn facts(self: Live, arena: Allocator) Error!ViewFacts {
+        return readFacts(ViewFacts, arena, self.folder, view_attribute);
     }
 };
 
@@ -1054,13 +1104,18 @@ fn openHolder(view: linux.fd_t, path: [:0]const u8) Error!?linux.fd_t {
     };
 }
 
-fn buildFolderKind(view: linux.fd_t, path: [:0]const u8) Error!enum { none, ordinary, subvolume } {
+/// `stub` is the empty folder that a snapshot has in the place of a build folder.
+fn buildFolderKind(view: linux.fd_t, path: [:0]const u8) Error!enum { none, ordinary, subvolume, stub } {
     const holder = try openHolder(view, path) orelse return .none;
     defer sys.close(holder);
     const found = sys.stat(holder, nameOf(path)) catch |err| return if (err == error.NotFound) .none else err;
     // A link or file with the name of a build folder is kept like any other file
     if (!found.is_dir) return .none;
-    return if (found.inode == btrfs.root_inode) .subvolume else .ordinary;
+    return switch (found.inode) {
+        btrfs.root_inode => .subvolume,
+        btrfs.stub_inode => .stub,
+        else => .ordinary,
+    };
 }
 
 fn buildFolderTree(view: linux.fd_t, path: [:0]const u8) Error!u64 {
@@ -1078,7 +1133,7 @@ fn ensureBuildFolder(view: linux.fd_t, path: [:0]const u8) Error!void {
     defer sys.close(holder);
     switch (try buildFolderKind(view, path)) {
         .subvolume => return,
-        .ordinary => sys.removeDir(holder, nameOf(path)) catch |err| switch (err) {
+        .ordinary, .stub => sys.removeDir(holder, nameOf(path)) catch |err| switch (err) {
             error.NotEmpty, error.NotFound => return,
             else => return err,
         },

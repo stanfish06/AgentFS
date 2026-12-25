@@ -719,6 +719,29 @@ def test_same_name_at_once(daemon: Daemon) -> None:
     assert results.count("ok") == 10 and results.count("AlreadyExists") == 70
 
 
+def test_crash_before_a_checkpoint_has_its_number(daemon: Daemon) -> None:
+    """The next start finishes it, because it is complete except for the build folders."""
+    daemon.call("create", build=["target", "dist"])
+    main = daemon.view()
+    (main / "file").write_text("old")
+    saved = daemon.saved(daemon.call("checkpoint", view="main")["checkpoint"])
+    (main / "file").write_text("new")
+    # A tool made one build folder anew, so a snapshot contains that one
+    shutil.rmtree(main / "target")
+    (main / "target/deep").mkdir(parents=True)
+    (main / "target/deep/app").write_text("built")
+    daemon.stop(signal.SIGKILL)
+    unfinished = saved.with_name(".new-2")
+    subprocess.run(["btrfs", "-q", "subvolume", "snapshot", "-r", main, unfinished], check=True)
+    daemon.start()
+    assert daemon.leftovers() == []
+    assert read_tree(daemon.saved("main@2")) == {"file": b"new", "dist/": b""}
+    with pytest.raises(OSError, match="Read-only"):
+        (daemon.saved("main@2") / "x").write_text("")
+    changed = {"added": 0, "changed": 1, "moved": 0, "deleted": 0}
+    assert daemon.call("log", view="main", last=1)[0]["files"] == changed
+
+
 def test_killed_daemon(daemon: Daemon, sandbox: Callable[[str], Sandbox]) -> None:
     """Kill the daemon at random moments. What it acknowledged is there after a restart,
     nothing half-finished is, and no sandbox stays frozen."""
