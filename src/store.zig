@@ -23,6 +23,7 @@ const conflicts = @import("conflicts.zig");
 const editing = @import("edit.zig");
 const freezer = @import("freezer.zig");
 const log = @import("log.zig");
+const repository = @import("repository.zig");
 const steps = @import("steps.zig");
 const sys = @import("sys.zig");
 
@@ -913,6 +914,7 @@ pub const Store = struct {
         const view = try sys.openDirAt(ws.views, temporary);
         defer sys.close(view);
         for (ws.build) |path| try ensureBuildFolder(view, path);
+        try repository.dropLocks(arena, view);
         // On a full disk, the log can only be read when its folder exists
         for ([_]linux.fd_t{ ws.checkpoints, ws.log }) |folder| sys.close(try openOrMake(folder, name));
         const history: History = try .open(ws, name);

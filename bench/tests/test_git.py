@@ -163,6 +163,22 @@ def test_merge_beside_a_running_git(daemon: Daemon) -> None:
     assert not list((child / ".git").glob("*.lock"))
 
 
+def test_new_view_while_git_runs(daemon: Daemon) -> None:
+    """It gets the locks of the other view, but no git that would delete them."""
+    main = make_project(daemon, {"a": lines(), "uv.lock": lines()})
+    git(main, "init", "--quiet", "--bare", ".git/modules/lib")
+    locks = ["index.lock", "refs/heads/main.lock", "objects/maintenance.lock", "gc.pid"]
+    held = [Path(".git", *folder, name) for folder in ((), ("modules/lib",)) for name in locks]
+    for lock in held:
+        (main / lock).touch()
+    child = daemon.branch("child")
+    daemon.call("restore", checkpoint="main@1", view="again")
+    for view in (child, daemon.view("again")):
+        assert not [lock for lock in held if (view / lock).exists()]
+        commit(view, "own", {"a": lines(l3="child"), "uv.lock": lines(l3="child")})
+    assert all((main / lock).exists() for lock in held)
+
+
 def leave_merge(view: Path) -> None:
     """Begin a merge that git cannot finish alone."""
     git(view, "switch", "--quiet", "--create", "other")

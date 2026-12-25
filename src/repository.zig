@@ -137,6 +137,25 @@ fn findLock(lock: *?[]const u8, folder: linux.fd_t, name: [:0]const u8, path: [:
     return false;
 }
 
+/// Delete the locks of git commands that were at work when a view was copied. In the new one
+/// nobody holds them. This looks at the repository at the top and at its submodules.
+pub fn dropLocks(arena: Allocator, view: linux.fd_t) Error!void {
+    if (!try isIn(view, ".git")) return;
+    const repo = try sys.openDirAt(view, ".git");
+    defer sys.close(repo);
+    try walk(arena, repo, {}, dropLock);
+}
+
+fn dropLock(_: void, folder: linux.fd_t, name: [:0]const u8, path: [:0]const u8) Error!bool {
+    if ((try sys.stat(folder, name)).is_dir) {
+        // Git takes no lock for a single object. Folders of other tools can be large.
+        if (name.len == 2 and std.mem.endsWith(u8, std.fs.path.dirname(path) orelse "", "objects")) return false;
+        return partOf(path) != .other or std.mem.eql(u8, path, "info") or std.mem.startsWith(u8, path, "modules");
+    }
+    if (partOf(path) == .running or std.mem.eql(u8, name, "gc.pid")) try sys.deleteFile(folder, name);
+    return false;
+}
+
 // --- for git ---
 
 /// Where the three states have it. The first one can lack it.

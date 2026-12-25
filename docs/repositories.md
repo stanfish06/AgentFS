@@ -69,5 +69,6 @@ agentfs resolve WORKSPACE VIEW
 
 - git cannot have a branch `one` beside a branch `one/more`. When each side has one of the two, the view keeps its own, and the other gets a name under `refs/agentfs`.
 - git and the daemon can disagree about which file got which new name. The file then shows as changed.
+- A new view starts without the locks of git commands that ran when it was made. The daemon looks in the repository at the top of the view and in its submodules. In other repositories, the locks stay until somebody deletes them.
 - A repository with a link in place of one of the files of git, such as `config`, answers `GitFailed`. git would follow it to a file of the host.
 - So does a clone that borrows its objects from another folder (`git clone --shared`), because git gets only what is in the repository itself.
