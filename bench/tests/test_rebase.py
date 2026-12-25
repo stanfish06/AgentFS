@@ -11,6 +11,7 @@ import pytest
 
 from .daemon import AGENT, REAL_ROOT, SUBVOLUME_ROOT, Daemon, Sandbox, refused
 from .lists import check, entry, read_changes, shorten, summary
+from .model import Family
 from .work import IMMUTABLE, NO_CHECKSUMS, look, look_at, set_flag, write
 
 if not REAL_ROOT:
@@ -443,3 +444,23 @@ def test_lists_of_a_rebase(daemon: Daemon) -> None:
     assert summary(daemon, "child@2") == {"b": "moved from docs/b", "moved": "changed"}
     states = [look(daemon.saved(f"child@{number}")) for number in (1, 2)]
     check(states[0], states[1], entry(daemon, "child@2")[1])
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_random_rebases(daemon: Daemon, seed: int) -> None:
+    family = Family(daemon, seed)
+    choose = family.random
+    family.workers["main"].work(50)
+    for name in ("one", "two"):
+        family.branch("main", name)
+    family.workers["one"].work(5)
+    family.branch("one", "deep")
+    for _ in range(12):
+        for view, worker in family.workers.items():
+            worker.work(choose.choice([0, 2, 8]))
+            if choose.random() < 0.8:
+                family.save(view)
+        view = choose.choice(["one", "two", "deep"])
+        onto = choose.choice([None, None, None, "main", "one", "two"])
+        family.rebase(view, onto if onto and family.has_saved(onto) else None)
+    assert family.seen["without conflicts"] + family.seen["with conflicts"] > 0, family.seen

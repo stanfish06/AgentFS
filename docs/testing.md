@@ -38,6 +38,7 @@ flowchart LR
 | Change list | `btrfs send` names exactly the changed, deleted and renamed paths |
 | Change log | After random work, the list of a checkpoint turns the files before into the files after and names nothing else |
 | Compare branches | After random work in branches of branches, both lists of a `diff` turn the common start into each branch, also when views and checkpoints were deleted since |
+| Rebase | After random work in a parent and its branches, a branch holds the files that a model works out from the files alone, and each conflict has its three versions |
 
 ## Environment
 

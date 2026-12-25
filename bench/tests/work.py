@@ -7,6 +7,7 @@ import random
 import shutil
 import stat
 import struct
+from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
@@ -77,13 +78,16 @@ class Worker:
             self.folders = [here / name for here, names, _ in walked for name in names]
             found = [here / name for here, _, names in walked for name in names]
             self.files = [path for path in found if path.is_file() and not path.is_symlink()]
-            actions = [self.create] * 4 + [self.link, self.pipe]
-            if len(self.files) > 5:
-                actions += [self.edit, self.save, self.change_attributes] * 2
-                actions += [self.move, self.swap, self.delete, self.hard_link]
-            if len(self.folders) > 3:
-                actions += [self.move_folder] * 2 + [self.delete_folder, self.replace_folder]
-            self.random.choice(actions)()
+            self.random.choice(self.actions())()
+
+    def actions(self) -> list[Callable[[], None]]:
+        actions: list[Callable[[], None]] = [self.create] * 4 + [self.link, self.pipe]
+        if len(self.files) > 5:
+            actions += [self.edit, self.save, self.change_attributes] * 2
+            actions += [self.move, self.swap, self.delete, self.hard_link]
+        if len(self.folders) > 3:
+            actions += [self.move_folder] * 2 + [self.delete_folder, self.replace_folder]
+        return actions
 
     def new(self, kind: str) -> Path:
         """An unused path. Names can hold anything but a slash and zero."""
@@ -163,3 +167,99 @@ class Worker:
         path.mkdir()
         for name in names[:3]:
             (path / name).write_bytes(self.random.randbytes(100))
+
+
+class Marker(Worker):
+    """Marks every file and folder, so that a test knows which is which in every view.
+
+    The mark is an attribute, and for a link it is the target. Uses no name twice, but other
+    views may use the same ones. A file both moved and saved between two checkpoints counts as
+    a new one, because btrfs cannot tell.
+    """
+
+    marks = 0
+
+    def __init__(self, folder: Path, seed: int, names: list[str] | None = None) -> None:
+        super().__init__(folder, seed)
+        self.used, self.moved, self.saved = set[str](), set[str](), set[str]()
+        # Views that share this list often use the same names
+        self.names = names if names is not None else []
+
+    def checkpoint(self) -> None:
+        """Call this when the view was saved."""
+        self.moved.clear()
+        self.saved.clear()
+
+    @classmethod
+    def new_mark(cls) -> str:
+        cls.marks += 1
+        return f"mark {cls.marks}"
+
+    def mark(self, path: Path, mark: str | None = None) -> str:
+        mark = mark or self.new_mark()
+        if path.is_symlink():
+            path.unlink()
+            path.symlink_to(mark)
+        else:
+            os.setxattr(path, "user.mark", mark.encode())
+        return mark
+
+    def actions(self) -> list[Callable[[], None]]:
+        # A file with two names would have one mark, and a pipe can have none
+        others = (self.pipe, self.hard_link, self.replace_folder)
+        return [action for action in super().actions() if action not in others]
+
+    def new(self, kind: str) -> Path:
+        while True:
+            name = f"{kind}{self.random.randrange(400)}"
+            if self.names and self.random.random() < 0.3:
+                name = self.random.choice(self.names)
+            if name not in self.used:
+                self.used.add(name)
+                self.names.append(name)
+                return self.random.choice([self.folder, *self.folders]) / name
+
+    def create(self) -> None:
+        path = self.new("file")
+        if self.random.random() < 0.3:
+            path.mkdir()
+        else:
+            path.write_bytes(self.random.randbytes(self.random.choice([0, 10, 5000, 40000])))
+        self.mark(path)
+
+    def link(self) -> None:
+        self.new("link").symlink_to(self.new_mark())
+
+    def save(self) -> None:
+        path = self.random.choice(self.files)
+        mark = mark_of(path)
+        temporary = path.with_name("temporary")
+        temporary.write_bytes(self.random.randbytes(3000))
+        if mark in self.moved:
+            mark = self.new_mark()
+        self.saved.add(mark)
+        self.mark(temporary, mark)
+        temporary.replace(path)
+
+    def note_move(self, path: Path) -> None:
+        if mark_of(path) in self.saved:
+            self.mark(path)
+        self.moved.add(mark_of(path))
+
+    def move(self) -> None:
+        path = self.random.choice(self.files)
+        self.note_move(path)
+        path.rename(self.new("moved"))
+
+    def swap(self) -> None:
+        one, two = self.random.sample(self.files, 2)
+        self.note_move(one)
+        self.note_move(two)
+        between = one.with_name("between")
+        one.rename(between)
+        two.rename(one)
+        between.rename(two)
+
+
+def mark_of(path: Path) -> str:
+    return str(path.readlink()) if path.is_symlink() else os.getxattr(path, "user.mark").decode()

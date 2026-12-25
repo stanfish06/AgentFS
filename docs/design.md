@@ -369,7 +369,7 @@ Alternatives:
 - Another rebase after any change in the parent, as D11 had it: the parent moves while a branch is built and tested. In measurements of feder-cr/git-ai, 50 agents that raced for one branch needed 28 attempts for each change that got in, and 1 with a queue.
 - Move each checkpoint of the branch by itself, as `git rebase` does with commits: the same conflict can come up at every step.
 
-Evidence: a prototype ran 900 random histories of a parent with three branches. All 3,072 rebases without a conflict gave the result of a simple model. After each of 3,855 merges the branch was equal to the parent, and 1,998 of them went into a parent that had changed other files meanwhile. Writing 10 files into the paused parent took 0.8 ms, and 1,000 files 55 ms.
+Evidence: `test_random_rebases` lets agents work in a parent and its branches, rebases these, also onto another parent, and compares every file with what a simple model says. In 320 such histories, all 2,032 rebases that the model covers gave its result. For merges, a prototype ran 900 random histories. After each of 3,855 merges the branch was equal to the parent, and 1,998 of them went into a parent that had changed other files meanwhile. Writing 10 files into the paused parent took 0.8 ms, and 1,000 files 55 ms.
 
 Consequences:
 
@@ -383,7 +383,7 @@ decision D18
   at src/rebase.zig "pub fn rebase"
   at src/merge.zig "pub const Merge"
   at src/conflicts.zig "pub fn resolve"
-  at bench/tests/test_rebase.py "def test_rebase"
+  at bench/tests/test_rebase.py "def test_random_rebases"
 ```
 
 ## D19. A branch can hold only the files it needs
