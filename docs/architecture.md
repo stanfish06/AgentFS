@@ -171,7 +171,7 @@ Known risk: agents that force writes to disk queue on the volume's commit. arXiv
 
 1. How do sandboxes keep one agent from clearing or editing the package store that all of them use (D15)?
 2. How do put-aside files come back: unpacked by the daemon when asked, or on first access through fanotify pre-content events (kernel 6.14)?
-3. How does btrfs behave with 10,000 checkpoints on one volume?
+3. How many old checkpoints can a workspace keep? 8 agents that changed 20 files per step waited 40 ms for a checkpoint with none kept, 80 ms with 1,200 of the same workspace and 129 ms with 4,800. Those of another workspace made no difference, and deleting the old ones undid it.
 4. Do agents see earlier states as a read-only folder or only through tools?
 5. Do views and file locks work the same in Kata microVMs over virtio-fs?
 6. What do agents do to files in real runs? Nobody has published such recordings (arXiv 2612.31379).

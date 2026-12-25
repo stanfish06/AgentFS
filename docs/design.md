@@ -22,6 +22,7 @@ A record that begins with "Decided" was chosen by the project owner. One that be
 | D14 | Folders of a live workspace can go idle | Whole branches only |
 | D15 | Agents link dependencies from one package store | Installed packages in each view |
 | D16 | The folders of the store are the only record | A database beside the store |
+| D17 | Every checkpoint lists its changes | Comparing folders when asked |
 
 ## D1. The store is btrfs
 
@@ -128,7 +129,7 @@ Decided. Replaces overlayfs mounts over btrfs subvolumes in the first draft.
 
 Context: Each agent needs its own version of a workspace without a full copy. The first draft stacked a writable overlayfs layer per agent on a shared read-only subvolume, so that agents share the page cache of files they all read and the layer lists what changed. We ran both mechanisms through the same checks and benchmark.
 
-Decision: A view is a writable snapshot of the workspace, and a branch is a snapshot of a view. `btrfs send --no-data` between two snapshots lists the changes, renames included.
+Decision: A view is a writable snapshot of the workspace, and a branch is a snapshot of a view. `btrfs send --no-data` between two states of the same view lists the changes, renames included. Two branches have to be compared through their common start (D17).
 
 We chose correct behaviour over lower memory use. Ordinary programs go wrong on the overlay, and no option we tried fixes that. The memory a snapshot costs can be bought, or saved with shared dependencies.
 
@@ -304,3 +305,34 @@ decision D16
   at src/store.zig "fn recover"
   at bench/tests/test_daemon.py "def test_killed_daemon"
 ```
+
+## D17. Every checkpoint lists its changes
+
+Proposed.
+
+Context: People and agents need to see what a branch changed. A diff and a merge need the same answer.
+
+Decision: The daemon stores a list beside each checkpoint: the files added, changed, moved and deleted since the checkpoint before, the time, the note, and who did it, as the application names them. The list comes from `btrfs send` without file data, after the sandboxes run again. The net change between two checkpoints of a view is the sum of the lists between them. Two branches are compared through the parent's checkpoint that both started from. `diff` says what each side changed and which files both changed.
+
+Alternatives:
+
+- Comparing folders when asked: a walk over both folders takes 4 s for 1,000,000 files.
+- Let btrfs compare two branches directly: it is wrong. Both branches give their new files the same inode numbers. With btrfs's own `receive`, 15 of 150 such comparisons gave a wrong result without an error and 56 failed. Against its own earlier state a view was right in all 150.
+- Compare only the first and the last checkpoint: when a file moved in one step and an editor saved it through a new file in a later one, the two ends show a deleted and a new file.
+
+Evidence: median time of a list in the test VM (Linux 6.18, 8 CPUs), after the sandboxes run again.
+
+| Files changed | 17,000 files | 200,000 files | 1,000,000 files |
+| --- | ---: | ---: | ---: |
+| 1 | 0.4 ms | 1.1 ms | 1.6 ms |
+| 100 | 23 ms | 72 ms | 92 ms |
+| 1,000 | 133 ms | 333 ms | 547 ms |
+
+8 agents that wrote 20 files per checkpoint were as fast with lists as without, and within 1% when they wrote without a pause.
+
+Consequences:
+
+- A list can be made again while both checkpoints exist. `forget` keeps it.
+- After 100,000 new files in one step the list takes 4 s. Only a diff or merge of that view waits for it.
+- A file with two names (a hard link) is listed as two files.
+- In a shared view (D6) a list covers all its agents together.
