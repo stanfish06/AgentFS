@@ -1,5 +1,6 @@
 """Merge steps: programs that put two versions of a file together during a rebase."""
 
+import json
 import os
 import signal
 import subprocess
@@ -113,6 +114,41 @@ def test_result_like_one_side(daemon: Daemon) -> None:
     assert answer["merged"] == [] and answer["conflicts"] == []
     assert look(child)["a"] == before["a"]
     assert (child / "b").read_text() == both
+
+
+def test_keys(daemon: Daemon) -> None:
+    """Both sides add a dependency in the same line, where git finds a conflict."""
+
+    def package(version: str = "1", **dependencies: str) -> str:
+        return json.dumps({"version": version, "dependencies": dependencies}, indent=2)
+
+    base, own, their = package(b="1"), package(b="1", c="1"), package(b="1", d="1")
+    names = ["web/package.json", "tsconfig.jsonc", "lines/a.json", "a.ipynb"]
+    child = fork(
+        daemon,
+        {**dict.fromkeys(names, base), "clash.json": base, "broken.json": lines()},
+        {**dict.fromkeys(names, own), "clash.json": package("2", b="1", c="1")},
+        {**dict.fromkeys(names, their), "clash.json": package("3", b="1", d="1")},
+    )
+    write(child, {"broken.json": lines(l15="child")})
+    write(daemon.view(), {"broken.json": lines(l3="main")})
+    daemon.call("checkpoint", view="main")
+    rules = [
+        {"path": "lines/*", "run": ["git", "merge-file", "%A", "%O", "%B"]},
+        {"path": "*.ipynb", "run": ["agentfs", "merge-keys", "json", "%O", "%A", "%B"]},
+    ]
+    daemon.call("rules", rules=rules)
+    answer = daemon.call("rebase", view="child")
+    both = package(b="1", c="1", d="1")
+    assert answer["merged"] == ["a.ipynb", "broken.json", "tsconfig.jsonc", "web/package.json"]
+    for name in ("web/package.json", "tsconfig.jsonc", "a.ipynb"):
+        assert (child / name).read_text() == both
+    assert (child / "broken.json").read_text() == lines(l3="main", l15="child")
+    conflicts = by_path(answer)
+    assert conflicts.keys() == {"clash.json", "lines/a.json"}
+    clash = conflicts["clash.json"]
+    assert clash["message"] == 'version: "2" in child, "3" in main@3'
+    assert (Path(clash["folder"]) / "merged").read_text() == package("2", b="1", c="1", d="1")
 
 
 def test_rules(daemon: Daemon) -> None:

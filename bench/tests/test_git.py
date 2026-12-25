@@ -1,5 +1,6 @@
 """Git repositories in views: git merges them during a rebase (D12)."""
 
+import json
 import os
 import shutil
 import stat
@@ -49,6 +50,23 @@ def test_commits_of_both(daemon: Daemon) -> None:
     assert daemon.call("merge", view="child")
     assert read_state(main) == read_state(child)
     assert not daemon.leftovers()
+
+
+def test_data_files_in_commits(daemon: Daemon) -> None:
+    """Git merges the files of its commits with the same programs as the daemon does (D13)."""
+
+    def package(**dependencies: str) -> str:
+        return json.dumps({"dependencies": dependencies}, indent=2)
+
+    main = make_project(daemon, {"package.json": package(b="1")})
+    child = daemon.branch("child")
+    commit(child, "own", {"package.json": package(b="1", c="1")})
+    commit(main, "their", {"package.json": package(b="1", d="1")})
+    answer = rebase(daemon)
+    assert answer["merged"] == [".git", "package.json"] and not answer["conflicts"]
+    both = package(b="1", c="1", d="1")
+    assert (child / "package.json").read_text() == git(child, "show", "HEAD:package.json") == both
+    assert git(child, "status", "--porcelain") == ""
 
 
 def test_untouched_file_that_git_merged(daemon: Daemon) -> None:

@@ -10,6 +10,15 @@ agentfs merge-keys json base own their
 
 The file `own` gets the result. The exit code is 1 when there is a conflict. Three more arguments are names for the versions, to use in messages.
 
+`rebase` and `merge` run it for files with the names `*.json` and `*.jsonc`, unless a rule of the workspace names something else. These rules use it for notebooks as well, and not for one other file:
+
+```bash
+agentfs rules WORKSPACE '[
+  {"path": "*.ipynb", "run": ["agentfs", "merge-keys", "json", "%O", "%A", "%B", "%S", "%X", "%Y"]},
+  {"path": "tsconfig.json", "run": ["git", "merge-file", "%A", "%O", "%B"]}
+]'
+```
+
 ## What comes out
 
 | Part | Fits together | Conflict |
@@ -21,7 +30,7 @@ The file `own` gets the result. The exit code is 1 when there is a conflict. Thr
 
 A new entry comes after the one that it followed on its side.
 
-A conflict has a message for each place, such as `dependencies.react: "19.1.0" in own, "19.2.0" in their`. The file then has all that fits together, with the values of `own` in these places.
+A conflict has a message for each place, such as `dependencies.react: "19.1.0" in own, "19.2.0" in their`. The file then has all that fits together, with the values of `own` in these places. After a `rebase` this is the version `merged` in the folder of the conflict.
 
 At the end, the program reads its own result. When that does not have the values the merge decided on, the file is a conflict.
 

@@ -9,6 +9,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const changes = @import("changes.zig");
 const git = @import("git.zig");
+const keys = @import("keys.zig");
 const merging = @import("merge.zig");
 const repository = @import("repository.zig");
 const runner = @import("runner.zig");
@@ -28,16 +29,28 @@ pub const Rule = struct {
     path: []const u8,
     /// The program and its arguments, with the placeholders of git's merge drivers: %O, %A
     /// and %B are the common start, the version of the view and the one of its parent. %A gets
-    /// the result. Without a program, an agent or person has to merge such files.
+    /// the result. `agentfs` is this program itself. Without a program, an agent or person has
+    /// to merge such files.
     run: []const []const u8 = &.{},
     seconds: u32 = 10,
-};
 
-/// For text that no other rule is about
+    fn needsOwnProgram(self: Rule) bool {
+        return self.run.len > 0 and std.mem.eql(u8, self.run[0], own_program);
+    }
+};
+const own_program = "agentfs";
+
+/// For text that no rule of the workspace is about
+const standard = [_]Rule{ byKeys("*.json", .json), byKeys("*.jsonc", .json), by_lines };
+
 pub const by_lines: Rule = .{
     .path = "*",
     .run = &.{ "git", "merge-file", "--quiet", "-L", "%X", "-L", "%S", "-L", "%Y", "%A", "%O", "%B" },
 };
+
+fn byKeys(comptime path: []const u8, comptime format: keys.Format) Rule {
+    return .{ .path = path, .run = &.{ own_program, keys.command, @tagName(format), "%O", "%A", "%B", "%S", "%X", "%Y" } };
+}
 /// Text has no zero byte at the start, as for git
 const text_start = 8000;
 /// Lines that a conflict marker has, as for git
@@ -196,7 +209,7 @@ pub const Steps = struct {
             defer file.close();
             if (!try isText(file.folder, file.name)) return null;
         }
-        return by_lines;
+        return standardRule(path);
     }
 
     // --- the programs ---
@@ -308,9 +321,12 @@ pub const Steps = struct {
     /// Let the runner work through the jobs in `folder`. Returns what it says about them.
     fn start(self: *Steps, folder: linux.fd_t) ![]const u8 {
         const io = self.store.io;
+        const needs_program = for (self.waiting.items) |file| {
+            if (file.rule.needsOwnProgram()) break true;
+        } else self.waiting_repositories.items.len > 0;
         const command: []const []const u8 = &.{ "/proc/self/exe", runner.command, runner.with_program };
         var child = try std.process.spawn(io, .{
-            .argv = command[0..if (self.waiting_repositories.items.len > 0) 3 else 2],
+            .argv = command[0..if (needs_program) 3 else 2],
             .cwd = .{ .dir = .{ .handle = folder } },
             .stdin = .ignore,
             .stdout = .pipe,
@@ -463,6 +479,11 @@ pub fn findRule(rules: []const Rule, path: []const u8) ?Rule {
     } else null;
 }
 
+/// The rule for text when the workspace has none.
+pub fn standardRule(path: []const u8) Rule {
+    return findRule(&standard, path).?;
+}
+
 pub fn isText(folder: linux.fd_t, name: [:0]const u8) Error!bool {
     const fd = try sys.openFile(folder, name);
     defer sys.close(fd);
@@ -502,6 +523,7 @@ pub fn fillIn(arena: Allocator, run: []const []const u8, values: Values) Error![
         }
         result.* = text.items;
     }
+    if (run.len > 0 and std.mem.eql(u8, run[0], own_program)) filled[0] = runner.own_program;
     return filled;
 }
 

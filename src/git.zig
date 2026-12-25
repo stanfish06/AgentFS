@@ -73,7 +73,7 @@ pub fn mergeContent(init: std.process.Init, arguments: []const [:0]const u8) !u8
     const path = try std.fs.path.join(arena, &.{ init.environ_map.get(project_key) orelse "", arguments[3] });
     const rule = steps.findRule((try readTask(init)).rules, path) orelse for (arguments[0..3]) |name| {
         if (!try steps.isText(linux.AT.FDCWD, name)) return has_conflicts;
-    } else steps.by_lines;
+    } else steps.standardRule(path);
     if (rule.run.len == 0) return has_conflicts;
     var child = try std.process.spawn(init.io, .{
         .argv = try steps.fillIn(arena, rule.run, .{
