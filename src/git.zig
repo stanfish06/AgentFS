@@ -515,6 +515,7 @@ const Merger = struct {
         if (self.open) |open| if (!try self.isNamed(open.commit)) {
             _ = try self.keep(self.task.their, self.their.head.branch orelse "refs/HEAD", open.commit);
         };
+        try self.checkNames();
         try self.dropKept();
     }
 
@@ -526,6 +527,29 @@ const Merger = struct {
         // The branch of the parent can be merged already, when the view has another one
         const branch = self.valueOf(self.their.head.branch orelse return false) orelse return false;
         return try self.isAncestor(id, branch) orelse false;
+    }
+
+    /// git has a file or a line for each reference, and no two of them can be `a` and `a/b`.
+    /// Where each side has one of these, the view keeps its own.
+    fn checkNames(self: *Merger) !void {
+        var refused: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+        for ([_]References{ self.own.references, self.their.references }) |references| for (references.keys()) |name| {
+            if (self.valueOf(name) == null) continue;
+            var folder = std.fs.path.dirnamePosix(name);
+            while (folder) |other| : (folder = std.fs.path.dirnamePosix(other)) {
+                if (self.valueOf(other) == null) continue;
+                const new, const old = if (self.own.references.contains(name)) .{ other, name } else .{ name, other };
+                try refused.put(self.arena, new, old);
+            }
+        };
+        for (refused.keys(), refused.values()) |name, old| {
+            const value = self.updates.fetchSwapRemove(name).?.value.?;
+            if (std.mem.startsWith(u8, value, link)) continue;
+            // The commit is still the right one for the files
+            if (same(name, self.head.branch)) self.head.branch = null;
+            self.is_complete = false;
+            self.say("{s} of {s} cannot be here beside {s}. It is {s} now.", .{ short(name), self.task.their, short(old), try self.keep(self.task.their, name, value) });
+        }
     }
 
     fn mergeBranchOfHead(self: *Merger, branch: []const u8) !void {
@@ -589,7 +613,10 @@ const Merger = struct {
     /// it. `place` is a view or one of its checkpoints.
     fn keep(self: *Merger, place: []const u8, name: []const u8, value: []const u8) ![]const u8 {
         const folder = try keptFolder(self.arena, place);
-        const new = try std.mem.concat(self.arena, u8, &.{ folder, "/", name["refs/".len..] });
+        var number: usize = 2;
+        var new = try std.mem.concat(self.arena, u8, &.{ folder, "/", name["refs/".len..] });
+        // Commits from before can have a name that is a folder of this one
+        while (!self.isFree(new)) : (number += 1) new = try std.fmt.allocPrint(self.arena, "{s}-{d}/{s}", .{ folder, number, name["refs/".len..] });
         try self.updates.put(self.arena, new, value);
         return new["refs/".len..];
     }
@@ -600,6 +627,15 @@ const Merger = struct {
         // A name in git cannot have two dots in a row, or end like a lock
         std.mem.replaceScalar(u8, folder[kept.len..], '.', '_');
         return folder;
+    }
+
+    fn isFree(self: *const Merger, name: []const u8) bool {
+        for ([_][]const []const u8{ self.own.references.keys(), self.updates.keys() }) |names| for (names) |other| {
+            const shorter, const longer = if (name.len < other.len) .{ name, other } else .{ other, name };
+            if (shorter.len == longer.len or longer[shorter.len] != '/' or !std.mem.startsWith(u8, longer, shorter)) continue;
+            if (self.valueOf(other) != null) return false;
+        };
+        return true;
     }
 
     /// Delete the names of commits that somebody merged since.

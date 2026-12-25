@@ -48,6 +48,7 @@ These errors name the `view` and the `path`. Both views stay as they were.
 
 ## Limits
 
+- git cannot have a branch `one` beside a branch `one/more`. When each side has one of the two, the view keeps its own, and the other gets a name under `refs/agentfs`.
 - git and the daemon can disagree about which file got which new name. The file then shows as changed.
 - A repository with a link in place of one of the files of git, such as `config`, answers `GitFailed`. git would follow it to a file of the host.
 - So does a clone that borrows its objects from another folder (`git clone --shared`), because git gets only what is in the repository itself.

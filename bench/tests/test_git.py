@@ -178,6 +178,42 @@ def test_commits_that_do_not_merge(daemon: Daemon) -> None:
     assert set(read_state(child).references) == {"refs/heads/feature", "refs/heads/main"}
 
 
+def test_branches_and_folders_with_one_name(daemon: Daemon) -> None:
+    """Git has a file for each branch, so there cannot be both `one` and `one/more`."""
+    child, main = start(daemon), daemon.view()
+    for name in ("one", "two/more"):
+        git(main, "branch", name)
+    rebase(daemon)
+    commit(child, "own", {"a": lines(l3="child")})
+    git(main, "branch", "--move", "one", "one/more")
+    git(main, "branch", "--move", "two/more", "two")
+    answer = rebase(daemon)
+    assert answer["merged"] == [".git"] and not answer["conflicts"]
+    names = {"refs/heads/main", "refs/heads/one/more", "refs/heads/two"}
+    assert set(read_state(child).references) == names
+
+    # The view goes on with a branch that the parent renames
+    git(child, "switch", "--quiet", "two")
+    own = commit(child, "own", {"b": lines(l3="child")})
+    for new in ("two/more", "two/more/still"):
+        git(main, "branch", "--move", "two/more" if new.endswith("still") else "two", new)
+        their = commit_to(main, new)
+        message = about_git(rebase(daemon))["message"]
+        daemon.call("resolve", view="child")
+        references = read_state(child).references
+        assert references["refs/heads/two"] == own and f"refs/heads/{new}" not in references
+        (name,) = [name for name, value in references.items() if value == their]
+        assert name.startswith("refs/agentfs/main") and name.removeprefix("refs/") in message
+
+
+def commit_to(view: Path, branch: str) -> str:
+    """A commit without files. Returns its ID."""
+    git(view, "switch", "--quiet", branch)
+    made = commit(view, branch)
+    git(view, "switch", "--quiet", "main")
+    return made
+
+
 def test_branches_that_both_moved(daemon: Daemon) -> None:
     """Git merges one that nobody is on as well. Of a branch of a remote, the newer one counts."""
     main = make_project(daemon, {"a": lines()})
