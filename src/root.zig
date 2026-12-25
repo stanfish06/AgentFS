@@ -1,6 +1,7 @@
 //! AgentFS: btrfs calls, the store of workspaces built on them, and its daemon.
 
 pub const btrfs = @import("btrfs.zig");
+pub const changes = @import("changes.zig");
 pub const freezer = @import("freezer.zig");
 pub const mount = @import("mount.zig");
 pub const server = @import("server.zig");
@@ -9,6 +10,7 @@ pub const sys = @import("sys.zig");
 
 test {
     _ = btrfs;
+    _ = changes;
     _ = freezer;
     _ = mount;
     _ = server;

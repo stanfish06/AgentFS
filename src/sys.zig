@@ -94,18 +94,38 @@ pub fn openBeneath(root: linux.fd_t, path: [:0]const u8) Error!linux.fd_t {
     }
 }
 
-pub const Stat = struct { inode: u64, uid: linux.uid_t, gid: linux.gid_t, is_dir: bool };
+pub const Stat = struct {
+    inode: u64,
+    uid: linux.uid_t,
+    gid: linux.gid_t,
+    /// Type and permissions
+    mode: u16,
+    size: u64,
+    links: u32,
+    is_dir: bool,
+};
 
 /// Stat `name` in `parent` without following it. An empty name means `parent` itself.
 pub fn stat(parent: linux.fd_t, name: [:0]const u8) Error!Stat {
     var out: linux.Statx = undefined;
     const flags = linux.AT.SYMLINK_NOFOLLOW | linux.AT.EMPTY_PATH;
-    const mask: linux.STATX = .{ .TYPE = true, .INO = true, .UID = true, .GID = true };
+    const mask: linux.STATX = .{
+        .TYPE = true,
+        .MODE = true,
+        .INO = true,
+        .UID = true,
+        .GID = true,
+        .SIZE = true,
+        .NLINK = true,
+    };
     _ = try check(linux.statx(parent, name, flags, mask, &out));
     return .{
         .inode = out.ino,
         .uid = out.uid,
         .gid = out.gid,
+        .mode = out.mode,
+        .size = out.size,
+        .links = out.nlink,
         .is_dir = out.mode & linux.S.IFMT == linux.S.IFDIR,
     };
 }
@@ -137,6 +157,112 @@ pub fn getAttribute(fd: linux.fd_t, name: [:0]const u8, buffer: []u8) Error!?[]c
 
 pub fn setAttribute(fd: linux.fd_t, name: [:0]const u8, value: []const u8) Error!void {
     _ = try check(linux.fsetxattr(fd, name, value.ptr, value.len, 0));
+}
+
+/// Path of a file in an open folder, for calls that take no folder. The file itself can be
+/// of any type, and a link is not followed by the calls that start with "l".
+const ProcPath = struct {
+    buffer: [linux.NAME_MAX + 32]u8 = undefined,
+
+    fn init(self: *ProcPath, folder: linux.fd_t, name: [:0]const u8) Error![:0]const u8 {
+        return std.fmt.bufPrintSentinel(&self.buffer, "/proc/self/fd/{d}/{s}", .{ folder, name }, 0) catch error.NameTooLong;
+    }
+};
+
+/// Names of the extended attributes of a file, without those only root can see.
+pub fn listAttributes(arena: std.mem.Allocator, folder: linux.fd_t, name: [:0]const u8) (Error || std.mem.Allocator.Error)![]const [:0]const u8 {
+    var path: ProcPath = .{};
+    // XATTR_LIST_MAX
+    const buffer = try arena.alloc(u8, 64 * 1024);
+    const filled = try check(linux.llistxattr(try path.init(folder, name), buffer.ptr, buffer.len));
+    var names: std.ArrayList([:0]const u8) = .empty;
+    var at: usize = 0;
+    while (at < filled) {
+        const attribute = std.mem.span(@as([*:0]const u8, @ptrCast(buffer[at..].ptr)));
+        at += attribute.len + 1;
+        if (!std.mem.startsWith(u8, attribute, "trusted.")) try names.append(arena, attribute);
+    }
+    return names.items;
+}
+
+pub fn attributeOf(arena: std.mem.Allocator, folder: linux.fd_t, name: [:0]const u8, attribute: [:0]const u8) (Error || std.mem.Allocator.Error)!?[]const u8 {
+    var path: ProcPath = .{};
+    // XATTR_SIZE_MAX
+    const buffer = try arena.alloc(u8, 64 * 1024);
+    const rc = linux.lgetxattr(try path.init(folder, name), attribute, buffer.ptr, buffer.len);
+    if (linux.errno(rc) == .NODATA) return null;
+    return buffer[0..try check(rc)];
+}
+
+/// Whether two files have the same owner, permissions and extended attributes.
+pub fn sameAttributes(gpa: std.mem.Allocator, folder_a: linux.fd_t, a: [:0]const u8, folder_b: linux.fd_t, b: [:0]const u8) (Error || std.mem.Allocator.Error)!bool {
+    const x = try stat(folder_a, a);
+    const y = try stat(folder_b, b);
+    if (x.mode != y.mode or x.uid != y.uid or x.gid != y.gid) return false;
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const names = try listAttributes(arena, folder_a, a);
+    if (names.len != (try listAttributes(arena, folder_b, b)).len) return false;
+    for (names) |name| {
+        const value = try attributeOf(arena, folder_a, a, name) orelse return false;
+        const other = try attributeOf(arena, folder_b, b, name) orelse return false;
+        if (!std.mem.eql(u8, value, other)) return false;
+    }
+    return true;
+}
+
+/// Open a regular file for reading. The caller has checked the type.
+pub fn openFile(folder: linux.fd_t, name: [:0]const u8) Error!linux.fd_t {
+    const flags: linux.O = .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true };
+    return @intCast(try check(linux.openat(folder, name, flags, 0)));
+}
+
+/// Whether two files are of the same type and hold the same.
+pub fn sameContent(gpa: std.mem.Allocator, folder_a: linux.fd_t, a: [:0]const u8, folder_b: linux.fd_t, b: [:0]const u8) (Error || std.mem.Allocator.Error)!bool {
+    const x = try stat(folder_a, a);
+    const y = try stat(folder_b, b);
+    if (x.mode & linux.S.IFMT != y.mode & linux.S.IFMT) return false;
+    switch (x.mode & linux.S.IFMT) {
+        linux.S.IFLNK => {
+            var targets: [2][linux.PATH_MAX]u8 = undefined;
+            const one = try check(linux.readlinkat(folder_a, a, &targets[0], linux.PATH_MAX));
+            const two = try check(linux.readlinkat(folder_b, b, &targets[1], linux.PATH_MAX));
+            return std.mem.eql(u8, targets[0][0..one], targets[1][0..two]);
+        },
+        linux.S.IFREG => {},
+        else => return true,
+    }
+    if (x.size != y.size) return false;
+    const one = try openFile(folder_a, a);
+    defer close(one);
+    const two = try openFile(folder_b, b);
+    defer close(two);
+    const buffer = try gpa.alloc(u8, 2 * 256 * 1024);
+    defer gpa.free(buffer);
+    const half = buffer.len / 2;
+    while (true) {
+        const got = try readAll(one, buffer[0..half]);
+        if (got != try readAll(two, buffer[half..])) return false;
+        if (!std.mem.eql(u8, buffer[0..got], buffer[half..][0..got])) return false;
+        if (got < half) return true;
+    }
+}
+
+pub fn writeAll(fd: linux.fd_t, bytes: []const u8) Error!void {
+    var done: usize = 0;
+    while (done < bytes.len) done += try check(linux.write(fd, bytes[done..].ptr, bytes.len - done));
+}
+
+/// Read until the buffer is full or the file ends.
+pub fn readAll(fd: linux.fd_t, buffer: []u8) Error!usize {
+    var filled: usize = 0;
+    while (filled < buffer.len) {
+        const count = try check(linux.read(fd, buffer[filled..].ptr, buffer.len - filled));
+        if (count == 0) break;
+        filled += count;
+    }
+    return filled;
 }
 
 pub const Entry = struct { name: [:0]const u8, inode: u64 };

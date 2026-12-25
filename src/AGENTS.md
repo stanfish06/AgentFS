@@ -7,6 +7,7 @@ The daemon, its command line client and the system calls below them. Read `docs/
 - `src/main.zig`: the `agentfs` program, daemon and client.
 - `src/server.zig`: the socket and the requests.
 - `src/store.zig`: workspaces, views, checkpoints and the clean-up after a crash.
+- `src/changes.zig`: what changed between two checkpoints of a view.
 - `src/freezer.zig`: pauses sandboxes and remembers which.
 - `src/btrfs.zig`: subvolumes and snapshots.
 - `src/mount.zig`: overlay and bind mounts, used by the benchmark.

@@ -38,7 +38,6 @@ const InoLookupArgs = extern struct {
     name: [4080]u8 = @splat(0),
 };
 
-/// _IOC(direction, magic, nr, sizeof(T)) from asm-generic/ioctl.h
 /// The first fields of struct btrfs_ioctl_get_subvol_info_args
 const SubvolInfoArgs = extern struct {
     treeid: u64 = 0,
@@ -48,6 +47,38 @@ const SubvolInfoArgs = extern struct {
     rest: [28]u64 = undefined,
 };
 
+/// struct btrfs_ioctl_send_args
+const SendArgs = extern struct {
+    send_fd: i64,
+    clone_sources_count: u64,
+    clone_sources: u64,
+    parent_root: u64,
+    flags: u64,
+    version: u32 = 0,
+    reserved: [28]u8 = @splat(0),
+};
+const send_no_file_data: u64 = 1;
+
+/// struct btrfs_ioctl_ino_path_args
+const InoPathArgs = extern struct {
+    inum: u64,
+    size: u64 = max_paths_size,
+    reserved: [4]u64 = @splat(0),
+    fspath: u64,
+};
+
+/// struct btrfs_data_container, with the most the kernel fills for a request of paths
+const Paths = extern struct {
+    bytes_left: u32 = 0,
+    bytes_missing: u32 = 0,
+    elem_cnt: u32 = 0,
+    elem_missed: u32 = 0,
+    /// Offsets of the paths, counted from the start of this array
+    val: [(max_paths_size - 16) / 8]u64 = undefined,
+};
+const max_paths_size = 4096;
+
+/// _IOC(direction, magic, nr, sizeof(T)) from asm-generic/ioctl.h
 fn ioctlRequest(direction: enum(u32) { write = 1, read = 2, both = 3 }, nr: u8, comptime T: type) u32 {
     return (@backingInt(direction) << 30) | (@as(u32, @sizeOf(T)) << 16) | (magic << 8) | nr;
 }
@@ -62,6 +93,8 @@ const subvol_create_v2 = writeRequest(24, VolArgsV2);
 const subvol_getflags = ioctlRequest(.read, 25, u64);
 const subvol_setflags = writeRequest(26, u64);
 const ino_lookup = ioctlRequest(.both, 18, InoLookupArgs);
+const ino_paths = ioctlRequest(.both, 35, InoPathArgs);
+const send = writeRequest(38, SendArgs);
 const get_subvol_info = ioctlRequest(.read, 60, SubvolInfoArgs);
 const get_subvol_rootref = ioctlRequest(.both, 61, RootrefArgs);
 
@@ -138,6 +171,33 @@ pub fn treeOf(fd: linux.fd_t) sys.Error!u64 {
     var args: InoLookupArgs = .{ .objectid = root_inode };
     try call(fd, ino_lookup, &args);
     return args.treeid;
+}
+
+/// Write to `pipe` the steps that turn the subvolume with the ID `old` into `new`, without
+/// the content of files. Both are read-only. The answer is only right when both are states
+/// of the same subvolume: btrfs tells files apart by inode number. Needs root.
+pub fn sendSteps(new: linux.fd_t, old: u64, pipe: linux.fd_t) sys.Error!void {
+    const args: SendArgs = .{
+        .send_fd = pipe,
+        .clone_sources_count = 1,
+        .clone_sources = @intFromPtr(&old),
+        .parent_root = old,
+        .flags = send_no_file_data,
+    };
+    try call(new, send, &args);
+}
+
+/// The paths of an inode in the subvolume of `fd`. Leaves out what does not fit in 4 KiB.
+/// Needs root.
+pub fn namesOf(arena: std.mem.Allocator, fd: linux.fd_t, inode: u64) (sys.Error || std.mem.Allocator.Error)![]const []const u8 {
+    const paths = try arena.create(Paths);
+    paths.* = .{};
+    var args: InoPathArgs = .{ .inum = inode, .fspath = @intFromPtr(paths) };
+    try call(fd, ino_paths, &args);
+    const names = try arena.alloc([]const u8, paths.elem_cnt);
+    const text: [*]const u8 = @ptrCast(&paths.val);
+    for (names, paths.val[0..names.len]) |*name, offset| name.* = std.mem.span(@as([*:0]const u8, @ptrCast(text + offset)));
+    return names;
 }
 
 /// Goes through the IDs of the subvolumes directly nested in one.
@@ -262,6 +322,12 @@ test "layouts and request numbers match linux/btrfs.h" {
     try std.testing.expectEqual(@sizeOf(c.struct_btrfs_ioctl_get_subvol_rootref_args), @sizeOf(RootrefArgs));
     try std.testing.expectEqual(@offsetOf(c.struct_btrfs_ioctl_get_subvol_rootref_args, "num_items"), @offsetOf(RootrefArgs, "num_items"));
     try std.testing.expectEqual(@sizeOf(c.struct_btrfs_ioctl_ino_lookup_args), @sizeOf(InoLookupArgs));
+    try std.testing.expectEqual(@sizeOf(c.struct_btrfs_ioctl_send_args), @sizeOf(SendArgs));
+    try std.testing.expectEqual(@offsetOf(c.struct_btrfs_ioctl_send_args, "flags"), @offsetOf(SendArgs, "flags"));
+    try std.testing.expectEqual(@as(u64, @intCast(c.BTRFS_SEND_FLAG_NO_FILE_DATA)), send_no_file_data);
+    try std.testing.expectEqual(@sizeOf(c.struct_btrfs_ioctl_ino_path_args), @sizeOf(InoPathArgs));
+    try std.testing.expectEqual(@offsetOf(c.struct_btrfs_ioctl_ino_path_args, "fspath"), @offsetOf(InoPathArgs, "fspath"));
+    try std.testing.expectEqual(@sizeOf(c.struct_btrfs_data_container), @offsetOf(Paths, "val"));
     // _IOW macros do not translate, so compare with values printed by a C program
     try std.testing.expectEqual(@as(u32, 0x5000940f), snap_destroy);
     try std.testing.expectEqual(@as(u32, 0x50009417), snap_create_v2);
@@ -269,6 +335,8 @@ test "layouts and request numbers match linux/btrfs.h" {
     try std.testing.expectEqual(@as(u32, 0x4008941a), subvol_setflags);
     try std.testing.expectEqual(@as(u32, 0x80089419), subvol_getflags);
     try std.testing.expectEqual(@as(u32, 0xd0009412), ino_lookup);
+    try std.testing.expectEqual(@as(u32, 0xc0389423), ino_paths);
+    try std.testing.expectEqual(@as(u32, 0x40489426), send);
     try std.testing.expectEqual(@as(u32, 0xd000943d), get_subvol_rootref);
     try std.testing.expectEqual(@as(u32, 0x81f8943c), get_subvol_info);
 }
