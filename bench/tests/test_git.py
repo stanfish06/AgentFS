@@ -202,6 +202,29 @@ def test_object_packed_in_two_ways(daemon: Daemon) -> None:
     assert answer["merged"] == [".git"] and not answer["conflicts"]
 
 
+def test_programs_that_a_repository_names(daemon: Daemon) -> None:
+    """Git starts none of them, or this rebase would fail or report a conflict."""
+    main = make_project(daemon, {"a": lines(), ".gitattributes": "a merge=bad filter=bad\n"})
+    child = daemon.branch("child")
+    commit(child, "own", {"a": lines(l3="child")})
+    commit(main, "their", {"a": lines(l15="main")})
+    config, hooks = child / ".git/config", child / ".git/hooks"
+    harmless = config.read_text()
+    # The first one is the name that the daemon uses for itself
+    for key in ("merge.agentfs.driver", "merge.bad.driver", "filter.bad.clean", "core.fsmonitor"):
+        git(child, "config", key, "false")
+    git(child, "config", "filter.bad.required", "true")
+    for name in ("reference-transaction", "post-index-change", "pre-merge-commit", "commit-msg"):
+        (hooks / name).write_text("#!/bin/sh\nexit 1\n")
+        (hooks / name).chmod(0o755)
+    answer = rebase(daemon)
+    assert answer["merged"] == [".git", "a"] and not answer["conflicts"]
+    shutil.rmtree(hooks)
+    config.write_text(harmless)
+    assert git(child, "show", "HEAD:a") + "\n" == lines(l3="child", l15="main")
+    assert git(child, "status", "--porcelain") == ""
+
+
 def test_repository_on_one_side(daemon: Daemon) -> None:
     daemon.call("create", uid=AGENT, gid=AGENT)
     child, main = daemon.branch("child"), daemon.view()
