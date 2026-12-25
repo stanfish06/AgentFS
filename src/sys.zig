@@ -102,6 +102,8 @@ pub const Stat = struct {
     mode: u16,
     size: u64,
     links: u32,
+    /// Number of a device file, as `mknodat` takes it
+    device: u32,
     is_dir: bool,
 };
 
@@ -126,6 +128,8 @@ pub fn stat(parent: linux.fd_t, name: [:0]const u8) Error!Stat {
         .mode = out.mode,
         .size = out.size,
         .links = out.nlink,
+        // new_encode_dev() of the kernel
+        .device = (out.rdev_minor & 0xff) | (out.rdev_major << 8) | ((out.rdev_minor & ~@as(u32, 0xff)) << 12),
         .is_dir = out.mode & linux.S.IFMT == linux.S.IFDIR,
     };
 }
@@ -141,7 +145,7 @@ pub fn removeDir(parent: linux.fd_t, name: [:0]const u8) Error!void {
 
 /// Rename within one folder. Fails when `new` exists.
 pub fn rename(parent: linux.fd_t, old: [:0]const u8, new: [:0]const u8) Error!void {
-    _ = try check(linux.renameat2(parent, old, parent, new, .{ .NOREPLACE = true }));
+    try move(parent, old, parent, new);
 }
 
 pub fn changeOwner(fd: linux.fd_t, uid: linux.uid_t, gid: linux.gid_t) Error!void {
@@ -247,6 +251,89 @@ pub fn sameContent(gpa: std.mem.Allocator, folder_a: linux.fd_t, a: [:0]const u8
         if (!std.mem.eql(u8, buffer[0..got], buffer[half..][0..got])) return false;
         if (got < half) return true;
     }
+}
+
+const ficlone: u32 = 0x40049409;
+
+/// Make `b` the same as `a`, without its attributes. A file shares its data on disk with
+/// the original, and a folder stays empty.
+pub fn copy(gpa: std.mem.Allocator, folder_a: linux.fd_t, a: [:0]const u8, folder_b: linux.fd_t, b: [:0]const u8) (Error || std.mem.Allocator.Error)!void {
+    const found = try stat(folder_a, a);
+    switch (found.mode & linux.S.IFMT) {
+        linux.S.IFDIR => return makeDir(folder_b, b),
+        linux.S.IFLNK => {
+            var target: [linux.PATH_MAX]u8 = undefined;
+            const length = try check(linux.readlinkat(folder_a, a, &target, target.len - 1));
+            target[length] = 0;
+            _ = try check(linux.symlinkat(target[0..length :0], folder_b, b));
+            return;
+        },
+        linux.S.IFREG => {},
+        else => {
+            _ = try check(linux.mknodat(folder_b, b, found.mode, found.device));
+            return;
+        },
+    }
+    const from = try openFile(folder_a, a);
+    defer close(from);
+    const flags: linux.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true };
+    const to: linux.fd_t = @intCast(try check(linux.openat(folder_b, b, flags, 0o600)));
+    defer close(to);
+    _ = check(linux.ioctl(to, ficlone, @intCast(from))) catch |err| switch (err) {
+        // btrfs shares no data between a file with checksums and one without (chattr +C)
+        error.InvalidArgument, error.Unsupported, error.CrossDevice => return copyData(gpa, from, to),
+        else => return err,
+    };
+}
+
+fn copyData(gpa: std.mem.Allocator, from: linux.fd_t, to: linux.fd_t) (Error || std.mem.Allocator.Error)!void {
+    const buffer = try gpa.alloc(u8, 256 * 1024);
+    defer gpa.free(buffer);
+    while (true) {
+        const got = try readAll(from, buffer);
+        try writeAll(to, buffer[0..got]);
+        if (got < buffer.len) return;
+    }
+}
+
+/// Give `b` the owner, permissions and extended attributes of `a`.
+pub fn copyAttributes(gpa: std.mem.Allocator, folder_a: linux.fd_t, a: [:0]const u8, folder_b: linux.fd_t, b: [:0]const u8) (Error || std.mem.Allocator.Error)!void {
+    const from = try stat(folder_a, a);
+    _ = try check(linux.fchownat(folder_b, b, from.uid, from.gid, linux.AT.SYMLINK_NOFOLLOW));
+    // A new owner clears some permissions, so they come second. A link has none.
+    if (from.mode & linux.S.IFMT != linux.S.IFLNK) {
+        _ = try check(linux.fchmodat2(folder_b, b, from.mode & 0o7777, linux.AT.SYMLINK_NOFOLLOW));
+    }
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var path: ProcPath = .{};
+    const target = try path.init(folder_b, b);
+    const names = try listAttributes(arena, folder_a, a);
+    for (try listAttributes(arena, folder_b, b)) |old| {
+        for (names) |name| {
+            if (std.mem.eql(u8, name, old)) break;
+        } else _ = try check(linux.lremovexattr(target, old));
+    }
+    for (names) |name| {
+        const value = try attributeOf(arena, folder_a, a, name) orelse continue;
+        _ = try check(linux.lsetxattr(target, name, value.ptr, value.len, 0));
+    }
+}
+
+/// Set the time of the last change to now.
+pub fn touch(folder: linux.fd_t, name: [:0]const u8) Error!void {
+    _ = try check(linux.utimensat(folder, name, null, linux.AT.SYMLINK_NOFOLLOW));
+}
+
+/// Move a file or folder to a name that nothing has.
+pub fn move(from: linux.fd_t, old: [:0]const u8, to: linux.fd_t, new: [:0]const u8) Error!void {
+    _ = try check(linux.renameat2(from, old, to, new, .{ .NOREPLACE = true }));
+}
+
+/// Move a file over another one.
+pub fn replace(from: linux.fd_t, old: [:0]const u8, to: linux.fd_t, new: [:0]const u8) Error!void {
+    _ = try check(linux.renameat(from, old, to, new));
 }
 
 pub fn writeAll(fd: linux.fd_t, bytes: []const u8) Error!void {
@@ -398,6 +485,43 @@ test "openBeneath refuses to leave the root" {
     try std.testing.expectError(error.NotDirectory, openBeneath(root, "cwd"));
     try std.testing.expectError(error.SymbolicLink, openBeneath(root, "cwd/."));
     close(try openBeneath(root, "task"));
+}
+
+test copy {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = tmp.dir.handle;
+    // More than one buffer, for a disk that cannot share the data
+    const text = try gpa.alloc(u8, 300 * 1024);
+    defer gpa.free(text);
+    for (text, 0..) |*byte, index| byte.* = @truncate(index / 7);
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = text });
+    _ = try check(linux.fchmodat(folder, "file", 0o4751));
+    var path: ProcPath = .{};
+    _ = try check(linux.lsetxattr(try path.init(folder, "file"), "user.note", "x", 1, 0));
+    _ = try check(linux.symlinkat("file", folder, "link"));
+    _ = try check(linux.mknodat(folder, "pipe", linux.S.IFIFO | 0o640, 0));
+    try makeDir(folder, "folder");
+
+    inline for (.{ "file", "link", "pipe", "folder" }) |name| {
+        try copy(gpa, folder, name, folder, "copy of " ++ name);
+        try copyAttributes(gpa, folder, name, folder, "copy of " ++ name);
+        const old, const new = .{ try stat(folder, name), try stat(folder, "copy of " ++ name) };
+        try std.testing.expectEqual(old.mode, new.mode);
+        if (!old.is_dir) try std.testing.expectEqual(old.size, new.size);
+    }
+    const copied = try tmp.dir.readFileAlloc(io, "copy of file", gpa, .unlimited);
+    defer gpa.free(copied);
+    try std.testing.expectEqualStrings(text, copied);
+    const new = try openFile(folder, "copy of file");
+    defer close(new);
+    var value: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("x", (try getAttribute(new, "user.note", &value)).?);
+    // What only the copy has goes away
+    try copyAttributes(gpa, folder, "folder", folder, "copy of file");
+    try std.testing.expectEqual(null, try getAttribute(new, "user.note", &value));
 }
 
 test deleteFolder {
