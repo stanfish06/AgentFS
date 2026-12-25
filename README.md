@@ -4,8 +4,6 @@ AgentFS gives each AI agent its own copy of a shared workspace, which it can bra
 
 It is at an early stage. The calls that create snapshots and mounts work, and so does a benchmark that compares ways to build this. The daemon that agents will talk to is not written yet, so there is nothing to install.
 
-AgentFS is for Linux. It is not related to [Turso's AgentFS](https://github.com/tursodatabase/agentfs) or to the paper of the same name ([arXiv 2612.33321](https://arxiv.org/abs/2612.33321)).
-
 ---
 
 ### How it works
