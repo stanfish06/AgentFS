@@ -4,6 +4,7 @@ pub const btrfs = @import("btrfs.zig");
 pub const changes = @import("changes.zig");
 pub const conflicts = @import("conflicts.zig");
 pub const diff = @import("diff.zig");
+pub const edit = @import("edit.zig");
 pub const freezer = @import("freezer.zig");
 pub const log = @import("log.zig");
 pub const merge = @import("merge.zig");
@@ -19,6 +20,7 @@ test {
     _ = changes;
     _ = conflicts;
     _ = diff;
+    _ = edit;
     _ = freezer;
     _ = log;
     _ = merge;

@@ -11,7 +11,8 @@ The daemon, its command line client and the system calls below them. Read `docs/
 - `src/log.zig`: the files of the change log.
 - `src/merge.zig`: what two states become together, decided without writing anything.
 - `src/write.zig`: puts the result of a merge into a view.
-- `src/rebase.zig`: takes the parent's changes into a view, and brings the old files back after a failure or a crash.
+- `src/rebase.zig`: takes the parent's changes into a view.
+- `src/edit.zig`: saves a view before and after its files are replaced, and brings the old ones back after a failure or a crash.
 - `src/conflicts.zig`: the files that a rebase could not decide.
 - `src/diff.zig`: finds the checkpoint that two branches both go back to, and what each changed since.
 - `src/freezer.zig`: pauses sandboxes and remembers which.

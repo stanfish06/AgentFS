@@ -19,9 +19,9 @@ const linux = std.os.linux;
 const btrfs = @import("btrfs.zig");
 const changes = @import("changes.zig");
 const conflicts = @import("conflicts.zig");
+const editing = @import("edit.zig");
 const freezer = @import("freezer.zig");
 const log = @import("log.zig");
-const rebase = @import("rebase.zig");
 const sys = @import("sys.zig");
 
 const Allocator = std.mem.Allocator;
@@ -903,7 +903,7 @@ pub const Store = struct {
 
     fn thawView(self: *Store, arena: Allocator, ws: Workspace, view: [:0]const u8) Error!void {
         // Between two states, no program may read the files or go on writing
-        try rebase.recover(self, arena, ws, view);
+        try editing.recover(self, arena, ws, view);
         const history = try sys.openDirAt(ws.checkpoints, view);
         defer sys.close(history);
         try self.freezer.recover(arena, history);
