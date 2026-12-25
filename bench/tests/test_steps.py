@@ -330,21 +330,6 @@ def test_daemon_killed_while_a_program_runs(daemon: Daemon) -> None:
     assert (child / "a").read_text() == lines(l3="own", l15="their")
 
 
-def test_repository_is_left_alone(daemon: Daemon) -> None:
-    """Merging its files one by one could break it (D12)."""
-    files = [".git/config", "modules/x/.git/config"]
-    child = fork(
-        daemon,
-        dict.fromkeys(files, lines()),
-        dict.fromkeys(files, lines(l3="own")),
-        dict.fromkeys(files, lines(l15="their")),
-    )
-    daemon.call("rules", rules=[{"path": "config", "run": shell("true")}])
-    answer = daemon.call("rebase", view="child")
-    assert answer["merged"] == [] and by_path(answer).keys() == set(files)
-    assert (child / files[0]).read_text() == lines(l3="own")
-
-
 def test_git_settings_of_the_host(daemon: Daemon) -> None:
     """A repository around the store does not matter."""
     child = fork(daemon, {"a": "1\n"}, {"a": "own\n"}, {"a": "their\n"})

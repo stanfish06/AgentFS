@@ -1,6 +1,6 @@
 # src
 
-The daemon, its command line client and the system calls below them. Read `docs/architecture.md` (Contracts, Storage, Flows, Failure handling) and records D7, D9, D10, D13 and D16 to D18 in `docs/design.md`.
+The daemon, its command line client and the system calls below them. Read `docs/architecture.md` (Contracts, Storage, Flows, Failure handling) and records D7, D9, D10, D12, D13 and D16 to D18 in `docs/design.md`.
 
 ## Layout
 
@@ -10,6 +10,7 @@ The daemon, its command line client and the system calls below them. Read `docs/
 - `src/changes.zig`: what changed between two checkpoints of a view.
 - `src/log.zig`: the files of the change log.
 - `src/merge.zig`: what two states become together, decided without writing anything.
+- `src/repository.zig`: what each file in a git repository is for.
 - `src/write.zig`: puts the result of a merge into a view.
 - `src/rebase.zig`: takes the parent's changes into a view, and those of the view into its parent.
 - `src/steps.zig`: which program merges a file that both sides changed, and what to make of its result.

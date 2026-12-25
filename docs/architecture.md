@@ -138,7 +138,9 @@ sequenceDiagram
     application->>daemon: resolve
 ```
 
-A file has a place, a content and attributes. A part that one side changed is taken from that side (D18). When both changed the content, a program tries to merge it (D13): the one that the first fitting rule of the workspace names, or `git merge-file` for text. Where that fails, or both changed the place or the attributes, the child keeps its own version and the file is a conflict. The next rebase or merge waits until each conflict is settled. Planned: programs that merge JSON, YAML and TOML by keys and CSV by rows (D13), and git for `.git` (D12). Until then the files of `.git` get no program.
+A file has a place, a content and attributes. A part that one side changed is taken from that side (D18). When both changed the content, a program tries to merge it (D13): the one that the first fitting rule of the workspace names, or `git merge-file` for text. Where that fails, or both changed the place or the attributes, the child keeps its own version and the file is a conflict. The next rebase or merge waits until each conflict is settled. Planned: programs that merge JSON, YAML and TOML by keys and CSV by rows (D13).
+
+The files of a git repository only fit together as a whole. When both sides changed its references, index or settings, the child keeps its own repository, and `.git` is a conflict. Planned: git merges it (D12).
 
 The sandboxes go on while the programs run. A file that changes meanwhile is merged again, at most three times in one rebase.
 

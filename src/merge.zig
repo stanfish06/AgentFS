@@ -5,10 +5,14 @@
 //! with something in it exists, no name is used twice and no folder is inside itself.
 //! Where the two sides cannot both have their way, `own` keeps its part and the file is
 //! reported as a clash.
+//!
+//! The files of a git repository only fit together as a whole. When both sides changed one,
+//! `own` keeps all of its version (D12).
 
 const std = @import("std");
 const linux = std.os.linux;
 const changes = @import("changes.zig");
+const repository = @import("repository.zig");
 const sys = @import("sys.zig");
 
 const Allocator = std.mem.Allocator;
@@ -64,6 +68,26 @@ pub const Step = struct {
     message: []const u8 = "",
 };
 
+/// A git repository with changes
+pub const Repository = struct {
+    /// Its folder on each side. Two items when both sides made it.
+    own: ?*Item = null,
+    their: ?*Item = null,
+    /// Who changed its state
+    changed_by: std.EnumSet(Side) = .empty,
+    /// Who wrote files that are made from the objects
+    derived_by: std.EnumSet(Side) = .empty,
+
+    pub fn isShared(self: *const Repository) bool {
+        return self.changed_by.count() == 2 and (self.own != null or self.their != null);
+    }
+
+    /// The side whose derived files the result gets
+    fn derivedFrom(self: *const Repository) Side {
+        return if (self.derived_by.contains(.their) and !self.derived_by.contains(.own)) .their else .own;
+    }
+};
+
 /// A file or folder that one of the sides changed, or a folder on the way to one.
 pub const Item = struct {
     kind: changes.Kind = .folder,
@@ -96,6 +120,11 @@ pub const Item = struct {
     /// Name of the file with its new content, until that takes its place
     fresh: ?[:0]const u8 = null,
     walked: usize = 0,
+    /// The repository that it is in, when a side changed it there, and what it is for git
+    repository: ?*Repository = null,
+    part: repository.Part = .other,
+    /// Whether it is the folder of a repository. Null until somebody looked.
+    is_repository: ?bool = null,
 
     const Names = std.StringHashMapUnmanaged(*Item);
 
@@ -118,6 +147,12 @@ pub const Item = struct {
     fn isTouchedBy(self: *const Item, side: Side) bool {
         const parts = if (side == .own) self.own_changed else self.their_changed;
         return parts.content or parts.attributes or (self.base != null and self.isMovedBy(side));
+    }
+
+    /// Whether a side made, deleted, moved or changed it.
+    fn isChangedBy(self: *const Item, side: Side) bool {
+        const is_there = self.placeIn(side.state()) != null;
+        return if (self.base == null or !is_there) (self.base != null) != is_there else self.isTouchedBy(side);
     }
 
     /// Whether the result has it where one side has it.
@@ -173,6 +208,7 @@ pub const Merge = struct {
     files: Files,
     root: *Item,
     items: std.ArrayList(*Item) = .empty,
+    repositories: std.ArrayList(*Repository) = .empty,
     /// Items that still have to get their place in the result
     waiting: std.ArrayList(*Item) = .empty,
     walks: usize = 0,
@@ -189,11 +225,13 @@ pub const Merge = struct {
         try self.items.append(arena, root);
         try self.collect(own, .own);
         try self.collect(their, .their);
+        try self.findRepositories();
         return self;
     }
 
     pub fn combine(self: *Merge) Error!void {
         for (self.items.items) |item| try self.decide(item);
+        for (self.repositories.items) |shared| decideRepository(shared);
         try self.waiting.appendSlice(self.arena, self.items.items);
         while (true) {
             while (self.waiting.pop()) |item| try self.put(item);
@@ -248,10 +286,94 @@ pub const Merge = struct {
         return entry.value_ptr.*;
     }
 
+    // --- repositories ---
+
+    fn findRepositories(self: *Merge) Error!void {
+        for (self.items.items) |item| for ([_]Side{ .own, .their }) |side| {
+            if (item == self.root or !item.isChangedBy(side)) continue;
+            const state: State = if (item.placeIn(side.state()) != null) side.state() else .base;
+            const folder = try self.repositoryOf(item, state) orelse continue;
+            const shared = try self.repositoryAt(folder);
+            const path = if (item == folder) "" else (try self.pathIn(item, state))[(try self.pathIn(folder, state)).len + 1 ..];
+            item.repository, item.part = .{ shared, repository.partOf(path) };
+            switch (item.part) {
+                .state => shared.changed_by.insert(side),
+                .derived => shared.derived_by.insert(side),
+                .object, .other => {},
+            }
+        };
+    }
+
+    /// The folder of the repository that holds an item in one state.
+    fn repositoryOf(self: *Merge, item: *Item, state: State) Error!?*Item {
+        // Looking at the names first is enough for most items. The repository of a submodule
+        // is in the folder `.git/modules`.
+        var place = item.placeIn(state);
+        while (place) |here| : (place = here.folder.placeIn(state)) {
+            if (std.mem.endsWith(u8, here.name, ".git")) break;
+        } else return null;
+        var folder = item;
+        while (folder != self.root) : (folder = folder.placeIn(state).?.folder) {
+            if (folder.kind == .folder and try self.isRepository(folder)) return folder;
+        }
+        return null;
+    }
+
+    fn isRepository(self: *Merge, folder: *Item) Error!bool {
+        if (folder.is_repository == null) folder.is_repository = for ([_]State{ .own, .their, .base }) |state| {
+            const opened = self.open(folder, state) catch |err| switch (err) {
+                error.NotFound, error.NotDirectory, error.SymbolicLink => continue,
+                else => return err,
+            } orelse continue;
+            defer opened.close();
+            if (try repository.isIn(opened.folder, opened.name)) break true;
+        } else false;
+        return folder.is_repository.?;
+    }
+
+    fn repositoryAt(self: *Merge, folder: *Item) Error!*Repository {
+        for (self.repositories.items) |known| {
+            if (known.own == folder or known.their == folder) return known;
+            if (folder.base != null) continue;
+            // Both sides made one here
+            const side: Side = if (folder.own != null) .own else .their;
+            const other = (if (side == .own) known.their else known.own) orelse continue;
+            if (other.base != null) continue;
+            const places = .{ try self.pathIn(folder, side.state()), try self.pathIn(other, if (side == .own) .their else .own) };
+            if (!std.mem.eql(u8, places[0], places[1])) continue;
+            if (side == .own) known.own = folder else known.their = folder;
+            return known;
+        }
+        const new = try self.arena.create(Repository);
+        new.* = .{ .own = if (folder.own != null) folder else null, .their = if (folder.their != null) folder else null };
+        try self.repositories.append(self.arena, new);
+        return new;
+    }
+
+    /// Decide about an item in a repository. Returns false for a file like any other.
+    fn decideInRepository(item: *Item, shared: *const Repository) bool {
+        if (shared.isShared()) {
+            item.result = item.own;
+            return true;
+        }
+        if (item.part != .derived) return false;
+        const side = shared.derivedFrom();
+        item.result = item.placeIn(side.state());
+        item.content, item.attributes = .{ side, side };
+        return true;
+    }
+
+    fn decideRepository(shared: *const Repository) void {
+        if (!shared.isShared()) return;
+        const folder = shared.own orelse shared.their.?;
+        folder.clash.insert(if (shared.own == null) .deleted_by_own else if (shared.their == null) .deleted_by_their else .content);
+    }
+
     // --- one file ---
 
     fn decide(self: *Merge, item: *Item) Error!void {
         if (item == self.root) return self.decideParts(item);
+        if (item.repository) |shared| if (decideInRepository(item, shared)) return;
         if (item.base == null) {
             const side: Side = if (item.own != null) .own else .their;
             item.result = item.own orelse item.their;
@@ -277,6 +399,11 @@ pub const Merge = struct {
 
     /// Take the content and the attributes from the side that changed them.
     fn decideParts(self: *Merge, item: *Item) Error!void {
+        // The same name says the same object, however it was packed
+        if (item.part == .object) {
+            item.alike = .{ .content = true, .attributes = true };
+            return;
+        }
         // The lists also name a file that was written again as it was. Where only one side did
         // something, that makes no difference.
         const look = item.isTouchedBy(.own) and item.isTouchedBy(.their);
@@ -456,6 +583,7 @@ pub const Merge = struct {
     /// part from each side. Somebody should test that before others work with it.
     pub fn isMixed(self: *const Merge) bool {
         if (self.revived or self.joined) return true;
+        for (self.repositories.items) |shared| if (shared.isShared()) return true;
         for (self.items.items) |item| {
             if (!item.clash.eql(.empty)) return true;
             if (item.result != null and !item.isAsIn(.own) and !item.isAsIn(.their)) return true;
