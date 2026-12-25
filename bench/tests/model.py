@@ -1,4 +1,4 @@
-"""What a rebase has to give, worked out from the files alone.
+"""What a rebase or a merge has to give, worked out from the files alone.
 
 Every file carries a mark, so the model knows which is which in all views. The daemon has to
 find that out from inode numbers and its lists of changes.
@@ -8,9 +8,9 @@ from collections import defaultdict
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
 
-from .daemon import Daemon, refused
+from .daemon import Daemon, Refused, refused
 from .lists import check, entry, read_changes
-from .work import Marker, Tree, look, look_at, mark_of
+from .work import Marker, Tree, look, look_at, mark_of, without_inodes
 
 
 class Known(NamedTuple):
@@ -26,6 +26,18 @@ class Known(NamedTuple):
 Files = dict[str, Known]
 # By path: the mark of each file, or its name in the model
 Marks = dict[str, str]
+
+
+class Outcome(NamedTuple):
+    """What two sides become together."""
+
+    base: Files
+    own: Files
+    their: Files
+    result: Files
+    clashes: dict[str, set[str]]
+    # Something in it is neither as in `own` nor as in `their`
+    is_mixed: bool
 
 
 class Unclear(Exception):
@@ -93,10 +105,10 @@ def combine(base: Files, own: Files, their: Files) -> tuple[Files, dict[str, set
 
 def fit_together(
     base: Files, own: Files, their: Files, result: Files, clashes: dict[str, set[str]]
-) -> tuple[Files, dict[str, set[str]]]:
+) -> tuple[Files, dict[str, set[str]], bool]:
     """A folder stays when something is in it. Two with one name become one, unless the branch
     has both of them."""
-    own, their, instead = own.copy(), their.copy(), dict[str, str]()
+    own, their, instead, is_mixed = own.copy(), their.copy(), dict[str, str](), False
 
     def place(file: Known) -> tuple[str, str]:
         above, name = file.moved
@@ -109,6 +121,7 @@ def fit_together(
         missing = {file.moved[0] for file in result.values()} - result.keys() - {"."}
         if missing:
             result |= {name: own.get(name) or their[name] for name in missing}
+            is_mixed = True
             continue
         places = defaultdict[tuple[str, str], list[str]](list)
         for name, file in result.items():
@@ -120,7 +133,9 @@ def fit_together(
             break
         keep, gone = pair[:2]
         clashes.get(gone, set()).discard("deleted_by_own")
-        if keep not in their:
+        if keep in their:
+            is_mixed = True
+        else:
             # The parent has it as well now, and the model takes the name from there
             clashes.get(keep, set()).discard("deleted_by_their")
             values = [files[keep].attributes if keep in files else None for files in (base, own)]
@@ -138,7 +153,11 @@ def fit_together(
     for name, reasons in clashes.items():
         if "moved" in reasons and place(own[name]) == place(their[name]):
             reasons.remove("moved")
-    return result, {name: reasons for name, reasons in clashes.items() if reasons}
+    clashes = {name: reasons for name, reasons in clashes.items() if reasons}
+    for name, file in result.items():
+        sides = [files[name] for files in (own, their) if name in files]
+        is_mixed |= file not in [each._replace(moved=place(each)) for each in sides]
+    return result, clashes, is_mixed or clashes != {} or not fits(result)
 
 
 def fits(files: Files) -> bool:
@@ -172,10 +191,10 @@ class Family:
         # Per view: its parent, the checkpoint it goes on from, its marks for those of its
         # parent, and all marks it ever had
         self.parents = dict[str, str]()
-        self.starts = dict[str, int]()
+        self.starts = {"main": 1}
         self.origins = dict[str, dict[str, str]]()
         self.known = defaultdict[str, set[str]](set)
-        # How many rebases ended in which way
+        # How many rebases and merges ended in which way
         self.seen = defaultdict[str, int](int)
 
     def tree(self, checkpoint: str) -> Tree:
@@ -188,7 +207,10 @@ class Family:
     def way(self, first: str, last: str) -> list[str]:
         """All checkpoints of a view from one to another."""
         view, start = first.split("@")
-        return [f"{view}@{number}" for number in range(int(start), int(last.split("@")[1]) + 1)]
+        numbers = range(int(start), int(last.split("@")[1]) + 1)
+        found = [f"{view}@{number}" for number in numbers]
+        # Requests that changed nothing leave gaps
+        return [each for each in found if each in self.trees or self.daemon.saved(each).exists()]
 
     def files(self, checkpoint: str, origins: dict[str, str] | None = None) -> Files:
         """A state of a view, with its own marks or with those of its parent."""
@@ -306,22 +328,29 @@ class Family:
                 }
         assert own - base <= there and their - base <= there
 
-    def check_result(
-        self, base: str, target: str, before: str, after: str, same: Marks, conflicts: Any
-    ) -> str:
-        view = after.split("@")[0]
-        origins = self.origins[view]
+    def work_out(self, base: str, target: str, before: str) -> Outcome | None:
+        """What a view and its parent become. None when the model cannot tell."""
+        view = before.split("@")[0]
         old = self.files(base)
         try:
             way = self.way(f"{view}@{self.starts[view]}", before)
-            own = follow(old, [self.files(each, origins) for each in way])
+            own = follow(old, [self.files(each, self.origins[view]) for each in way])
             their = follow(old, [self.files(each) for each in self.way(base, target)])
         except Unclear:
+            return None
+        return Outcome(old, own, their, *fit_together(old, own, their, *combine(old, own, their)))
+
+    def check_result(
+        self, base: str, target: str, before: str, after: str, same: Marks, conflicts: Any
+    ) -> str:
+        outcome = self.work_out(base, target, before)
+        if not outcome:
             return "unclear"
-        expected, clashes = fit_together(old, own, their, *combine(old, own, their))
+        _, _, their, expected, clashes, _ = outcome
         if not fits(expected):
             assert conflicts or not clashes
             return "does not fit together"
+        origins = self.origins[after.split("@")[0]]
 
         # What the parent does not have any more is a file of the branch now
         renamed = {
@@ -356,21 +385,94 @@ class Family:
         return "with conflicts" if clashes else "without conflicts"
 
     def take_in(self, view: str, before: str, after: str, same: Marks, earlier: Marks) -> None:
-        """Give files new marks when the view had other files with the marks they came with."""
+        """From here on, the view goes back to a new state of its parent."""
+        again = self.settle_marks(view, before, after, earlier)
+        self.origins[view] = {self.marks[after][path]: mark for path, mark in same.items()}
+        self.starts[view] = int(after.split("@")[1])
+        if again:
+            self.save(view)
+
+    def settle_marks(self, view: str, before: str, after: str, earlier: Marks) -> bool:
+        """Files keep the marks that they had in this view. Those that came get new ones when
+        the view had other files with their marks."""
         marks, known = self.marks[after], self.known[view]
         for checkpoint in self.way(f"{view}@{self.starts[view]}", before):
             self.tree(checkpoint)
             known.update(self.marks[checkpoint].values())
-        again = [
-            path for path, mark in marks.items() if earlier.get(path) != mark and mark in known
-        ]
-        for path in again:
-            mark = self.workers[view].mark(self.daemon.view(view) / path)
+        new = dict[str, str | None]()
+        for path, mark in marks.items():
+            if path in earlier and earlier[path] != mark:
+                new[path] = earlier[path]
+            elif path not in earlier and mark in known:
+                new[path] = None
+        for path, old in new.items():
+            mark = self.workers[view].mark(self.daemon.view(view) / path, old)
             # A link with another target is a new file for the daemon
             if self.tree(after)[path].kind != "link":
                 marks[path] = mark
         known.update(marks.values())
-        self.origins[view] = {marks[path]: mark for path, mark in same.items()}
-        self.starts[view] = int(after.split("@")[1])
+        return new != {}
+
+    def merge(self, view: str, strict: bool = False) -> bool:
+        """Returns whether the parent has the changes of the view now."""
+        parent, base = self.parents[view], self.base(view)
+        states = {name: look(self.daemon.view(name)) for name in (view, parent)}
+        try:
+            answer = self.daemon.call("merge", view=view, strict=strict)
+        except Refused as error:
+            assert str(error) == "RebaseFirst"
+            answer = None
+        if not answer or not answer["checkpoint"]:
+            # Neither side has changed
+            assert states == {name: look(self.daemon.view(name)) for name in states}
+            assert self.base(view) == base
+            outcome = self.work_out(base, self.save(parent), self.save(view))
+            if outcome and answer:
+                assert outcome.result == outcome.their
+            elif outcome:
+                assert outcome.is_mixed or (strict and outcome.result != outcome.own)
+            end = "nothing to merge" if answer else "rebase first"
+            self.seen[end if outcome else f"{end}, unclear"] += 1
+            return answer is not None
+
+        new = answer["checkpoint"]
+        header, changes = entry(self.daemon, new)
+        old, before = header["from"], header["with"]
+        assert (header["op"], header["files"]) == ("merge", answer["files"])
+        assert self.tree(old) == states[parent] and self.tree(before) == states[view]
+        assert self.tree(new) == look(self.daemon.view(parent))
+        after = self.newest(view)
+        assert self.tree(after) == look(self.daemon.view(view))
+        assert without_inodes(self.tree(new)) == without_inodes(self.tree(after))
+        assert self.base(view) == new
+        found = self.daemon.call("diff", view=view, **{"with": new})
+        assert found == {"start": new, "own": [], "their": [], "both": []}
+
+        kept = check(self.tree(old), self.tree(new), changes)
+        earlier = {now: self.marks[old][path] for path, now in kept.items()}
+        outcome = self.work_out(base, old, before)
+        if outcome:
+            assert not outcome.is_mixed and not (strict and outcome.result != outcome.own)
+            marks = {path: f"own {mark}" for path, mark in self.marks[new].items()} | earlier
+            assert identify(self.tree(new), marks) == outcome.result
+        self.seen["merged" if outcome else "merged, unclear"] += 1
+
+        self.workers[parent].checkpoint()
+        self.workers[parent].used |= self.workers[view].used
+        again = self.settle_marks(parent, old, new, earlier)
+        self.workers[view].checkpoint()
+        self.workers[view].used |= self.workers[parent].used
+        if after == before:
+            assert answer["taken_in"] == {"added": 0, "changed": 0, "moved": 0, "deleted": 0}
+            earlier = self.marks[before]
+        else:
+            header, changes = entry(self.daemon, after)
+            assert (header["op"], header["from"], header["with"]) == ("rebase", before, new)
+            assert header["files"] == answer["taken_in"]
+            kept = check(self.tree(before), self.tree(after), changes)
+            earlier = {now: self.marks[before][path] for path, now in kept.items()}
+            self.seen["with changes of the parent"] += 1
+        self.take_in(view, before, after, self.marks[new], earlier)
         if again:
-            self.save(view)
+            self.save(parent)
+        return True

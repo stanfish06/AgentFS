@@ -10,6 +10,7 @@ import pytest
 
 from .daemon import AGENT, REAL_ROOT, SUBVOLUME_ROOT, Daemon, Refused, Sandbox, refused
 from .lists import summary
+from .model import Family
 from .work import IMMUTABLE, look, set_flag, without_inodes, write
 
 if not REAL_ROOT:
@@ -356,7 +357,27 @@ def test_agents_that_merge_at_once(daemon: Daemon) -> None:
         number, turn = line.split()
         assert (main / f"new/{number}/{turn}").read_text() == line
     merges = [each for each in daemon.call("log", view="main") if each["op"] == "merge"]
-    assert [each["note"] for each in reversed(merges)] == lines or [
-        each["note"] for each in merges
-    ] == lines
+    assert [each["note"] for each in merges] == lines
     assert daemon.leftovers() == []
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_random_merges(daemon: Daemon, seed: int) -> None:
+    family = Family(daemon, seed)
+    choose = family.random
+    family.workers["main"].work(50)
+    for name in ("one", "two"):
+        family.branch("main", name)
+    family.workers["one"].work(5)
+    family.branch("one", "deep")
+    for _ in range(12):
+        for view, worker in family.workers.items():
+            worker.work(choose.choice([0, 1, 4]))
+            if choose.random() < 0.5:
+                family.save(view)
+        view = choose.choice(["one", "two", "deep"])
+        if not family.merge(view, strict=choose.random() < 0.2):
+            # What a rebase brought does not stand in the way any more
+            family.rebase(view)
+            assert family.merge(view, strict=True)
+    assert family.seen["merged"] > 0, family.seen
