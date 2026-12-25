@@ -8,6 +8,7 @@ pub const freezer = @import("freezer.zig");
 pub const log = @import("log.zig");
 pub const merge = @import("merge.zig");
 pub const mount = @import("mount.zig");
+pub const rebase = @import("rebase.zig");
 pub const server = @import("server.zig");
 pub const store = @import("store.zig");
 pub const sys = @import("sys.zig");
@@ -22,6 +23,7 @@ test {
     _ = log;
     _ = merge;
     _ = mount;
+    _ = rebase;
     _ = server;
     _ = store;
     _ = sys;

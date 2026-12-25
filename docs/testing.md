@@ -20,7 +20,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | Docs | agentdoc | Links, cited sections, decision IDs, route budget | `make docs` |
 | Lint | zig fmt, ruff, ty, shellcheck, shfmt, nixfmt | Format, lint and types | `make lint` |
-| Unit | zig test | Struct layouts and request numbers against the kernel headers, path handling | `make test` |
+| Unit | zig test | Struct layouts and request numbers against the kernel headers, path handling, adding up and merging lists of changes | `make test` |
 | Checks | pytest on real btrfs | The behaviour D8 to D10 rest on, and the daemon with real sandboxes | `make checks-vm` or `make checks` |
 | Benchmark | fio, real builds, `bench/small_files.zig` | Speed, memory and disk use of the candidates | `make bench` |
 

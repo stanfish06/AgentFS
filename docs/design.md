@@ -339,6 +339,7 @@ Consequences:
 - After 100,000 new files in one step the list takes 4 s. Requests that need the list and the next request on the same connection wait for it.
 - A file with two names (a hard link) is listed as two files. btrfs reports about 4 KiB of names per file. When a changed file has more, the checkpoint gets no list, and the daemon logs an error.
 - In a shared view (D6) a list covers all its agents together.
+- A new file in the place of a deleted one counts as the same file with new content, because editors save like this. A file that is deleted and comes back in a later step counts as a new one.
 
 ```text
 decision D17
@@ -357,6 +358,7 @@ Context: The parent moves on while an agent works in a branch, and several branc
 Decision: A branch has one parent and one base, the parent's checkpoint it last took in.
 
 - `rebase` compares each file in three states: the base, the branch and the parent's newest checkpoint. It writes what the parent changed into the branch and moves the base. When it names another branch, that one becomes the parent.
+- The place, the content and the attributes of a file count separately, so one side can rename a file and the other edit it. A deleted folder stays when the other side put something into it. Two folders that get the same name become one, unless the branch has both.
 - `merge` writes only what the branch changed into the parent. It pauses the parent and takes a checkpoint of it first. Each parent takes one merge at a time.
 - `merge` asks for another rebase only when the parent has changed one of the same files since the last one.
 - A file that both sides changed goes to its merge step (D13). Without a result the branch keeps its own version, and the three versions lie in a folder for the agent or person of D4. `merge` refuses until every such file has an answer. An answer holds for the three versions it was made from, so changes to other files do not undo it.
@@ -367,13 +369,22 @@ Alternatives:
 - Another rebase after any change in the parent, as D11 had it: the parent moves while a branch is built and tested. In measurements of feder-cr/git-ai, 50 agents that raced for one branch needed 28 attempts for each change that got in, and 1 with a queue.
 - Move each checkpoint of the branch by itself, as `git rebase` does with commits: the same conflict can come up at every step.
 
-Evidence: a prototype ran 900 random histories of a parent with three branches. All 3,072 rebases without a conflict gave the result of a simple model. After each of 3,855 merges the branch was equal to the parent, and 1,998 of them went into a parent that had changed other files meanwhile. Writing 10 files into the paused parent took 0.8 ms, and 1,000 files 55 ms. A change of the parent by `rebase` is not tested yet.
+Evidence: a prototype ran 900 random histories of a parent with three branches. All 3,072 rebases without a conflict gave the result of a simple model. After each of 3,855 merges the branch was equal to the parent, and 1,998 of them went into a parent that had changed other files meanwhile. Writing 10 files into the paused parent took 0.8 ms, and 1,000 files 55 ms.
 
 Consequences:
 
 - The parent can hold a combination of files that nobody built. An option of `merge` asks for an unchanged parent instead.
 - Merged files get the time of the merge. With their older times, `make` and `cargo` kept the old build output without a message.
-- The checkpoints of a branch stay as they are when it is rebased.
+- The checkpoints of a branch stay as they are when it is rebased. A rebase takes one before and one after it, and the first is the way back.
+- A folder in conflict has no copies of its versions. They are in the checkpoints.
+
+```text
+decision D18
+  at src/rebase.zig "pub fn rebase"
+  at src/merge.zig "pub const Merge"
+  at src/conflicts.zig "pub fn resolve"
+  at bench/tests/test_rebase.py "def test_rebase"
+```
 
 ## D19. A branch can hold only the files it needs
 

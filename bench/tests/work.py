@@ -1,10 +1,12 @@
 """Random work in a folder, as agents and their tools do it, and what is there after it."""
 
+import fcntl
 import hashlib
 import os
 import random
 import shutil
 import stat
+import struct
 from pathlib import Path
 from typing import NamedTuple
 
@@ -20,6 +22,8 @@ class File(NamedTuple):
 
 # By path
 Tree = dict[str, File]
+
+NO_CHECKSUMS, IMMUTABLE = 0x00800000, 0x10
 
 
 def look(folder: Path) -> Tree:
@@ -44,6 +48,19 @@ def look_at(path: Path) -> File:
             content = hashlib.file_digest(file, "sha256").hexdigest()
     attributes = (stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid, values)
     return File(info.st_ino, kind, content, attributes)
+
+
+def set_flag(path: Path, flag: int) -> None:
+    """What `chattr` does. 0 clears all flags."""
+    set_flags = 0x40086602
+    with path.open("rb") as file:
+        fcntl.ioctl(file, set_flags, struct.pack("l", flag))
+
+
+def write(folder: Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(text)
 
 
 class Worker:

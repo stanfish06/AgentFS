@@ -82,7 +82,7 @@ pub const Freezer = struct {
         return pause;
     }
 
-    /// Thaw what a daemon that died left frozen.
+    /// Thaw what a daemon that died, or a request that could not go back, left frozen.
     pub fn recover(self: *Freezer, arena: Allocator, history: linux.fd_t) Error!void {
         const frozen = try readList(arena, history, frozen_attribute);
         if (frozen.len == 0) return;
@@ -145,6 +145,21 @@ pub const Pause = struct {
     pub fn end(self: *Pause) u64 {
         defer self.* = .{ .freezer = self.freezer, .history = self.history, .cgroups = &.{} };
         return if (self.cgroups.len > 0) self.freezer.release(self) else 0;
+    }
+
+    /// Leave the sandboxes and the note as a crash would. `recover` lets them go on.
+    pub fn leave(self: *Pause) void {
+        const freezer = self.freezer;
+        freezer.mutex.lockUncancelable(freezer.io);
+        defer freezer.mutex.unlock(freezer.io);
+        for (self.cgroups[0..self.counted]) |cgroup| {
+            const held = freezer.held.getPtr(cgroup).?;
+            held.pauses -= 1;
+            // Another view that shares the sandbox must not thaw it either
+            held.ours = false;
+            if (held.pauses == 0) freezer.drop(cgroup);
+        }
+        self.cgroups = &.{};
     }
 };
 

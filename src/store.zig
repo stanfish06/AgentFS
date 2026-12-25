@@ -21,6 +21,7 @@ const changes = @import("changes.zig");
 const conflicts = @import("conflicts.zig");
 const freezer = @import("freezer.zig");
 const log = @import("log.zig");
+const rebase = @import("rebase.zig");
 const sys = @import("sys.zig");
 
 const Allocator = std.mem.Allocator;
@@ -29,6 +30,9 @@ pub const main_view = "main";
 pub const view_attribute = "trusted.agentfs.view";
 const checkpoint_attribute = "trusted.agentfs.checkpoint";
 const counter_attribute = "trusted.agentfs.counter";
+/// On the folder of checkpoints: number of the one to go back to while a request replaces
+/// files in the view, until that request is done. Empty otherwise.
+const writing_attribute = "trusted.agentfs.writing";
 const max_note = 1024;
 const max_by = 256;
 
@@ -44,7 +48,16 @@ pub const Error = freezer.Error || changes.Error || error{
     NestedSubvolume,
     SandboxAttached,
     CheckpointInUse,
+    /// The view was not made from another one
+    NoParent,
+    /// The view to rebase on was itself made from this one
+    InvalidParent,
+    /// The last rebase left files that somebody has to decide on first
+    OpenConflicts,
     UnknownConflict,
+    /// A request could neither finish writing into the view nor go back, because the disk is
+    /// full. Its sandboxes stand still, and the next request for the view tries again.
+    HalfWritten,
     CorruptMetadata,
 };
 
@@ -71,15 +84,16 @@ const CheckpointFacts = struct {
     note: []const u8,
     op: log.Op = .checkpoint,
     by: []const u8 = "",
+    with: ?[]const u8 = null,
 
     fn header(self: CheckpointFacts) log.Header {
-        return .{ .created_ms = self.created_ms, .op = self.op, .by = self.by, .note = self.note };
+        return .{ .created_ms = self.created_ms, .op = self.op, .by = self.by, .note = self.note, .with = self.with };
     }
 };
 
 pub const View = struct {
     view: []const u8,
-    /// Checkpoint it started from
+    /// Checkpoint of the parent that it started from, or took in with its last rebase
     base: ?[]const u8,
     /// Files that the last rebase could not decide
     conflicts: usize,
@@ -95,7 +109,12 @@ pub const Checkpoint = struct {
     note: []const u8,
 };
 /// What to say about a checkpoint in the log
-pub const About = struct { op: log.Op = .checkpoint, by: []const u8 = "", note: []const u8 = "" };
+pub const About = struct {
+    op: log.Op = .checkpoint,
+    by: []const u8 = "",
+    note: []const u8 = "",
+    with: ?[]const u8 = null,
+};
 pub const Logged = struct {
     checkpoint: []const u8,
     /// State that the changes start from
@@ -104,6 +123,8 @@ pub const Logged = struct {
     op: log.Op,
     by: []const u8,
     note: []const u8,
+    /// The checkpoint that a rebase or merge took in
+    with: ?[]const u8,
     /// The checkpoint was deleted, and only its list is left
     forgotten: bool,
     /// Null when the state before is not known
@@ -335,6 +356,9 @@ pub const Store = struct {
         const checkpoints = try sys.openDirAt(folder, "checkpoints");
         defer sys.close(checkpoints);
         try sys.makeDir(checkpoints, main_view);
+        const logs = try sys.openDirAt(folder, "log");
+        defer sys.close(logs);
+        try sys.makeDir(logs, main_view);
         const views = try sys.openDirAt(folder, "views");
         defer sys.close(views);
         try createOwned(folder, "packages", options.uid, options.gid);
@@ -425,6 +449,7 @@ pub const Store = struct {
                 .op = header.op,
                 .by = header.by,
                 .note = header.note,
+                .with = header.with,
                 .forgotten = facts == null,
                 .files = header.files,
             });
@@ -496,8 +521,9 @@ pub const Store = struct {
         var held = try self.locks.acquire(arena, workspace, view, null);
         defer held.release();
         const name = try arena.dupeSentinel(u8, view, 0);
-        const history = try orUnknown(sys.openDirAt(ws.checkpoints, name), error.UnknownView);
-        defer sys.close(history);
+        const live: Live = try .open(ws, name);
+        defer live.close();
+        const history = live.history.checkpoints;
         // Writing the list back drops the sandboxes that are gone
         try freezer.writeSandboxes(arena, history, try freezer.readSandboxes(arena, history));
         if ((try freezer.readSandboxes(arena, history)).len > 0) return error.SandboxAttached;
@@ -505,7 +531,12 @@ pub const Store = struct {
         const about: About = .{ .op = .discard, .by = by, .note = "discard" };
         const last: ?[]const u8 = if (self.capture(arena, ws, name, about, null)) |taken|
             taken.checkpoint
-        else |err| if (force and err == error.NestedSubvolume) null else return err;
+        else |err| if (force and err == error.NestedSubvolume)
+            null
+        else if (force and err == error.HalfWritten)
+            try self.stateBeforeWriting(arena, ws, live.history)
+        else
+            return err;
         // Without the view, nothing keeps the checkpoint that its first list is made from
         try self.fillLog(arena, ws, name, .all);
         // The number keeps it apart from an earlier one that could not be deleted
@@ -516,6 +547,9 @@ pub const Store = struct {
         // The view is gone from here on. What fails now is cleaned up at the next start.
         btrfs.deleteTreeAt(arena, ws.views, temporary) catch |err| logLeftover(temporary, err);
         conflicts.clear(ws, name) catch |err| logLeftover(name, err);
+        // Those of a view that was half written still stand still
+        self.freezer.recover(arena, history) catch |err|
+            std.log.err("the sandboxes of {s}/{s} may still be paused: {t}", .{ ws.name, name, err });
         return .{ .checkpoint = last };
     }
 
@@ -555,7 +589,7 @@ pub const Store = struct {
         if (std.mem.findScalar(u64, saved, parsed.number) == null) return error.UnknownCheckpoint;
         // Its own list and the next one can only be made while it exists
         try self.keepListsAt(arena, ws, parsed);
-        // Wait for the requests that read it
+        // Wait for the requests that read it. A rebase can also make it the base of a view.
         var alone = try self.locks.acquire(arena, workspace, saved_lock, null);
         defer alone.release();
         if (try self.isNeeded(arena, ws, parsed, saved.len == 1)) return error.CheckpointInUse;
@@ -586,15 +620,16 @@ pub const Store = struct {
     // --- shared steps ---
 
     /// Whether a view goes back to a checkpoint: the view started from it, or from a
-    /// checkpoint of a view that did. A merge needs it to compare with. In a view without a
-    /// parent, the next list of changes needs an earlier checkpoint, so it keeps one.
+    /// checkpoint of a view that did. A merge needs it to compare with. After a rebase, and in
+    /// a view without a parent, the next list of changes needs an earlier checkpoint of the
+    /// same view, so those keep one.
     fn isNeeded(self: *Store, arena: Allocator, ws: Workspace, id: CheckpointId, is_last: bool) Error!bool {
         for (try listNames(arena, ws.views)) |name| {
             const live = Live.open(ws, name) catch |err| if (err == error.UnknownView) continue else return err;
             defer live.close();
             const facts = live.facts(arena) catch |err| if (try isGone(ws.views, name)) continue else return err;
             if (std.mem.eql(u8, name, id.view)) {
-                if (facts.base == null and is_last) return true;
+                if (facts.start == id.number or (facts.base == null and is_last)) return true;
             }
             var next = facts.base;
             while (next) |text| {
@@ -610,13 +645,13 @@ pub const Store = struct {
     }
 
     /// Make the missing lists of a view: all of them, or the newest ones up to the first
-    /// checkpoint that has one.
+    /// checkpoint that has one. The newest itself can have one that a rebase wrote.
     fn fillLog(self: *Store, arena: Allocator, ws: Workspace, view: [:0]const u8, which: enum { newest, all }) Error!void {
         const history: History = try .open(ws, view);
         defer history.close();
         const numbers = try listNumbers(arena, &.{history.checkpoints});
         var first = numbers.len;
-        while (first > 0 and (which == .all or !try log.exists(history.log, numbers[first - 1]))) first -= 1;
+        while (first > 0 and (which == .all or first == numbers.len or !try log.exists(history.log, numbers[first - 1]))) first -= 1;
         for (numbers[first..]) |number| {
             _ = self.readEntry(arena, ws, history, number, .header) catch |err| logMissingList(ws, history, number, err);
         }
@@ -632,24 +667,39 @@ pub const Store = struct {
 
         var scratch: std.heap.ArenaAllocator = .init(self.locks.gpa);
         defer scratch.deinit();
-        const facts = try readCheckpoint(scratch.allocator(), history.checkpoints, number) orelse return null;
-        const new = try sys.openDirAt(history.checkpoints, try numberName(scratch.allocator(), number));
+        if (!try makeEntry(scratch.allocator(), ws, history, number, null)) return null;
+        return log.read(arena, history.log, .step, number, part);
+    }
+
+    /// Write the log entry of a checkpoint whose changes are known already.
+    pub fn writeEntry(self: *Store, arena: Allocator, ws: Workspace, history: History, number: u64, known: []const changes.Change) Error!void {
+        var held = try self.locks.acquire(arena, ws.name, try std.fmt.allocPrint(arena, "{s}/log", .{history.view}), null);
+        defer held.release();
+        _ = try makeEntry(arena, ws, history, number, known);
+    }
+
+    /// Without the changes, look for them. Returns whether the checkpoint exists.
+    fn makeEntry(arena: Allocator, ws: Workspace, history: History, number: u64, known: ?[]const changes.Change) Error!bool {
+        const facts = try readCheckpoint(arena, history.checkpoints, number) orelse return false;
+        const new = try sys.openDirAt(history.checkpoints, try numberName(arena, number));
         defer sys.close(new);
         var entry: log.Entry = .{ .header = facts.header(), .changes = &.{} };
-        const view_facts = try readFacts(ViewFacts, scratch.allocator(), new, view_attribute);
+        const view_facts = try readFacts(ViewFacts, arena, new, view_attribute);
         entry.header.base, entry.header.start = .{ view_facts.base, view_facts.start };
-        if (try stateBefore(scratch.allocator(), history, number, new)) |before| {
-            const old = try openCheckpoint(scratch.allocator(), ws, before);
-            defer sys.close(old);
-            const delta: changes.Delta = try .compare(scratch.allocator(), old, new);
-            entry.changes = try delta.list();
-            entry.header.from = try before.print(scratch.allocator());
+        if (try stateBefore(arena, history, number, new)) |before| {
+            entry.changes = known orelse found: {
+                const old = try openCheckpoint(arena, ws, before);
+                defer sys.close(old);
+                const delta: changes.Delta = try .compare(arena, old, new);
+                break :found try delta.list();
+            };
+            entry.header.from = try before.print(arena);
             entry.header.files = log.count(entry.changes);
         }
-        try log.write(scratch.allocator(), history.log, .step, number, entry);
+        try log.write(arena, history.log, .step, number, entry);
         // The parent's checkpoint can be deleted once this view is gone
         if (entry.header.base != null and std.mem.eql(u8, entry.header.base.?, entry.header.from.?)) try log.keep(history.log, .step, number);
-        return log.read(arena, history.log, .step, number, part);
+        return true;
     }
 
     /// Put the lists on disk that need a checkpoint: its own and that of the next one.
@@ -683,6 +733,8 @@ pub const Store = struct {
         defer held.release();
         const live: Live = try .open(ws, try arena.dupeSentinel(u8, view, 0));
         defer live.close();
+        // Nobody else may see a view that is half written
+        if (change == .add) try self.mend(arena, ws, live);
         const history = live.history.checkpoints;
         var kept: std.ArrayList([:0]const u8) = .empty;
         for (try freezer.readSandboxes(arena, history)) |other| {
@@ -731,6 +783,7 @@ pub const Store = struct {
     ) Error!Taken {
         const live: Live = try .open(ws, view);
         defer live.close();
+        try self.mend(arena, ws, live);
         var job = try self.prepare(arena, ws, live, about, child);
         var pause = try self.freezer.begin(arena, live.history.checkpoints);
         const result = job.takeSnapshots();
@@ -744,8 +797,26 @@ pub const Store = struct {
         return .{ .checkpoint = name, .paused_us = paused / std.time.ns_per_us };
     }
 
+    /// Finish or undo what an earlier request could not, because the disk was full. Comes
+    /// before everything that reads or saves the state of a view.
+    pub fn mend(self: *Store, arena: Allocator, ws: Workspace, live: Live) Error!void {
+        if (try live.history.wayBack() == null) return;
+        self.thawView(arena, ws, live.history.view) catch |err| {
+            std.log.err("{s}/{s} is still half written: {t}", .{ ws.name, live.history.view, err });
+            return error.HalfWritten;
+        };
+        try finishHistory(arena, ws, live.history);
+    }
+
+    /// The checkpoint of a half written view from before.
+    fn stateBeforeWriting(_: *Store, arena: Allocator, ws: Workspace, history: History) Error![]const u8 {
+        const number = try history.wayBack() orelse return error.CorruptMetadata;
+        try finishSnapshot(arena, ws, history.checkpoints, number);
+        return history.id(number).print(arena);
+    }
+
     /// What a checkpoint needs before the snapshot, while the sandboxes still run.
-    fn prepare(self: *Store, arena: Allocator, ws: Workspace, live: Live, about: About, child: ?[:0]const u8) Error!Capture {
+    pub fn prepare(self: *Store, arena: Allocator, ws: Workspace, live: Live, about: About, child: ?[:0]const u8) Error!Capture {
         if (about.note.len > max_note or about.by.len > max_by) return error.NoteTooLong;
         // The owner of a subvolume can make it read-only
         if (try btrfs.getAccess(live.folder) == .read_only) try btrfs.setAccessOf(live.folder, .writable);
@@ -757,6 +828,7 @@ pub const Store = struct {
             .note = about.note,
             .op = about.op,
             .by = about.by,
+            .with = about.with,
         }));
         return .{
             .store = self,
@@ -784,10 +856,13 @@ pub const Store = struct {
         const view = try sys.openDirAt(ws.views, temporary);
         defer sys.close(view);
         for (ws.build) |path| try ensureBuildFolder(view, path);
-        // An earlier view of this name can have left its checkpoints
-        const history = try openOrMake(ws.checkpoints, name);
-        defer sys.close(history);
-        const facts: ViewFacts = .{ .base = base, .starts_after = try lastNumber(history) };
+        // On a full disk, the log can only be read when its folder exists
+        for ([_]linux.fd_t{ ws.checkpoints, ws.log }) |folder| sys.close(try openOrMake(folder, name));
+        const history: History = try .open(ws, name);
+        defer history.close();
+        // An earlier view of this name can have left its checkpoints, and a way back to one
+        if (try history.wayBack() != null) try history.setWayBack(arena, null);
+        const facts: ViewFacts = .{ .base = base, .starts_after = try lastNumber(history.checkpoints) };
         try sys.setAttribute(view, view_attribute, try toJson(arena, facts));
         try sys.rename(ws.views, temporary, name);
         try self.sync(ws.views);
@@ -827,6 +902,8 @@ pub const Store = struct {
     }
 
     fn thawView(self: *Store, arena: Allocator, ws: Workspace, view: [:0]const u8) Error!void {
+        // Between two states, no program may read the files or go on writing
+        try rebase.recover(self, arena, ws, view);
         const history = try sys.openDirAt(ws.checkpoints, view);
         defer sys.close(history);
         try self.freezer.recover(arena, history);
@@ -837,16 +914,8 @@ pub const Store = struct {
         const ws = try self.openWorkspace(arena, name);
         defer ws.close();
         try deleteUnfinished(arena, ws.views);
-        for (try sys.list(arena, ws.checkpoints)) |view| {
-            const history = try sys.openDirAt(ws.checkpoints, view.name);
-            defer sys.close(history);
-            for (try sys.list(arena, history)) |entry| {
-                const number = std.mem.cutPrefix(u8, entry.name, ".new-") orelse continue;
-                finishSnapshot(arena, ws, history, std.fmt.parseInt(u64, number, 10) catch continue) catch |err|
-                    std.log.err("cannot finish {s}: {t}", .{ entry.name, err });
-            }
-            try deleteUnfinished(arena, history);
-        }
+        for (try sys.list(arena, ws.checkpoints)) |view| cleanHistory(arena, ws, view.name) catch |err|
+            std.log.err("cannot clean up the checkpoints of {s}/{s}: {t}", .{ name, view.name, err });
         for (try listNames(arena, ws.conflicts)) |view| {
             const live = sys.openDirAt(ws.views, view) catch |err| {
                 if (err != error.NotFound) return err;
@@ -859,11 +928,30 @@ pub const Store = struct {
         }
     }
 
+    fn cleanHistory(arena: Allocator, ws: Workspace, view: [:0]const u8) Error!void {
+        const history: History = try .open(ws, view);
+        defer history.close();
+        try finishHistory(arena, ws, history);
+        try deleteUnfinished(arena, history.checkpoints);
+    }
+
+    /// Finish the checkpoints of a request that cannot fail any more.
+    pub fn finishHistory(arena: Allocator, ws: Workspace, history: History) Error!void {
+        for (try sys.list(arena, history.checkpoints)) |entry| {
+            const number = std.mem.cutPrefix(u8, entry.name, ".new-") orelse continue;
+            try finishSnapshot(arena, ws, history.checkpoints, std.fmt.parseInt(u64, number, 10) catch continue);
+        }
+        const number = try history.wayBack() orelse return;
+        // Without the second checkpoint, the view is still half written
+        sys.close(try openSnapshot(arena, history.checkpoints, number + 1) orelse return);
+        try history.setWayBack(arena, null);
+    }
+
     /// Delete the ordinary build folders from a snapshot and give it its number as name.
     /// Needs no wait for the disk, because the next start finishes it as well.
     fn finishSnapshot(arena: Allocator, ws: Workspace, history: linux.fd_t, number: u64) Error!void {
         const temporary = try temporaryName(arena, number);
-        const fd = try sys.openDirAt(history, temporary);
+        const fd = sys.openDirAt(history, temporary) catch |err| return if (err == error.NotFound) {} else err;
         defer sys.close(fd);
         for (ws.build) |path| {
             if (try buildFolderKind(fd, path) != .ordinary) continue;
@@ -897,7 +985,7 @@ pub const Store = struct {
 };
 
 /// The part of a checkpoint that runs while the sandboxes stand still, and what follows.
-const Capture = struct {
+pub const Capture = struct {
     store: *Store,
     arena: Allocator,
     ws: Workspace,
@@ -913,7 +1001,7 @@ const Capture = struct {
     made_checkpoint: bool = false,
     made_child: bool = false,
 
-    fn takeSnapshots(self: *Capture) Error!void {
+    pub fn takeSnapshots(self: *Capture) Error!void {
         var built: std.ArrayList(u64) = .empty;
         for (self.ws.build) |path| switch (try buildFolderKind(self.live, path)) {
             .subvolume => try built.append(self.arena, try buildFolderTree(self.live, path)),
@@ -945,18 +1033,18 @@ const Capture = struct {
     }
 
     /// Name of the snapshot now
-    fn name(self: *const Capture) [:0]const u8 {
+    pub fn name(self: *const Capture) [:0]const u8 {
         return if (self.is_hidden) self.temporary else self.number;
     }
 
     /// Give the checkpoint its real name. The sandboxes run again by now.
-    fn finishCheckpoint(self: *Capture) Error!void {
+    pub fn finishCheckpoint(self: *Capture) Error!void {
         if (!self.is_hidden) return;
         try Store.finishSnapshot(self.arena, self.ws, self.history, self.id.number);
         self.is_hidden = false;
     }
 
-    fn undo(self: *Capture) void {
+    pub fn undo(self: *Capture) void {
         if (self.made_child) btrfs.deleteTreeAt(self.arena, self.ws.views, self.child.?) catch |err|
             logLeftover(self.child.?, err);
         // With its real name it stays, because another view can go back to it by now
@@ -966,7 +1054,7 @@ const Capture = struct {
 };
 
 /// Whether a name was deleted since it was listed.
-fn isGone(folder: linux.fd_t, name: [:0]const u8) Error!bool {
+pub fn isGone(folder: linux.fd_t, name: [:0]const u8) Error!bool {
     _ = sys.stat(folder, name) catch |err| return if (err == error.NotFound) true else err;
     return false;
 }
@@ -1008,7 +1096,7 @@ pub fn numberName(arena: Allocator, number: u64) Error![:0]const u8 {
 }
 
 /// Name of a snapshot that still holds ordinary build folders
-fn temporaryName(arena: Allocator, number: u64) Error![:0]const u8 {
+pub fn temporaryName(arena: Allocator, number: u64) Error![:0]const u8 {
     return std.fmt.allocPrintSentinel(arena, ".new-{d}", .{number}, 0);
 }
 
@@ -1057,6 +1145,19 @@ pub const History = struct {
     pub fn id(self: History, number: u64) CheckpointId {
         return .{ .view = self.view, .number = number };
     }
+
+    /// Number of the checkpoint to go back to when a request did not finish.
+    pub fn wayBack(self: History) Error!?u64 {
+        var buffer: [32]u8 = undefined;
+        const text = try sys.getAttribute(self.checkpoints, writing_attribute, &buffer) orelse return null;
+        if (text.len == 0) return null;
+        return std.fmt.parseInt(u64, text, 10) catch error.CorruptMetadata;
+    }
+
+    pub fn setWayBack(self: History, arena: Allocator, number: ?u64) Error!void {
+        const text = if (number) |value| try numberName(arena, value) else "";
+        try sys.setAttribute(self.checkpoints, writing_attribute, text);
+    }
 };
 
 /// The files of a view and its history. The caller holds the lock of the view.
@@ -1078,7 +1179,19 @@ pub const Live = struct {
     pub fn facts(self: Live, arena: Allocator) Error!ViewFacts {
         return readFacts(ViewFacts, arena, self.folder, view_attribute);
     }
+
+    pub fn setFacts(self: Live, arena: Allocator, new: ViewFacts) Error!void {
+        try sys.setAttribute(self.folder, view_attribute, try toJson(arena, new));
+    }
 };
+
+/// Open a checkpoint that can still have its temporary name.
+pub fn openSnapshot(arena: Allocator, history: linux.fd_t, number: u64) Error!?linux.fd_t {
+    for ([_][:0]const u8{ try numberName(arena, number), try temporaryName(arena, number) }) |name| {
+        return sys.openDirAt(history, name) catch |err| if (err == error.NotFound) continue else return err;
+    }
+    return null;
+}
 
 pub fn openCheckpoint(arena: Allocator, ws: Workspace, id: CheckpointId) Error!linux.fd_t {
     const history = try orUnknown(sys.openDirAt(ws.checkpoints, id.view), error.UnknownCheckpoint);
@@ -1157,7 +1270,7 @@ fn buildFolderTree(view: linux.fd_t, path: [:0]const u8) Error!u64 {
 
 /// Make a build folder a subvolume where that costs nothing: when it is missing or empty.
 /// A tool can delete and recreate it as an ordinary folder at any time.
-fn ensureBuildFolder(view: linux.fd_t, path: [:0]const u8) Error!void {
+pub fn ensureBuildFolder(view: linux.fd_t, path: [:0]const u8) Error!void {
     const holder = try openHolder(view, path) orelse return;
     defer sys.close(holder);
     switch (try buildFolderKind(view, path)) {

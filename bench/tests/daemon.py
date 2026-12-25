@@ -114,9 +114,13 @@ class Daemon:
         view, number = checkpoint.split("@")
         return self.store / "workspaces" / workspace / "checkpoints" / view / number
 
+    def branch(self, name: str, parent: str = "main") -> Path:
+        self.call("branch", **{"from": parent}, view=name)
+        return self.view(name)
+
     def leftovers(self) -> list[Path]:
         """What an unfinished request left behind."""
-        places = (".*", "*/*/.*", "*/checkpoints/*/.*")
+        places = (".*", "*/*/.*", "*/checkpoints/*/.*", "*/views/*/.agentfs*")
         return [path for place in places for path in self.store.glob(f"workspaces/{place}")]
 
 

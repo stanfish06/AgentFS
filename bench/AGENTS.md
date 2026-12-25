@@ -12,6 +12,7 @@ Compares ways to branch and checkpoint a workspace on btrfs, checks the behaviou
 - `bench/tests/test_candidates.py`: the checks and the known limits of each candidate.
 - `bench/tests/test_daemon.py`: the behaviour of the daemon, with `bench/tests/daemon.py` to start it and its sandboxes.
 - `bench/tests/test_changes.py`: the change log and comparisons of branches, with `bench/tests/work.py` to do random work and look at the files, and `bench/tests/lists.py` to check a list of changes against them.
+- `bench/tests/test_rebase.py`: rebases and their conflicts.
 
 ## Rules
 

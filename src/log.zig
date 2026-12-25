@@ -12,7 +12,7 @@ const Allocator = std.mem.Allocator;
 pub const Error = changes.Error;
 
 /// The request that took a checkpoint
-pub const Op = enum { checkpoint, branch, discard };
+pub const Op = enum { checkpoint, branch, discard, rebase, merge };
 
 pub const Counts = struct { added: usize = 0, changed: usize = 0, moved: usize = 0, deleted: usize = 0 };
 
@@ -28,6 +28,8 @@ pub const Header = struct {
     /// Who did it, as the application names them
     by: []const u8,
     note: []const u8,
+    /// The checkpoint that a rebase or merge took in
+    with: ?[]const u8 = null,
     /// Null when the state before is not known
     files: ?Counts = null,
 };

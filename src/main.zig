@@ -21,6 +21,7 @@ const usage =
     \\    diff WORKSPACE VIEW|CHECKPOINT [VIEW|CHECKPOINT]
     \\    checkpoint WORKSPACE VIEW [NOTE] [--by NAME]
     \\    branch WORKSPACE FROM_VIEW NEW_VIEW [--by NAME]
+    \\    rebase WORKSPACE VIEW [NEW_PARENT] [--by NAME]
     \\    conflicts WORKSPACE VIEW
     \\    resolve WORKSPACE VIEW [PATH]
     \\    restore WORKSPACE CHECKPOINT NEW_VIEW
@@ -42,6 +43,7 @@ fn fieldsOf(op: agentfs.server.Op) struct { names: []const []const u8, required:
         .checkpoint => .{ .names = &.{ "workspace", "view", "note" }, .required = 2 },
         .diff => .{ .names = &.{ "workspace", "view", "with" }, .required = 2 },
         .branch => .{ .names = &.{ "workspace", "from", "view" }, .required = 3 },
+        .rebase => .{ .names = &.{ "workspace", "view", "onto" }, .required = 2 },
         .resolve => .{ .names = &.{ "workspace", "view", "path" }, .required = 2 },
         .restore => .{ .names = &.{ "workspace", "checkpoint", "view" }, .required = 3 },
         .forget => .{ .names = &.{ "workspace", "checkpoint" }, .required = 2 },
@@ -123,7 +125,7 @@ fn call(init: std.process.Init, args: Arguments, socket: [:0]const u8) !u8 {
     try args.allow(switch (op) {
         .create => &.{ "socket", "uid", "gid", "build" },
         .log => &.{ "socket", "last" },
-        .checkpoint, .branch => &.{ "socket", "by" },
+        .checkpoint, .branch, .rebase => &.{ "socket", "by" },
         .discard => &.{ "socket", "by", "force" },
         else => &.{"socket"},
     });

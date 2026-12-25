@@ -122,6 +122,7 @@ pub const States = struct {
         defer held.release();
         const live: store.Live = try .open(self.ws, try self.arena.dupeSentinel(u8, name, 0));
         defer live.close();
+        try self.store.mend(self.arena, self.ws, live);
         const history = try self.historyOf(live.history.view);
         const unique = self.store.temporaries.fetchAdd(1, .monotonic);
         const temporary = try std.fmt.allocPrintSentinel(self.arena, ".new-state-{d}", .{unique}, 0);

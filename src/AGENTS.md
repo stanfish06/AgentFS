@@ -1,6 +1,6 @@
 # src
 
-The daemon, its command line client and the system calls below them. Read `docs/architecture.md` (Contracts, Storage, Failure handling) and records D7, D9, D10, D16 and D17 in `docs/design.md`.
+The daemon, its command line client and the system calls below them. Read `docs/architecture.md` (Contracts, Storage, Flows, Failure handling) and records D7, D9, D10 and D16 to D18 in `docs/design.md`.
 
 ## Layout
 
@@ -11,6 +11,7 @@ The daemon, its command line client and the system calls below them. Read `docs/
 - `src/log.zig`: the files of the change log.
 - `src/merge.zig`: what two states become together, decided without writing anything.
 - `src/write.zig`: puts the result of a merge into a view.
+- `src/rebase.zig`: takes the parent's changes into a view, and brings the old files back after a failure or a crash.
 - `src/conflicts.zig`: the files that a rebase could not decide.
 - `src/diff.zig`: finds the checkpoint that two branches both go back to, and what each changed since.
 - `src/freezer.zig`: pauses sandboxes and remembers which.
@@ -27,6 +28,7 @@ The daemon, its command line client and the system calls below them. Read `docs/
 - An operation of several steps undoes the finished ones with `errdefer` (D7).
 - Open a path inside a view with `sys.openBeneath`. Programs in the sandbox control what is there.
 - Between freeze and thaw do only what has to happen while the sandboxes stand still (D10).
+- Before the first change to the files of a view, note the way back with `History.setWayBack`. A request that reads or saves a view calls `Store.mend` first.
 - Wait for a folder to reach the disk with `Store.sync`, one request at a time. Older kernels have a fault when several do it at once.
 - New state goes into an attribute or a folder, never into a second record (D16).
 - A change here needs `make checks-vm`.

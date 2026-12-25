@@ -5,6 +5,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const conflicts = @import("conflicts.zig");
 const diff = @import("diff.zig");
+const rebase = @import("rebase.zig");
 const store = @import("store.zig");
 const sys = @import("sys.zig");
 
@@ -22,6 +23,7 @@ const Request = struct {
     by: []const u8 = "",
     last: ?u32 = null,
     with: ?[]const u8 = null,
+    onto: ?[]const u8 = null,
     path: ?[]const u8 = null,
     cgroup: ?[]const u8 = null,
     build: ?[]const []const u8 = null,
@@ -39,6 +41,7 @@ pub const Op = enum {
     diff,
     checkpoint,
     branch,
+    rebase,
     conflicts,
     resolve,
     restore,
@@ -148,7 +151,7 @@ pub const Server = struct {
             return send(connection, "{\"ok\":false,\"error\":\"InvalidRequest\"}\n");
         try send(connection, try self.respond(arena, request));
         const view = switch (request.op) {
-            .checkpoint => request.view,
+            .checkpoint, .rebase => request.view,
             .branch => request.from,
             else => null,
         } orelse return;
@@ -196,6 +199,7 @@ pub const Server = struct {
                 .note = request.note,
             })),
             .branch => try writeResult(out, try s.branch(arena, workspace, try need(request.from), try need(request.view), request.by)),
+            .rebase => try writeResult(out, try rebase.rebase(s, arena, workspace, try need(request.view), request.onto, request.by)),
             .conflicts => try writeResult(out, try conflicts.read(s, arena, workspace, try need(request.view))),
             .resolve => try writeResult(out, try conflicts.resolve(s, arena, workspace, try need(request.view), request.path)),
             .restore => try writeResult(out, try s.restore(arena, workspace, try need(request.checkpoint), try need(request.view))),

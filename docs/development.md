@@ -57,6 +57,16 @@ agentfs restore demo main@1 old
 sudo cat $PWD/.volume/mnt/store/workspaces/demo/views/old/log
 ```
 
+The container goes on writing in `main`. Save that and take it into the branch:
+
+```bash
+agentfs checkpoint demo main "more lines"
+agentfs rebase demo fix --by $USER
+agentfs log demo fix
+```
+
+When both sides changed a file, the answer lists it under `conflicts` with a folder that holds the three versions. Edit the file in the view until it is right, then run `agentfs resolve demo fix`.
+
 ## Run on your own machine
 
 ```bash
