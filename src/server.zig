@@ -25,6 +25,7 @@ const Request = struct {
     with: ?[]const u8 = null,
     onto: ?[]const u8 = null,
     path: ?[]const u8 = null,
+    strict: bool = false,
     cgroup: ?[]const u8 = null,
     build: ?[]const []const u8 = null,
     uid: ?u32 = null,
@@ -42,6 +43,7 @@ pub const Op = enum {
     checkpoint,
     branch,
     rebase,
+    merge,
     conflicts,
     resolve,
     restore,
@@ -150,14 +152,30 @@ pub const Server = struct {
         const request = std.json.parseFromSliceLeaky(Request, arena, line, .{}) catch
             return send(connection, "{\"ok\":false,\"error\":\"InvalidRequest\"}\n");
         try send(connection, try self.respond(arena, request));
+        if (request.op == .discard) return;
+        // A long list of changes takes seconds, so the answer went first
+        for (try self.savedBy(arena, request)) |view| self.store.catchUp(arena, request.workspace.?, view) catch |err|
+            std.log.warn("log of {s}: {t}", .{ view, err });
+    }
+
+    /// The views that a request takes checkpoints of.
+    fn savedBy(self: *Server, arena: std.mem.Allocator, request: Request) ![]const []const u8 {
+        const workspace = request.workspace orelse return &.{};
         const view = switch (request.op) {
-            .checkpoint, .rebase => request.view,
+            .checkpoint, .rebase, .merge, .discard => request.view,
             .branch => request.from,
             else => null,
-        } orelse return;
-        // A long list of changes takes seconds, so the answer went first
-        self.store.catchUp(arena, request.workspace orelse return, view) catch |err|
-            std.log.warn("log of {s}: {t}", .{ view, err });
+        } orelse return &.{};
+        store.checkName(view) catch return &.{};
+        var views: std.ArrayList([]const u8) = .empty;
+        try views.append(arena, view);
+        if (request.op == .merge) {
+            const ws = self.store.openWorkspace(arena, workspace) catch return views.items;
+            defer ws.close();
+            const parent = self.store.parentOf(arena, ws, try arena.dupeSentinel(u8, view, 0)) catch return views.items;
+            try views.append(arena, parent);
+        }
+        return views.items;
     }
 
     fn respond(self: *Server, arena: std.mem.Allocator, request: Request) ![]const u8 {
@@ -170,9 +188,12 @@ pub const Server = struct {
                 return out.written();
             }
             // Say which folders, so an agent can move their files and delete them
-            const view = if (request.op == .branch) request.from.? else request.view.?;
-            const folders = self.store.strayFolders(arena, request.workspace.?, view) catch &.{};
-            try std.json.Stringify.value(.{ .ok = false, .@"error" = @errorName(err), .folders = folders }, .{}, &out.writer);
+            const Stray = struct { view: ?[]const u8 = null, folders: []const []const u8 = &.{} };
+            const stray: Stray = for (try self.savedBy(arena, request)) |view| {
+                const folders = self.store.strayFolders(arena, request.workspace.?, view) catch continue;
+                if (folders.len > 0) break .{ .view = view, .folders = folders };
+            } else .{};
+            try std.json.Stringify.value(.{ .ok = false, .@"error" = @errorName(err), .view = stray.view, .folders = stray.folders }, .{}, &out.writer);
             try out.writer.writeByte('\n');
         };
         return out.written();
@@ -200,6 +221,11 @@ pub const Server = struct {
             })),
             .branch => try writeResult(out, try s.branch(arena, workspace, try need(request.from), try need(request.view), request.by)),
             .rebase => try writeResult(out, try rebase.rebase(s, arena, workspace, try need(request.view), request.onto, request.by)),
+            .merge => try writeResult(out, try rebase.merge(s, arena, workspace, try need(request.view), .{
+                .by = request.by,
+                .note = request.note,
+                .strict = request.strict,
+            })),
             .conflicts => try writeResult(out, try conflicts.read(s, arena, workspace, try need(request.view))),
             .resolve => try writeResult(out, try conflicts.resolve(s, arena, workspace, try need(request.view), request.path)),
             .restore => try writeResult(out, try s.restore(arena, workspace, try need(request.checkpoint), try need(request.view))),

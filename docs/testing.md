@@ -39,6 +39,7 @@ flowchart LR
 | Change log | After random work, the list of a checkpoint turns the files before into the files after and names nothing else |
 | Compare branches | After random work in branches of branches, both lists of a `diff` turn the common start into each branch, also when views and checkpoints were deleted since |
 | Rebase | After random work in a parent and its branches, a branch holds the files that a model works out from the files alone, and each conflict has its three versions |
+| Agents at once | Six agents that merge into one parent and all edit one file lose no file and no line |
 | Rebase cut off | When the daemon is killed, the power fails or the disk is full, the branch has all its old files or all the new ones, and no sandbox runs on a mix |
 
 ## Environment

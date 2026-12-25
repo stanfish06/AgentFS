@@ -34,6 +34,8 @@ pub const Edit = struct {
     pause: freezer.Pause,
     is_writing: bool = false,
     is_saved: bool = false,
+    /// The first checkpoint stays, whatever happens
+    is_needed: bool = false,
     bin: writing.Bin,
     paused: u64 = 0,
 
@@ -94,13 +96,26 @@ pub const Edit = struct {
         self.paused = self.pause.end();
     }
 
-    /// What is left to do once the sandboxes run again. `step` is what the request changed.
-    /// The next request does what fails here.
-    pub fn finish(self: *Edit, step: []const changes.Change) void {
+    /// The files are right as they are, so the first checkpoint is enough.
+    pub fn saveFacts(self: *Edit, facts: store.ViewFacts) Error!void {
+        self.is_needed = true;
+        try self.live.setFacts(self.arena, facts);
+        try self.store.sync(self.live.folder);
+        self.is_saved = true;
+        self.paused = self.pause.end();
+    }
+
+    /// What is left to do once the sandboxes run again. The next request does what fails here.
+    pub fn finish(self: *Edit) void {
         const history = self.live.history;
         Store.finishHistory(self.arena, self.ws, history) catch |err|
             std.log.err("the last checkpoints of {s}/{s} have no numbers yet: {t}", .{ self.ws.name, history.view, err });
-        // btrfs would report a file that moved and got new content as a new one
+    }
+
+    /// Write down what the request changed. btrfs would report a file that moved and got new
+    /// content as a new one.
+    pub fn writeStep(self: *Edit, step: []const changes.Change) void {
+        const history = self.live.history;
         self.store.writeEntry(self.arena, self.ws, history, self.after.id.number, step) catch |err|
             std.log.err("cannot write the list of {s}@{d}: {t}", .{ history.view, self.after.id.number, err });
     }
@@ -115,9 +130,14 @@ pub const Edit = struct {
             self.pause.leave();
             return error.HalfWritten;
         };
-        _ = self.pause.end();
-        self.before.undo();
+        self.cancel();
         return err;
+    }
+
+    /// Let the sandboxes go on. Nothing was written.
+    pub fn cancel(self: *Edit) void {
+        _ = self.pause.end();
+        if (self.is_needed) self.finish() else self.before.undo();
     }
 };
 
@@ -160,9 +180,7 @@ pub fn recover(s: *Store, arena: Allocator, ws: store.Workspace, view: [:0]const
     defer sys.close(saved);
     var bin: writing.Bin = .{ .arena = arena, .folder = ws.views, .name = try std.fmt.allocPrint(arena, ".old-{s}", .{try live.history.id(number).print(arena)}) };
     defer bin.empty();
+    // The first checkpoint stays. A parent that was written before can name it in its log.
     try goBack(arena, s.locks.gpa, ws, live, saved, &bin);
-    // The history is as before, too
-    const hidden = try store.temporaryName(arena, number);
-    btrfs.deleteSubvolumeAt(history, hidden) catch |err| if (err != error.NotFound) store.logLeftover(hidden, err);
     std.log.info("{s}/{s} is back at checkpoint {d}", .{ ws.name, view, number });
 }

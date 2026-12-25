@@ -22,6 +22,7 @@ const usage =
     \\    checkpoint WORKSPACE VIEW [NOTE] [--by NAME]
     \\    branch WORKSPACE FROM_VIEW NEW_VIEW [--by NAME]
     \\    rebase WORKSPACE VIEW [NEW_PARENT] [--by NAME]
+    \\    merge WORKSPACE VIEW [NOTE] [--by NAME] [--strict yes]
     \\    conflicts WORKSPACE VIEW
     \\    resolve WORKSPACE VIEW [PATH]
     \\    restore WORKSPACE CHECKPOINT NEW_VIEW
@@ -40,7 +41,7 @@ fn fieldsOf(op: agentfs.server.Op) struct { names: []const []const u8, required:
         .workspaces => .{ .names = &.{}, .required = 0 },
         .create, .views => .{ .names = &.{"workspace"}, .required = 1 },
         .checkpoints, .log, .conflicts, .discard => .{ .names = &.{ "workspace", "view" }, .required = 2 },
-        .checkpoint => .{ .names = &.{ "workspace", "view", "note" }, .required = 2 },
+        .checkpoint, .merge => .{ .names = &.{ "workspace", "view", "note" }, .required = 2 },
         .diff => .{ .names = &.{ "workspace", "view", "with" }, .required = 2 },
         .branch => .{ .names = &.{ "workspace", "from", "view" }, .required = 3 },
         .rebase => .{ .names = &.{ "workspace", "view", "onto" }, .required = 2 },
@@ -127,6 +128,7 @@ fn call(init: std.process.Init, args: Arguments, socket: [:0]const u8) !u8 {
         .log => &.{ "socket", "last" },
         .checkpoint, .branch, .rebase => &.{ "socket", "by" },
         .discard => &.{ "socket", "by", "force" },
+        .merge => &.{ "socket", "by", "strict" },
         else => &.{"socket"},
     });
     const values = args.positional[1..];
@@ -151,11 +153,11 @@ fn call(init: std.process.Init, args: Arguments, socket: [:0]const u8) !u8 {
         try json.objectField(name);
         try json.write(number);
     };
-    if (args.get("force")) |answer| {
+    for ([_][]const u8{ "force", "strict" }) |name| if (args.get(name)) |answer| {
         if (!std.mem.eql(u8, answer, "yes")) return error.Usage;
-        try json.objectField("force");
+        try json.objectField(name);
         try json.write(true);
-    }
+    };
     if (args.get("build") != null) {
         try json.objectField("build");
         try json.beginArray();

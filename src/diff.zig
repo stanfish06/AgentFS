@@ -240,7 +240,7 @@ pub const States = struct {
     }
 
     /// The checkpoint that a state goes on from, or is.
-    fn newestOf(self: *States, state: State) Error!?CheckpointId {
+    pub fn newestOf(self: *States, state: State) Error!?CheckpointId {
         if (!state.unsaved) return state.id();
         return store.stateBefore(self.arena, try self.historyOf(state.view), state.number + 1, state.files.?);
     }

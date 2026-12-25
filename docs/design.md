@@ -207,7 +207,7 @@ Decided. Replaces writing merged files straight into the parent. An earlier vers
 
 Context: The parent's agent may be working. A merge that fails halfway would leave it with a mix.
 
-Decision: The parent's state is merged into the child, where it can be built and tested. Then the daemon pauses the parent, takes a checkpoint, writes the changed paths and resumes it. If the parent has changed one of the same files since, the branch has to take that in first (D18).
+Decision: The parent's state is merged into the child, where it can be built and tested. Then the daemon pauses the parent, takes a checkpoint, writes the changed paths and resumes it. If the parent has changed one of the same files since, the child has to take that in first (D18).
 
 Alternatives:
 
@@ -360,7 +360,8 @@ Decision: A branch has one parent and one base, the parent's checkpoint it last 
 - `rebase` compares each file in three states: the base, the branch and the parent's newest checkpoint. It writes what the parent changed into the branch and moves the base. When it names another branch, that one becomes the parent.
 - The place, the content and the attributes of a file count separately, so one side can rename a file and the other edit it. A deleted folder stays when the other side put something into it. Two folders that get the same name become one, unless the branch has both.
 - `merge` writes only what the branch changed into the parent. It pauses the parent and takes a checkpoint of it first. Each parent takes one merge at a time.
-- `merge` asks for another rebase only when the parent has changed one of the same files since the last one.
+- The branch then gets what else the parent changed, so both hold the same files, and the parent's new checkpoint becomes the base.
+- `merge` asks for a rebase first only when a file would come out that neither side has. That takes a change of the same file on both sides, or a folder that one side deleted and the other still uses.
 - A file that both sides changed goes to its merge step (D13). Without a result the branch keeps its own version, and the three versions lie in a folder for the agent or person of D4. `merge` refuses until every such file has an answer. An answer holds for the three versions it was made from, so changes to other files do not undo it.
 
 Alternatives:
@@ -373,7 +374,8 @@ Evidence: `test_random_rebases` lets agents work in a parent and its branches, r
 
 Consequences:
 
-- The parent can hold a combination of files that nobody built. An option of `merge` asks for an unchanged parent instead.
+- The parent can hold a combination of files that nobody built. With `strict`, a merge only goes into a parent without changes that the branch does not have.
+- When a crash or a full disk stops a merge between the two, the parent has the changes and the branch keeps its old base. The next rebase finds the same changes on both sides, which is no conflict.
 - Merged files get the time of the merge. With their older times, `make` and `cargo` kept the old build output without a message.
 - The checkpoints of a branch stay as they are when it is rebased. A rebase takes one before and one after it, and the first is the way back.
 - A folder in conflict has no copies of its versions. They are in the checkpoints.

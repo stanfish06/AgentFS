@@ -2,7 +2,7 @@
 
 AgentFS gives each AI agent its own copy of a shared workspace, which it can branch, checkpoint, restore and merge back. The copies are btrfs snapshots, so unchanged files take no extra disk space.
 
-It is at an early stage. The daemon can create workspaces, branch, checkpoint and restore them. Merging is not built yet, and there is no release to install.
+It is at an early stage. The daemon can create workspaces, branch, checkpoint, restore and merge them. It does not merge inside a file yet: when two copies changed the same one, somebody has to decide. There is no release to install.
 
 ---
 
@@ -13,8 +13,8 @@ flowchart LR
     workspace["shared workspace"] -->|"snapshot"| a["agent A's copy"]
     workspace -->|"snapshot"| b["agent B's copy"]
     a -->|"snapshot"| c["checkpoint to go back to"]
-    a -.->|"merge, planned"| workspace
-    b -.->|"merge, planned"| workspace
+    a -->|"merge"| workspace
+    b -->|"merge"| workspace
 ```
 
 A checkpoint of a web app with 17,000 files took 2 ms. Copying the folder file by file took 670 ms, even with shared disk blocks (Linux 6.18 VM, 8 CPUs).

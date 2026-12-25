@@ -54,6 +54,8 @@ pub const Error = freezer.Error || changes.Error || error{
     InvalidParent,
     /// The last rebase left files that somebody has to decide on first
     OpenConflicts,
+    /// The parent has changes that the view has to take in before it can be merged
+    RebaseFirst,
     UnknownConflict,
     /// A request could neither finish writing into the view nor go back, because the disk is
     /// full. Its sandboxes stand still, and the next request for the view tries again.
@@ -148,6 +150,10 @@ pub fn checkName(name: []const u8) Error!void {
         'a'...'z', 'A'...'Z', '0'...'9', '.', '_', '-' => {},
         else => return error.InvalidName,
     };
+}
+
+pub fn checkTexts(note: []const u8, by: []const u8) Error!void {
+    if (note.len > max_note or by.len > max_by) return error.NoteTooLong;
 }
 
 fn checkBuildPaths(paths: []const []const u8) Error!void {
@@ -644,6 +650,14 @@ pub const Store = struct {
         return false;
     }
 
+    /// Name of the view that a view was made from, or was rebased on.
+    pub fn parentOf(_: *const Store, arena: Allocator, ws: Workspace, view: [:0]const u8) Error![:0]const u8 {
+        const live: Live = try .open(ws, view);
+        defer live.close();
+        const base = (try live.facts(arena)).base orelse return error.NoParent;
+        return (try CheckpointId.parse(arena, base)).view;
+    }
+
     /// Make the missing lists of a view: all of them, or the newest ones up to the first
     /// checkpoint that has one. The newest itself can have one that a rebase wrote.
     fn fillLog(self: *Store, arena: Allocator, ws: Workspace, view: [:0]const u8, which: enum { newest, all }) Error!void {
@@ -817,7 +831,7 @@ pub const Store = struct {
 
     /// What a checkpoint needs before the snapshot, while the sandboxes still run.
     pub fn prepare(self: *Store, arena: Allocator, ws: Workspace, live: Live, about: About, child: ?[:0]const u8) Error!Capture {
-        if (about.note.len > max_note or about.by.len > max_by) return error.NoteTooLong;
+        try checkTexts(about.note, about.by);
         // The owner of a subvolume can make it read-only
         if (try btrfs.getAccess(live.folder) == .read_only) try btrfs.setAccessOf(live.folder, .writable);
         for (ws.build) |path| try ensureBuildFolder(live.folder, path);

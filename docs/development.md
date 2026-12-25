@@ -67,6 +67,14 @@ agentfs log demo fix
 
 When both sides changed a file, the answer lists it under `conflicts` with a folder that holds the three versions. Edit the file in the view until it is right, then run `agentfs resolve demo fix`.
 
+Change something in the branch and merge it. The container sees the new file:
+
+```bash
+echo done | sudo tee $PWD/.volume/mnt/store/workspaces/demo/views/fix/result
+agentfs merge demo fix "add the result" --by $USER
+docker exec box cat /work/result
+```
+
 ## Run on your own machine
 
 ```bash

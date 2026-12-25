@@ -31,6 +31,7 @@ class Refused(Exception):
 
     def __init__(self, answer: dict[str, Any]) -> None:
         super().__init__(answer["error"])
+        self.view: str | None = answer.get("view")
         self.folders: list[str] = answer.get("folders", [])
 
 

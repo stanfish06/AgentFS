@@ -36,6 +36,10 @@ def look(folder: Path) -> Tree:
     }
 
 
+def without_inodes(tree: Tree) -> dict[str, tuple[object, ...]]:
+    return {path: file[1:] for path, file in tree.items()}
+
+
 def look_at(path: Path) -> File:
     info = path.lstat()
     if stat.S_ISLNK(info.st_mode):

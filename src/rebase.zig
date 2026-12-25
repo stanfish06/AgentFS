@@ -1,7 +1,8 @@
-//! Takes the changes of the parent into a view (D11, D18).
+//! Takes the changes of the parent into a view, and those of the view into its parent (D11,
+//! D18).
 //!
 //! The two are compared through the checkpoint that both go back to. `Edit` writes what comes
-//! out into the view.
+//! out into the files.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -22,6 +23,8 @@ const Live = store.Live;
 const Merge = merging.Merge;
 const States = diff.States;
 const Store = store.Store;
+
+// --- from the parent into the view ---
 
 pub const Rebased = struct {
     /// Checkpoint of the parent that the view goes back to now
@@ -96,7 +99,8 @@ fn takeIn(s: *Store, arena: Allocator, ws: store.Workspace, live: Live, states: 
     var edit: Edit = try .begin(s, arena, ws, live, .{ .by = by, .note = note });
     defer edit.close();
     job.run(&edit) catch |err| return edit.giveUp(err);
-    edit.finish(job.step);
+    edit.finish();
+    edit.writeStep(job.step);
     return .{
         .base = job.with,
         .checkpoint = try live.history.id(edit.after.id.number).print(arena),
@@ -125,26 +129,197 @@ const Rebase = struct {
         const gpa = edit.store.locks.gpa;
         self.own.files = edit.files;
         try self.own_changes.then(&try self.states.unsavedChanges(self.own));
-        var merge: Merge = try .init(arena, gpa, &self.own_changes, &self.their_changes, .{
+        var together: Merge = try .init(arena, gpa, &self.own_changes, &self.their_changes, .{
             .base = self.files,
             .own = edit.files,
             .their = self.their.files,
         });
-        self.step = try merge.changesFrom(.own);
+        self.step = try together.changesFrom(.own);
 
         const number = edit.after.id.number;
-        try conflicts.keep(arena, edit.ws, edit.live, number, &merge);
-        const own = try merge.changesFrom(.their);
-        try log.write(arena, edit.live.history.log, .own, number, .{
-            .header = .{ .from = self.with, .created_ms = sys.wallClock(), .op = .rebase, .by = self.by, .note = "", .files = log.count(own) },
-            .changes = own,
-        });
-        // Nothing can make this list again
-        try log.keep(edit.live.history.log, .own, number);
-
-        try edit.write(&merge, .own);
-        var facts = try edit.live.facts(arena);
-        facts.base, facts.start = .{ self.with, number };
+        try conflicts.keep(arena, edit.ws, edit.live, number, &together);
+        const facts = try startFrom(edit, number, self.with, try together.changesFrom(.their), self.by);
+        try edit.write(&together, .own);
         try edit.save(facts, .{ .op = .rebase, .by = self.by, .with = self.with });
+    }
+};
+
+/// The facts of a view that goes back to `base` from its checkpoint `number` on, and differs
+/// from it by `own` there.
+fn startFrom(edit: *Edit, number: u64, base: []const u8, own: []const changes.Change, by: []const u8) Error!store.ViewFacts {
+    const folder = edit.live.history.log;
+    try log.write(edit.arena, folder, .own, number, .{
+        .header = .{ .from = base, .created_ms = sys.wallClock(), .op = .rebase, .by = by, .note = "", .files = log.count(own) },
+        .changes = own,
+    });
+    // Nothing can make this list again
+    try log.keep(folder, .own, number);
+    var facts = try edit.live.facts(edit.arena);
+    facts.base, facts.start = .{ base, number };
+    return facts;
+}
+
+// --- from the view into the parent ---
+
+pub const Merged = struct {
+    /// The parent with the view's changes. Null when there were none.
+    checkpoint: ?[]const u8 = null,
+    /// What changed in the parent
+    files: log.Counts = .{},
+    /// What changed in the view, because the parent had other changes. Null when these could
+    /// not be written. The next rebase brings them.
+    taken_in: ?log.Counts = .{},
+    /// Time the sandboxes of the parent stood still
+    paused_us: u64 = 0,
+};
+
+pub const Wishes = struct {
+    by: []const u8 = "",
+    note: []const u8 = "",
+    /// Refuse when the parent has any change that the view does not have
+    strict: bool = false,
+};
+
+/// Write the changes of a view into its parent. Both hold the same files after that, and the
+/// view goes on from the parent's new checkpoint.
+pub fn merge(s: *Store, arena: Allocator, workspace: []const u8, view: []const u8, wishes: Wishes) Error!Merged {
+    try store.checkName(view);
+    try store.checkTexts(wishes.note, wishes.by);
+    const ws = try s.openWorkspace(arena, workspace);
+    defer ws.close();
+    const name = try arena.dupeSentinel(u8, view, 0);
+    while (true) {
+        const parent = try s.parentOf(arena, ws, name);
+        var held = try s.locks.acquire(arena, workspace, name, parent);
+        defer held.release();
+        const own: Live = try .open(ws, name);
+        defer own.close();
+        try s.mend(arena, ws, own);
+        // Until now, another request could give the view a new parent
+        if (std.mem.eql(u8, parent, try s.parentOf(arena, ws, name))) return mergeInto(s, arena, ws, own, parent, wishes);
+    }
+}
+
+fn mergeInto(s: *Store, arena: Allocator, ws: store.Workspace, own: Live, parent: [:0]const u8, wishes: Wishes) Error!Merged {
+    // Nobody deletes a checkpoint from here on
+    var reading = try s.locks.share(arena, ws.name, store.saved_lock);
+    defer reading.release();
+    var states: States = .{ .store = s, .arena = arena, .ws = ws };
+    defer states.close();
+    const facts = try own.facts(arena);
+    if (try conflicts.count(arena, ws, own.history.view, facts.start) > 0) return error.OpenConflicts;
+    // A rebase takes in the last state of a parent that is gone, and finds the one above it
+    if (!try states.isLive((try states.parse(facts.base)).?)) return error.RebaseFirst;
+    const their: Live = try .open(ws, parent);
+    defer their.close();
+    try s.mend(arena, ws, their);
+
+    var job: Merging = .{
+        .states = &states,
+        .own = try states.unsavedState(own, try store.lastNumber(own.history.checkpoints)),
+        .their = try states.unsavedState(their, try store.lastNumber(their.history.checkpoints)),
+        .parent = their,
+        .wishes = wishes,
+    };
+    const start = try states.commonStart(job.own, job.their);
+    job.files = try states.open(start.at);
+    job.own_changes = try states.changesSince(start.at, start.own_way);
+    job.their_changes = try states.changesSince(start.at, start.their_way);
+    const newest = try states.open((try states.newestOf(job.their)).?);
+    // Leave out what was written again as it was. It takes long, so it comes before the pause.
+    if (job.files) |old| if (newest) |new| try job.their_changes.settle(s.locks.gpa, old, new);
+    const note = try std.fmt.allocPrint(arena, "before the merge into {s}", .{parent});
+    var child: Edit = try .begin(s, arena, ws, own, .{ .by = wishes.by, .note = note });
+    defer child.close();
+    return job.run(&child) catch |err| return child.giveUp(err);
+}
+
+/// The part of a merge that runs while the sandboxes of the view stand still. Those of the
+/// parent join them for as short as possible.
+const Merging = struct {
+    states: *States,
+    /// The common start, if it still exists
+    files: ?linux.fd_t = null,
+    own: diff.State,
+    own_changes: changes.Delta = undefined,
+    their: diff.State,
+    their_changes: changes.Delta = undefined,
+    parent: Live,
+    wishes: Wishes,
+    together: Merge = undefined,
+    /// What it changes in the parent, and in the view
+    step: []const changes.Change = &.{},
+    taken_in: []const changes.Change = &.{},
+
+    fn run(self: *Merging, child: *Edit) Error!Merged {
+        const arena = child.arena;
+        const s = child.store;
+        self.own.files = child.files;
+        try self.own_changes.then(&try self.states.unsavedChanges(self.own));
+        // Or files that were written again as they were would be new ones in the parent
+        if (self.files) |old| try self.own_changes.settle(s.locks.gpa, old, child.files);
+
+        const note = try std.fmt.allocPrint(arena, "before the merge of {s}", .{child.live.history.view});
+        var parent: Edit = try .begin(s, arena, child.ws, self.parent, .{ .by = self.wishes.by, .note = note });
+        defer parent.close();
+        const saved = self.writeParent(&parent, child) catch |err| return parent.giveUp(err);
+        const new = saved orelse {
+            parent.cancel();
+            child.cancel();
+            return .{};
+        };
+        // Whatever happens to the view now, the parent has its changes
+        var merged: Merged = .{ .checkpoint = new, .files = log.count(self.step), .taken_in = log.count(self.taken_in), .paused_us = parent.paused / std.time.ns_per_us };
+        self.writeView(child, new) catch |err| {
+            std.log.err("{s}/{s} was merged but did not get the changes of {s}: {t}", .{ child.ws.name, child.live.history.view, new, child.giveUp(err) });
+            merged.taken_in = null;
+        };
+        parent.finish();
+        parent.writeStep(self.step);
+        return merged;
+    }
+
+    /// Returns the new checkpoint of the parent, or null when the view has nothing for it.
+    fn writeParent(self: *Merging, parent: *Edit, child: *Edit) Error!?[]const u8 {
+        const arena = parent.arena;
+        self.their.files = parent.files;
+        const unsaved = try self.states.unsavedChanges(self.their);
+        try self.their_changes.then(&unsaved);
+        self.together = try .init(arena, parent.store.locks.gpa, &self.own_changes, &self.their_changes, .{
+            .base = self.files,
+            .own = child.files,
+            .their = parent.files,
+        });
+        self.step = try self.together.changesFrom(.their);
+        self.taken_in = try self.together.changesFrom(.own);
+        if (self.step.len == 0) return null;
+        if (self.together.isMixed() or (self.wishes.strict and self.taken_in.len > 0)) {
+            // A rebase only takes in what is saved
+            parent.is_needed = unsaved.nodes.items.len > 0;
+            return error.RebaseFirst;
+        }
+        const new = try parent.live.history.id(parent.after.id.number).print(arena);
+        try parent.write(&self.together, .their);
+        try parent.save(try parent.live.facts(arena), .{
+            .op = .merge,
+            .by = self.wishes.by,
+            .note = self.wishes.note,
+            .with = try child.before.id.print(arena),
+        });
+        child.is_needed = true;
+        return new;
+    }
+
+    /// Bring the view to the parent's new checkpoint.
+    fn writeView(self: *Merging, child: *Edit, base: []const u8) Error!void {
+        if (self.taken_in.len == 0) {
+            try child.saveFacts(try startFrom(child, child.before.id.number, base, &.{}, self.wishes.by));
+            return child.finish();
+        }
+        const facts = try startFrom(child, child.after.id.number, base, &.{}, self.wishes.by);
+        try child.write(&self.together, .own);
+        try child.save(facts, .{ .op = .rebase, .by = self.wishes.by, .with = base });
+        child.finish();
+        child.writeStep(self.taken_in);
     }
 };
