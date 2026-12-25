@@ -134,6 +134,7 @@ pub const Writer = struct {
         const gpa = self.merge.gpa;
         try sys.copy(gpa, content.folder, content.name, self.stage_folder, name);
         try sys.copyAttributes(gpa, attributes.folder, attributes.name, self.stage_folder, name);
+        if (item.part == .state) if (try self.merge.oldestTime(item)) |time| try sys.setTime(self.stage_folder, name, time);
         if (is_new) item.now = .{ .folder = &self.stage, .name = name } else item.fresh = name;
     }
 

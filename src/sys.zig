@@ -104,6 +104,8 @@ pub const Stat = struct {
     links: u32,
     /// Number of a device file, as `mknodat` takes it
     device: u32,
+    /// When the content last changed
+    time: linux.timespec,
     is_dir: bool,
 };
 
@@ -119,6 +121,7 @@ pub fn stat(parent: linux.fd_t, name: [:0]const u8) Error!Stat {
         .GID = true,
         .SIZE = true,
         .NLINK = true,
+        .MTIME = true,
     };
     _ = try check(linux.statx(parent, name, flags, mask, &out));
     return .{
@@ -130,6 +133,7 @@ pub fn stat(parent: linux.fd_t, name: [:0]const u8) Error!Stat {
         .links = out.nlink,
         // new_encode_dev() of the kernel
         .device = (out.rdev_minor & 0xff) | (out.rdev_major << 8) | ((out.rdev_minor & ~@as(u32, 0xff)) << 12),
+        .time = .{ .sec = out.mtime.sec, .nsec = out.mtime.nsec },
         .is_dir = out.mode & linux.S.IFMT == linux.S.IFDIR,
     };
 }
@@ -329,6 +333,10 @@ pub fn copyAttributes(gpa: std.mem.Allocator, folder_a: linux.fd_t, a: [:0]const
 /// Set the time of the last change to now.
 pub fn touch(folder: linux.fd_t, name: [:0]const u8) Error!void {
     _ = try check(linux.utimensat(folder, name, null, linux.AT.SYMLINK_NOFOLLOW));
+}
+
+pub fn setTime(folder: linux.fd_t, name: [:0]const u8, time: linux.timespec) Error!void {
+    _ = try check(linux.utimensat(folder, name, &.{ time, time }, linux.AT.SYMLINK_NOFOLLOW));
 }
 
 /// Move a file or folder to a name that nothing has.

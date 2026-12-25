@@ -673,6 +673,20 @@ pub const Merge = struct {
         return self.open(item, item.attributes.state());
     }
 
+    /// When the first of the three versions was written. git compares the time of its index
+    /// with those of the files, by the second, and looks into every file that is not older.
+    /// With a later time, it would miss changes from the second when a file was added.
+    pub fn oldestTime(self: *Merge, item: *Item) Error!?linux.timespec {
+        var oldest: ?linux.timespec = null;
+        for ([_]State{ .base, .own, .their }) |state| {
+            const opened = try self.open(item, state) orelse continue;
+            defer opened.close();
+            const time = (try sys.stat(opened.folder, opened.name)).time;
+            if (oldest == null or time.sec < oldest.?.sec or (time.sec == oldest.?.sec and time.nsec < oldest.?.nsec)) oldest = time;
+        }
+        return oldest;
+    }
+
     /// Whether one side did something to a file that the other side deleted.
     fn isNeeded(self: *Merge, item: *Item, comptime side: Side, changed: Parts) Error!bool {
         if (item.isMovedBy(side)) return true;

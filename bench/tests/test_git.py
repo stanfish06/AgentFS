@@ -5,6 +5,7 @@ import shutil
 import stat
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -96,6 +97,22 @@ def link(view: Path, target: str) -> None:
     (view / "link").unlink(missing_ok=True)
     (view / "link").symlink_to(target)
     os.chown(view / "link", AGENT, AGENT, follow_symlinks=False)
+
+
+def test_change_in_the_second_of_an_add(daemon: Daemon) -> None:
+    """Git compares times by the second. It looks into a file that is not older than the index."""
+    child, main = start(daemon), daemon.view()
+    begin = 0.0
+    while int(begin) != int(time.time()):
+        begin = time.time()
+        (child / "a").write_text(lines(l3="one"))
+        git(child, "add", "a")
+        (child / "a").write_text(lines(l3="two"))
+    commit(main, "their", {"b": lines(l3="main")})
+    assert git(child, "status", "--porcelain") == "MM a"
+    time.sleep(1.1)
+    assert rebase(daemon)["merged"] == [".git"]
+    assert git(child, "status", "--porcelain") == "MM a"
 
 
 def test_locks(daemon: Daemon) -> None:
