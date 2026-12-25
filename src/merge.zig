@@ -73,7 +73,8 @@ pub const Item = struct {
     names: Names = .empty,
     /// New in `their` and left out of the result
     left_out: bool = false,
-    /// Both sides made this folder or file, and the other item stands for it
+    /// The other item stands for this one in the result: both sides made a file of this name,
+    /// or two folders became one. `own` does not have this one.
     same_as: ?*Item = null,
     /// Name of the file with its new content, until that takes its place
     fresh: ?[:0]const u8 = null,
@@ -95,6 +96,21 @@ pub const Item = struct {
 
     fn isMovedBy(self: *const Item, side: Side) bool {
         return !self.placeIn(side.state()).?.eql(self.base.?);
+    }
+
+    /// Whether the result has it where one side has it.
+    pub fn isWhere(self: *const Item, side: Side) bool {
+        const before = self.placeIn(side.state()) orelse return false;
+        const after = self.result orelse return false;
+        return before.folder.inFiles(side) == after.folder.real() and std.mem.eql(u8, before.name, after.name);
+    }
+
+    /// The item that stands for this one in the files of `side`. When `side` has two folders
+    /// that became one, each stands for itself.
+    fn inFiles(self: *Item, side: Side) *Item {
+        const other = self.real();
+        const one, const two = .{ self.placeIn(side.state()), other.placeIn(side.state()) };
+        return if (one != null and two != null and one.?.eql(two.?)) other else self;
     }
 
     /// Whether the result has another content or other attributes than one side. The parts
@@ -123,6 +139,8 @@ pub const Merge = struct {
     walks: usize = 0,
     /// The result needs a folder that one side deleted
     revived: bool = false,
+    /// Two folders of `their` are one in the result
+    joined: bool = false,
 
     pub fn init(arena: Allocator, gpa: Allocator, own: *const changes.Delta, their: *const changes.Delta, files: Files) Error!Merge {
         const root = try arena.create(Item);
@@ -136,6 +154,10 @@ pub const Merge = struct {
         while (true) {
             while (self.waiting.pop()) |item| try self.put(item);
             if (!try self.breakCircle()) break;
+        }
+        for (self.items.items) |item| {
+            // Both moved it into folders that are one now
+            if (item.clash.contains(.moved) and item.own.?.eql(item.their.?)) item.clash.remove(.moved);
         }
         return self;
     }
@@ -293,26 +315,36 @@ pub const Merge = struct {
         }
         const other = entry.value_ptr.*;
         if (other == item) return;
-        const holder, const late = if (isOwnPlace(item)) .{ item, other } else .{ other, item };
+        const are_folders = item.kind == .folder and other.kind == .folder;
+        const is_first = isOwnPlace(item) or (are_folders and item.own != null and other.own == null);
+        const holder, const late = if (is_first) .{ item, other } else .{ other, item };
         entry.value_ptr.* = holder;
-        if (holder.base == null and late.base == null and holder.kind == late.kind) {
-            try self.unite(holder, late);
-        } else {
-            try self.refuse(late, .name_taken);
-        }
+        const are_same = if (are_folders)
+            // Of a folder that `own` has, too, the merge does not know everything that is in it
+            late.own == null
+        else
+            holder.kind == late.kind and holder.base == null and late.base == null and holder.their == null;
+        if (are_same) try self.unite(holder, late) else try self.refuse(late, .name_taken);
     }
 
     fn isOwnPlace(item: *const Item) bool {
         return if (item.own) |own| own.eql(item.result.?) else false;
     }
 
-    /// Both sides made a file or folder of this name.
+    /// Both sides made a file of this name, or two folders have it. What is in the one goes
+    /// into the other, as if folders were only parts of a path.
     fn unite(self: *Merge, item: *Item, late: *Item) Error!void {
         late.same_as = item;
         late.result = null;
-        item.their = late.their;
-        item.own_changed, item.their_changed = .{ .{ .content = true, .attributes = true }, .{ .content = true, .attributes = true } };
-        try self.decideParts(item);
+        late.clash.remove(.deleted_by_own);
+        if (item.their == null) {
+            item.their = late.their;
+            item.clash.remove(.deleted_by_their);
+            item.own_changed, item.their_changed = .{ .{ .content = true, .attributes = true }, .{ .content = true, .attributes = true } };
+            try self.decideParts(item);
+        } else {
+            self.joined = true;
+        }
         try self.releaseNames(late);
     }
 
@@ -369,6 +401,7 @@ pub const Merge = struct {
     /// Make the state of one side the result, whatever the other one did.
     pub fn takeAll(self: *Merge, side: Side) void {
         for (self.items.items) |item| {
+            if (item.inFiles(side) == item) item.same_as = null;
             item.result = item.placeIn(side.state());
             item.content, item.attributes = .{ side, side };
         }
@@ -378,12 +411,12 @@ pub const Merge = struct {
     pub fn changesFrom(self: *const Merge, side: Side) Error![]const changes.Change {
         var found: std.ArrayList(changes.Change) = .empty;
         for (self.items.items) |item| {
-            if (item.same_as != null) continue;
+            if (item.inFiles(side) != item) continue;
             const before = item.placeIn(side.state());
             const parts = item.differsFrom(side);
             var change: changes.Change = .{ .path = undefined, .change = .changed, .kind = item.kind };
             if (before != null and item.result != null) {
-                if (!before.?.eql(item.result.?)) change.change = .moved;
+                if (!item.isWhere(side)) change.change = .moved;
             } else if (item != self.root) {
                 if (before == null and item.result == null) continue;
                 change.change = if (before == null) .added else .deleted;
@@ -409,11 +442,11 @@ pub const Merge = struct {
         var length: usize = 0;
         var place = item.placeIn(state);
         if (place == null) return ".";
-        while (place) |here| : (place = here.folder.real().placeIn(state)) length += here.name.len + 1;
+        while (place) |here| : (place = folderOf(here, state).placeIn(state)) length += here.name.len + 1;
         const path = try self.arena.allocSentinel(u8, length - 1, 0);
         var end = path.len;
         place = item.placeIn(state);
-        while (place) |here| : (place = here.folder.real().placeIn(state)) {
+        while (place) |here| : (place = folderOf(here, state).placeIn(state)) {
             end -= here.name.len;
             @memcpy(path[end..][0..here.name.len], here.name);
             if (end == 0) break;
@@ -421,6 +454,13 @@ pub const Merge = struct {
             path[end] = '/';
         }
         return path;
+    }
+
+    fn folderOf(place: Place, state: State) *Item {
+        return switch (state) {
+            .base, .own, .their => place.folder,
+            .result, .now => place.folder.real(),
+        };
     }
 
     /// The files on which the sides do not agree, by path.
@@ -489,10 +529,18 @@ fn expectMerge(own: []const Change, their: []const Change, result: []const [2][]
     // From the base to the result, the way over each side has to lead to the same paths
     try ours.then(&try .parse(arena, try merge.changesFrom(.own)));
     try theirs.then(&try .parse(arena, try merge.changesFrom(.their)));
-    var over: [2]std.ArrayList([2][]const u8) = @splat(.empty);
-    for ([_]changes.Delta{ ours, theirs }, &over) |delta, *paths| for (try delta.list()) |change| {
-        if (change.change != .changed) try paths.append(arena, .{ change.was orelse @tagName(change.change), change.path });
-    };
+    var over: [2]std.ArrayList([]const u8) = @splat(.empty);
+    for ([_]changes.Delta{ ours, theirs }, &over) |delta, *paths| {
+        for (try delta.list()) |change| {
+            if (change.change == .moved or change.change == .deleted) try paths.append(arena, try std.mem.concat(arena, u8, &.{ "-", change.was orelse change.path }));
+            if (change.change == .moved or change.change == .added) try paths.append(arena, try std.mem.concat(arena, u8, &.{ "+", change.path }));
+        }
+        std.mem.sort([]const u8, paths.items, {}, struct {
+            fn before(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.before);
+    }
     try std.testing.expectEqualDeep(over[0].items, over[1].items);
     merge.takeAll(.their);
     try std.testing.expectEqual(0, (try merge.changesFrom(.their)).len);
@@ -538,6 +586,33 @@ test "both sides make the same folder" {
         // Their attributes cannot be compared here
         .{ .clash = &.{.{ .reasons = &.{.attributes}, .kind = .folder, .base = null, .own = "docs", .their = "docs" }} },
     );
+}
+
+test "a folder goes into the one that has its name" {
+    const renamed: []const Change = &.{.{ .path = "lib", .change = .moved, .was = "utils", .kind = .folder }};
+    const made: []const Change = &.{ .{ .path = "lib", .change = .added, .kind = .folder }, .{ .path = "lib/new", .change = .added }, .{ .path = "lib/b", .change = .moved, .was = "b" } };
+    try expectMerge(renamed, made, &.{ .{ "utils", "lib" }, .{ "lib/new", "lib/new" }, .{ "b", "lib/b" } }, .{});
+    // One side renames the folder and the other makes a new one instead. As above, the
+    // attributes cannot be compared here.
+    const instead: []const Change = &.{ .{ .path = "lib", .change = .added, .kind = .folder }, .{ .path = "lib/new", .change = .added }, .{ .path = "utils", .change = .deleted, .kind = .folder }, .{ .path = "utils/a", .change = .deleted } };
+    const filled: []const Change = &.{ .{ .path = "lib", .change = .moved, .was = "utils", .kind = .folder }, .{ .path = "lib/c", .change = .added } };
+    try expectMerge(filled, instead, &.{ .{ "utils", "lib" }, .{ "utils/a", "gone" }, .{ "lib/new", "lib/new" }, .{ "lib/c", "lib/c" } }, .{ .clash = &.{
+        .{ .reasons = &.{.attributes}, .kind = .folder, .base = "utils", .own = "lib", .their = "lib" },
+    } });
+    try expectMerge(instead, filled, &.{ .{ "utils/a", "gone" }, .{ "lib/new", "lib/new" }, .{ "lib/c", "lib/c" } }, .{ .revived = true, .clash = &.{
+        .{ .reasons = &.{.attributes}, .kind = .folder, .base = null, .own = "lib", .their = "lib" },
+    } });
+    // When `own` has both folders, they stay
+    try expectMerge(made, renamed, &.{ .{ "utils", "utils" }, .{ "lib/new", "lib/new" } }, .{ .clash = &.{
+        .{ .reasons = &.{.name_taken}, .kind = .folder, .base = "utils", .own = "utils", .their = "lib" },
+    } });
+}
+
+test "both sides move a file into a folder that both made" {
+    const moved: []const Change = &.{ .{ .path = "src", .change = .added, .kind = .folder }, .{ .path = "src/a", .change = .moved, .was = "a" } };
+    try expectMerge(moved, moved, &.{.{ "a", "src/a" }}, .{ .clash = &.{
+        .{ .reasons = &.{.attributes}, .kind = .folder, .base = null, .own = "src", .their = "src" },
+    } });
 }
 
 test "a name can only be used once" {

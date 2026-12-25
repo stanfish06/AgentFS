@@ -143,9 +143,8 @@ pub const Writer = struct {
         if (kind == .none or kind == .stub) return;
         for (self.merge.items.items) |item| {
             if (item == self.merge.root or item.same_as != null) continue;
-            const before = item.placeIn(self.side.state());
-            if (before != null and item.result != null and before.?.eql(item.result.?)) continue;
-            if (before != null and holds(try self.merge.pathIn(item, self.side.state()), path)) break;
+            if (item.isWhere(self.side)) continue;
+            if (item.placeIn(self.side.state()) != null and holds(try self.merge.pathIn(item, self.side.state()), path)) break;
             if (item.result != null and holds(try self.merge.pathIn(item, .result), path)) break;
         } else return;
         const holder = try store.openHolder(self.view, path) orelse return;
@@ -162,8 +161,8 @@ pub const Writer = struct {
     fn takeOut(self: *Writer, item: *Item) Error!void {
         if (item.same_as != null) return;
         const before = item.placeIn(self.side.state()) orelse return;
-        if (item.result) |after| {
-            if (before.eql(after)) return;
+        if (item.result != null) {
+            if (item.isWhere(self.side)) return;
         } else {
             // It goes together with its folder
             const folder = before.folder.real();
