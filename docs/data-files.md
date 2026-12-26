@@ -24,7 +24,7 @@ agentfs rules WORKSPACE '[
 
 | Part | Fits together | Conflict |
 | --- | --- | --- |
-| Map | Changes under different keys. Two new maps with the same key are merged key by key | Both changed one value, or one side changed what the other one deleted |
+| Map | Changes under different keys. Two new maps with the same key are merged key by key | Both gave one key another value, or one side changed what the other one deleted |
 | Table of TOML with a header | Changes in `[a]` and in `[a.b]`, and a new `[a]` above `[a.b]` | One side changed something in `[a.b]`, and the other one deleted `a` with all below it or made it something else than a table |
 | List of maps that all have a different `id`, `uuid`, `key` or `name` | As in a map, with this value as the key | As in a map |
 | Other lists | Items that one side added, changed, moved or deleted. When both add items at one place, those of `own` come first | Both replaced the same items, moved items, or added the same item at different places |

@@ -136,6 +136,8 @@ test "merge" {
         .{ .base = "{\n  \"a\": 1,\n  \"b\": 2\n}\n", .own = "{\n  \"a\": 1\n}\n", .their = "{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3\n}\n", .result = "{\n  \"a\": 1,\n  \"c\": 3\n}\n" },
         // Two new maps with one key
         .{ .base = "{}", .own = "{\"a\": {\"x\": 1}}", .their = "{\"a\": {\"y\": 2}}", .result = "{\"a\": {\"x\": 1, \"y\": 2}}" },
+        .{ .base = "{}", .own = "{\"a\": {}}", .their = "{\"a\": {\"y\": 2}}", .result = "{\"a\": {\"y\": 2}}" },
+        .{ .base = "{}", .own = "{\"a\": {}}", .their = "{\"a\": 2}", .result = "{\"a\": {}}", .says = "a: {} in own, 2 in their\n" },
         // Another way to write the same
         .{ .base = "{\"a\": \"é\", \"b\": 1}", .own = "{\"a\": \"\\u00e9\", \"b\": 1}", .their = "{\"a\": \"e\", \"b\": 1}", .result = "{\"a\": \"e\", \"b\": 1}" },
         // Items with an id, in another order

@@ -504,11 +504,11 @@ const Merger = struct {
     const Kept = struct { index: usize, from: From, is_section: bool };
 
     /// In the place of the common start when both sides added an entry. So two new maps with the
-    /// same key are merged as well.
+    /// same key are merged as well. No value is the same as this one, not even an empty map.
     const nothing: Entry = .{
         .start = 0,
         .key = 0,
-        .value = .{ .kind = .map, .start = 0, .open = 0, .close = 0, .end = 0, .value = (tree.Sum{ .kind = .map }).end() },
+        .value = .{ .kind = .map, .start = 0, .open = 0, .close = 0, .end = 0, .value = 0 },
         .stop = 0,
         .rest = 0,
         .end = 0,

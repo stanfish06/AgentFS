@@ -287,9 +287,14 @@ class Model:
         if not own or not their or form_of(own) != form_of(their) or is_new:
             self.clashes.append(path)
             return own
+        has_start = base or (isinstance(own.value, dict) and isinstance(their.value, dict))
         # Two new maps are like changes of an empty one
         base = base or Entry({})
-        value = self.merge(base.value, own.value, their.value, path)
+        if has_start or own.value == their.value:
+            value = self.merge(base.value, own.value, their.value, path)
+        else:
+            self.clashes.append(path)
+            value = own.value
         if isinstance(value, Space | Tables) and not value:
             return None
         return Entry(
@@ -546,16 +551,19 @@ def spots(base: list[Entry], side: list[Entry]) -> Iterator[tuple[Plain, float, 
     for (old, at), (next_old, next_at) in itertools.pairwise(ends):
         gone, new = range(old + 1, next_old), range(at + 1, next_at)
         first, last = (gone[0], gone[-1]) if gone else (old + 0.5, old + 0.5)
-        is_changed = any(
-            isinstance(side[n].value, dict) and is_like(base[each].value, side[n].value)
-            for n in new
-            for each in gone
-        )
-        if is_changed:
-            # The others can be before or after the changed one
-            first, last = first - 0.5, last + 0.5
+        is_in_turn = len(gone) == len(new)
+        for (m, each), (n, number) in itertools.product(enumerate(gone), enumerate(new)):
+            item = side[number].value
+            if (
+                (m != n or not is_in_turn)
+                and isinstance(item, dict)
+                and is_like(base[each].value, item)
+            ):
+                # A changed item, and the other new ones can be before or after it
+                is_in_turn = False
+                first, last = gone[0] - 0.5, gone[-1] + 0.5
         for n, number in enumerate(new):
-            yield items[number], *((gone[n], gone[n]) if len(gone) == len(new) else (first, last))
+            yield items[number], *((gone[n], gone[n]) if is_in_turn else (first, last))
 
 
 def arrange(value: Value, made: Plain) -> Value:
