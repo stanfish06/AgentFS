@@ -138,7 +138,7 @@ sequenceDiagram
     application->>daemon: resolve
 ```
 
-A file has a place, a content and attributes. A part that one side changed is taken from that side (D18). When both changed the content, a program tries to merge it (D13): the one that the first fitting rule of the workspace names, or else a merge by keys for `*.json` and `*.jsonc` (`docs/data-files.md`) and `git merge-file` for other text. Where that fails, or both changed the place or the attributes, the child keeps its own version and the file is a conflict. The next rebase or merge waits until each conflict is settled. Planned: a merge of YAML and TOML by keys and of CSV by rows (D13).
+A file has a place, a content and attributes. A part that one side changed is taken from that side (D18). When both changed the content, a program tries to merge it (D13): the one that the first fitting rule of the workspace names, or else a merge by keys for JSON and TOML (`docs/data-files.md`) and `git merge-file` for other text. Where that fails, or both changed the place or the attributes, the child keeps its own version and the file is a conflict. The next rebase or merge waits until each conflict is settled. Planned: a merge of YAML by keys and of CSV by rows (D13).
 
 When both sides changed a git repository, git merges it as a whole (D12). `.git` is then one of the merged files, or a conflict when the commits clash. `docs/repositories.md` says what comes out and what to do.
 

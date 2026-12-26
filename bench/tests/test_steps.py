@@ -122,13 +122,29 @@ def test_keys(daemon: Daemon) -> None:
     def package(version: str = "1", **dependencies: str) -> str:
         return json.dumps({"version": version, "dependencies": dependencies}, indent=2)
 
+    def cargo(**dependencies: str) -> str:
+        return "\n".join(["[dependencies]", *(f'{k} = "{v}"' for k, v in dependencies.items()), ""])
+
     base, own, their = package(b="1"), package(b="1", c="1"), package(b="1", d="1")
     names = ["web/package.json", "tsconfig.jsonc", "lines/a.json", "a.ipynb"]
     child = fork(
         daemon,
-        {**dict.fromkeys(names, base), "clash.json": base, "broken.json": lines()},
-        {**dict.fromkeys(names, own), "clash.json": package("2", b="1", c="1")},
-        {**dict.fromkeys(names, their), "clash.json": package("3", b="1", d="1")},
+        {
+            **dict.fromkeys(names, base),
+            "Cargo.toml": cargo(b="1"),
+            "clash.json": base,
+            "broken.json": lines(),
+        },
+        {
+            **dict.fromkeys(names, own),
+            "Cargo.toml": cargo(b="1", c="1"),
+            "clash.json": package("2", b="1", c="1"),
+        },
+        {
+            **dict.fromkeys(names, their),
+            "Cargo.toml": cargo(b="1", d="1"),
+            "clash.json": package("3", b="1", d="1"),
+        },
     )
     write(child, {"broken.json": lines(l15="child")})
     write(daemon.view(), {"broken.json": lines(l3="main")})
@@ -140,9 +156,11 @@ def test_keys(daemon: Daemon) -> None:
     daemon.call("rules", rules=rules)
     answer = daemon.call("rebase", view="child")
     both = package(b="1", c="1", d="1")
-    assert answer["merged"] == ["a.ipynb", "broken.json", "tsconfig.jsonc", "web/package.json"]
+    merged = ["Cargo.toml", "a.ipynb", "broken.json", "tsconfig.jsonc", "web/package.json"]
+    assert answer["merged"] == merged
     for name in ("web/package.json", "tsconfig.jsonc", "a.ipynb"):
         assert (child / name).read_text() == both
+    assert (child / "Cargo.toml").read_text() == cargo(b="1", c="1", d="1")
     assert (child / "broken.json").read_text() == lines(l3="main", l15="child")
     conflicts = by_path(answer)
     assert conflicts.keys() == {"clash.json", "lines/a.json"}
