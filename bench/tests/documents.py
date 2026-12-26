@@ -40,12 +40,6 @@ class Unsure(Entry):
     their: list[Entry] = field(default_factory=list)
 
 
-@dataclass
-class Numbered(Unsure):
-    """Stands for a whole list with ids, when a side gave them to other items and also changed
-    some of these."""
-
-
 class Table(dict[str, Entry]):
     """A table of TOML with a header of its own"""
 
@@ -164,7 +158,11 @@ class Author:
         return self.random.choice([next(self.made), f"item {next(self.made)}"])
 
     def item_with_id(self, depth: int) -> Value:
-        return {"id": Entry(next(self.made))} | self.map(depth, 2)
+        more = self.map(depth, 2)
+        if self.random.random() < 0.3:
+            # Others can have the same
+            more = {"on": Entry(self.random.choice([True, False]))}
+        return {"id": Entry(next(self.made))} | more
 
     def item_without_id(self, _: int = 0) -> Value:
         names = self.random.sample(range(40), 4)
@@ -351,8 +349,9 @@ class Model:
     ) -> list[Entry]:
         ids = [by_id(version) for version in (base, own, their)]
         if ids[0] is not None and ids[1] is not None and ids[2] is not None:
-            if has_other_ids(base, own) or has_other_ids(base, their):
-                return self.merge_numbered(base, own, their, [*path, "[id]"])
+            if are_renumbered(ids[0], ids[1], ids[2]) or are_renumbered(ids[0], ids[2], ids[1]):
+                self.clashes.append(path)
+                return own
             merged = self.merge_maps(ids[0], ids[1], ids[2], [*path, "[id]"])
             return list(merged.values())
         merged = []
@@ -371,27 +370,6 @@ class Model:
                 self.is_unsure |= bool(parts.base)
                 merged.append(parts)
         return merged
-
-    def merge_numbered(
-        self, base: list[Entry], own: list[Entry], their: list[Entry], path: list[str]
-    ) -> list[Entry]:
-        """Merge lists where a side gave the ids to other items."""
-        own_names, their_names = name_items(base, own), name_items(base, their)
-        start = {str(n): item for n, item in enumerate(base)}
-        if own_names is not None and their_names is not None:
-            own_new, their_new = set(own_names) - set(start), set(their_names) - set(start)
-            is_replaced = set(start) - set(own_names) - set(their_names) and own_new | their_new
-            if not own_new & their_new and not is_replaced:
-                versions = (
-                    dict(zip(own_names, own, strict=True)),
-                    dict(zip(their_names, their, strict=True)),
-                )
-                merged = list(self.merge_maps(start, *versions, path).values())
-                if len(by_id(merged) or {}) < len(merged):
-                    self.clashes.append(path)
-                return merged
-        self.is_unsure = True
-        return [Numbered(base=base, own=own, their=their)]
 
     def merge_item(self, parts: Unsure, path: list[str]) -> list[Entry]:
         """Merge the only item at a place, which both sides changed or deleted."""
@@ -476,43 +454,26 @@ def by_id(version: list[Entry]) -> dict[str, Entry] | None:
     return found
 
 
-def has_other_ids(base: list[Entry], side: list[Entry]) -> bool:
-    """Whether an item that is there once in both versions has another id"""
-    old, new = [without_id(item) for item in base], [without_id(item) for item in side]
-    old_ids, new_ids = list(by_id(base) or {}), list(by_id(side) or {})
-    return any(
-        rest and old.count(rest) == new.count(rest) == 1 and old_ids[n] != new_ids[new.index(rest)]
-        for n, rest in enumerate(old)
-    )
+def are_renumbered(base: dict[str, Entry], side: dict[str, Entry], other: dict[str, Entry]) -> bool:
+    """Whether a side gave another number to an item, and the other side did something with one of
+    the two numbers. The item has the same other values as before."""
+    old, new = ({name: without_id(item) for name, item in all.items()} for all in (base, side))
+    for old_id, rest in old.items():
+        new_ids = [name for name, each in new.items() if each == rest]
+        if not rest or list(old.values()).count(rest) > 1 or len(new_ids) != 1:
+            continue
+        new_id = new_ids[0]
+        was_used = old_id in side or new_id in base
+        if new_id == old_id or not was_used or other.get(new_id) == side[new_id]:
+            continue
+        if any(other.get(name) != base.get(name) for name in (old_id, new_id)):
+            return True
+    return False
 
 
 def without_id(item: Entry) -> Plain:
-    return plain(but_id(item.value))
-
-
-def but_id(value: Value) -> Value:
-    assert isinstance(value, dict)
-    return {name: entry for name, entry in value.items() if name != "id"}
-
-
-def name_items(base: list[Entry], side: list[Entry]) -> list[str] | None:
-    """The number of each item in the common start, and what it has for a new one. None when that
-    is not clear, because an item can be new or another version of an old one."""
-    rests = [without_id(item) for item in side]
-    if not has_other_ids(base, side):
-        ids = {name: n for n, name in enumerate(by_id(base) or {})}
-        names = []
-        for (name, item), rest in zip((by_id(side) or {}).items(), rests, strict=True):
-            if name in ids and not is_like(but_id(base[ids[name]].value), but_id(item.value)):
-                return None
-            names.append(str(ids[name]) if name in ids else f"new {rest}")
-        return names
-    old = [without_id(item) for item in base]
-    if any(version.count(rest) > 1 for version in (old, rests) for rest in version):
-        return None
-    if any(rest not in old for rest in rests) and any(rest not in rests for rest in old):
-        return None
-    return [str(old.index(rest)) if rest in old else f"new {rest}" for rest in rests]
+    assert isinstance(item.value, dict)
+    return plain({name: entry for name, entry in item.value.items() if name != "id"})
 
 
 def split(
@@ -555,11 +516,12 @@ def agrees(expected: Value, made: Plain) -> bool:
         return type(expected) is type(made) and expected == made
     if not isinstance(made, list):
         return False
-    if expected and by_id(expected) is not None:
+    ids = by_id(expected) if expected else None
+    if ids is not None:
         # The order is a matter of its own
-        return len(made) == len(expected) and all(
-            any(agrees(entry.value, item) for item in made) for entry in expected
-        )
+        found = {str(each["id"]): each for each in made if isinstance(each, dict) and "id" in each}
+        same = ids.keys() == found.keys() and len(made) == len(found)
+        return same and all(agrees(entry.value, found[name]) for name, entry in ids.items())
     rest = list(made)
     for n, entry in enumerate(expected):
         if not isinstance(entry, Unsure):
@@ -579,9 +541,6 @@ def agrees(expected: Value, made: Plain) -> bool:
 
 def fits(parts: Unsure, made: list[Plain]) -> bool:
     """Whether these items can come from what both sides did at one place."""
-    if isinstance(parts, Numbered):
-        ids = [item["id"] for item in made if isinstance(item, dict)]
-        return len(set(ids)) == len(made)
     base, own, their = (
         [plain(entry.value) for entry in version]
         for version in (parts.base, parts.own, parts.their)
@@ -671,9 +630,8 @@ def arrange(value: Value, made: Plain) -> Value:
             (name, with_value(value[name], arrange(value[name].value, made[name]))) for name in made
         )
     if isinstance(value, list) and isinstance(made, list):
-        items = value
-        if by_id(value) is not None:
-            items = [next(entry for entry in value if agrees(entry.value, item)) for item in made]
+        ids = by_id(value)
+        items = [ids[str(each["id"])] for each in made if isinstance(each, dict)] if ids else value
         return type(value)(
             with_value(entry, arrange(entry.value, each))
             for entry, each in zip(items, made, strict=True)

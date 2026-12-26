@@ -472,9 +472,17 @@ const Merger = struct {
                 .own = try self.keysOf(own),
                 .their = try self.keysOf(their),
             }, shifts),
-            .list => switch (try lists.nameItems(self.arena, self.itemsOf(.base, base), self.itemsOf(.own, own), self.itemsOf(.their, their))) {
+            .list => switch (try lists.nameItems(self.arena, .{
+                .base = self.itemsOf(.base, base),
+                .own = self.itemsOf(.own, own),
+                .their = self.itemsOf(.their, their),
+            })) {
                 .names => |names| return self.mergeEntries(nodes, names, shifts),
                 .clash => |reason| why = reason,
+                .renumbered => |item| {
+                    const side, const other = if (item.side == .own) .{ self.labels[1], self.labels[2] } else .{ self.labels[2], self.labels[1] };
+                    why = try std.fmt.allocPrint(self.arena, "{s} became {s} in {s}, and {s} {s} {s}", .{ item.old, item.new, side, other, item.what, item.touched });
+                },
             },
             .scalar => {},
         };
@@ -494,7 +502,7 @@ const Merger = struct {
     }
 
     fn itemsOf(self: *Merger, side: Side, node: *const Node) lists.Version {
-        return .{ .text = self.documents.get(side).text, .items = node.entries };
+        return .{ .document = self.documents.get(side), .items = node.entries };
     }
 
     /// An entry in the three versions
@@ -545,7 +553,6 @@ const Merger = struct {
             const entry = if (from == .their) slot.their.? else slot.own.?;
             try kept.append(self.arena, .{ .index = index, .from = from, .is_section = entry.is_section });
         }
-        try self.checkIds(names, order.places.values(), kept.items);
         // In TOML, a key after the header of the next table belongs to that one
         std.mem.sort(Kept, kept.items, {}, struct {
             fn isBefore(_: void, a: Kept, b: Kept) bool {
@@ -618,21 +625,6 @@ const Merger = struct {
             try self.copy(layout, close.get(layout), above.get(layout));
         } else try self.mergeNotes(close, above);
         return tree.withMarks(sum.end(), try self.mergeMarks(nodes));
-    }
-
-    /// Report two items with the same id, which can be there when a side gave ids to other items.
-    fn checkIds(self: *Merger, names: lists.Names, all: []const ordering.Places, kept: []const Kept) Error!void {
-        for (names.given_anew) |ids| {
-            var seen: NameSet = .empty;
-            for (kept) |each| {
-                const places = all[each.index];
-                const own = if (places.own) |place| ids.own[place] else "";
-                const their = if (places.their) |place| ids.their[place] else "";
-                const is_same = if (places.base) |place| std.mem.eql(u8, ids.base[place], own) else false;
-                const id = if (each.from == .their or (each.from == .both and is_same)) their else own;
-                if ((try seen.getOrPut(self.arena, id)).found_existing) return self.clash("two items would have {s}", .{id});
-            }
-        }
     }
 
     /// The anchor and the tag that a map or list gets
