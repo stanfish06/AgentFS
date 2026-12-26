@@ -230,4 +230,3 @@ Known risk: agents that force writes to disk queue on the volume's commit. arXiv
 4. Do agents see earlier states as a read-only folder or only through tools?
 5. Do views and file locks work the same in Kata microVMs over virtio-fs?
 6. What do agents do to files in real runs? Nobody has published such recordings (arXiv 2612.31379).
-7. Which license?

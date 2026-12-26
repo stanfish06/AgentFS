@@ -28,3 +28,7 @@ A checkpoint of a web app with 17,000 files took 2 ms. Copying the folder file b
 
 - [Building and testing on Linux](./docs/development.md)
 - [Testing standard and benchmark](./docs/testing.md)
+
+### License
+
+[MIT](./LICENSE)
