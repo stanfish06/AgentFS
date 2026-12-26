@@ -8,6 +8,7 @@ import itertools
 import json
 import random
 import re
+import tomllib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
@@ -35,6 +36,22 @@ class Unsure(Entry):
     base: list[Entry] = field(default_factory=list)
     own: list[Entry] = field(default_factory=list)
     their: list[Entry] = field(default_factory=list)
+
+
+class Table(dict[str, Entry]):
+    """A table of TOML with a header of its own"""
+
+
+class Space(dict[str, Entry]):
+    """A table of TOML that is only a part of other headers. Without these it is not there."""
+
+
+class Dotted(Space):
+    """The same for keys such as `a.b`"""
+
+
+class Tables(list[Entry]):
+    """A list of tables with headers. Without any it is not there."""
 
 
 def plain(value: Value) -> Plain:
@@ -221,9 +238,9 @@ class Model:
         if own == base:
             return their
         if isinstance(base, dict) and isinstance(own, dict) and isinstance(their, dict):
-            return self.merge_maps(base, own, their, path)
+            return type(own)(self.merge_maps(base, own, their, path))
         if isinstance(base, list) and isinstance(own, list) and isinstance(their, list):
-            return self.merge_lists(base, own, their, path)
+            return type(own)(self.merge_lists(base, own, their, path))
         self.clashes.append(path)
         return own
 
@@ -249,13 +266,23 @@ class Model:
             return own
         if own == base:
             return their
-        if not own or not their:
+        kinds = {type(each.value) for each in (base, own, their) if each}
+        if kinds in ({Space}, {Dotted}):
+            # Only the tables in it can be deleted
+            nothing = Entry(kinds.pop()())
+            own, their = own or nothing, their or nothing
+        # A new table has nothing in common with what was there before
+        is_new = own and base and form_of(own) not in (object, form_of(base))
+        if not own or not their or form_of(own) != form_of(their) or is_new:
             self.clashes.append(path)
             return own
         # Two new maps are like changes of an empty one
         base = base or Entry({})
+        value = self.merge(base.value, own.value, their.value, path)
+        if isinstance(value, Space | Tables) and not value:
+            return None
         return Entry(
-            self.merge(base.value, own.value, their.value, path),
+            value,
             self.merge_comments(base.before, own.before, their.before, path),
             self.merge_comments(base.after, own.after, their.after, path),
         )
@@ -308,14 +335,38 @@ class Model:
         return [entry] if entry else []
 
 
+def form_of(entry: Entry) -> type:
+    """What two versions need to have in common to be merged. Between brackets, all is alike."""
+    kinds = (Table, Space, Tables)
+    return next((kind for kind in kinds if isinstance(entry.value, kind)), object)
+
+
+def is_section(entry: Entry) -> bool:
+    """Whether it has headers of its own (TOML)"""
+    return form_of(entry) is not object and not isinstance(entry.value, Dotted)
+
+
 def is_like(old: Value, new: Value) -> bool:
     """Whether it can be a new version of the item. Half of what a map has stays."""
     if not isinstance(old, dict) or not isinstance(new, dict):
-        return type(old) is not dict and type(new) is not dict
-    same = [
-        name for name in old if name in new and plain(old[name].value) == plain(new[name].value)
-    ]
-    return len(same) * 2 >= max(len(old), len(new))
+        return not isinstance(old, dict) and not isinstance(new, dict)
+    before, after = dict(parts_of(old)), dict(parts_of(new))
+    same = [name for name in before if name in after and before[name] == after[name]]
+    return len(same) * 2 >= max(len(before), len(after))
+
+
+def parts_of(table: dict[str, Entry], path: tuple[str, ...] = ()) -> Iterator[tuple[object, Plain]]:
+    """The entries of a map. A table with a header of its own is one of them."""
+    for name, entry in table.items():
+        here = (*path, name)
+        if isinstance(entry.value, Table):
+            sections = {key: each for key, each in entry.value.items() if is_section(each)}
+            yield here, plain({k: v for k, v in entry.value.items() if k not in sections})
+            yield from parts_of(sections, here)
+        elif isinstance(entry.value, Space):
+            yield from parts_of(entry.value, here)
+        else:
+            yield here, plain(entry.value)
 
 
 def by_id(version: list[Entry]) -> dict[str, Entry] | None:
@@ -412,16 +463,16 @@ def in_order(made: list[Plain], side: list[Plain]) -> bool:
 def arrange(value: Value, made: Plain) -> Value:
     """The same in the order that a file has. All names have to be there."""
     if isinstance(value, dict) and isinstance(made, dict):
-        return {
-            name: with_value(value[name], arrange(value[name].value, made[name])) for name in made
-        }
+        return type(value)(
+            (name, with_value(value[name], arrange(value[name].value, made[name]))) for name in made
+        )
     if isinstance(value, list) and isinstance(made, list):
         ids = by_id(value)
         items = [ids[str(each["id"])] for each in made if isinstance(each, dict)] if ids else value
-        return [
+        return type(value)(
             with_value(entry, arrange(entry.value, each))
             for entry, each in zip(items, made, strict=True)
-        ]
+        )
     return value
 
 
@@ -429,7 +480,7 @@ def with_value(entry: Entry, value: Value) -> Entry:
     return Entry(value, entry.before, entry.after)
 
 
-# --- JSON ---
+# --- how files look ---
 
 
 @dataclass
@@ -442,7 +493,63 @@ class Style:
     has_short_lists: bool = True
     has_last_comma: bool = False
     is_ascii: bool = False
+    has_single_quotes: bool = False
     line_end: str = "\n"
+
+
+@dataclass
+class Notation:
+    """How a format writes what is in brackets"""
+
+    comment: str
+    # With what is between it and the value
+    key: Callable[[str, Style], str]
+    scalar: Callable[[Scalar, Style], str]
+    # Maps can have more than one line
+    has_long_maps: bool = True
+    # Between the brackets of a map and what is in it
+    pad: str = ""
+
+
+def in_brackets(
+    value: Value, style: Style, notation: Notation, indent: str = "", *, is_in_line: bool = False
+) -> str:
+    if not isinstance(value, dict | list):
+        return notation.scalar(value, style)
+    start, end = "{}" if isinstance(value, dict) else "[]"
+    if isinstance(value, dict):
+        entries = [(notation.key(name, style), entry) for name, entry in value.items()]
+    else:
+        entries = [("", entry) for entry in value]
+    is_in_line = is_in_line or style.is_compact or (style.has_short_lists and is_short(value))
+    is_in_line |= isinstance(value, dict) and not notation.has_long_maps
+    if not entries or is_in_line:
+        pad = notation.pad if entries and isinstance(value, dict) else ""
+        parts = [
+            key + in_brackets(entry.value, style, notation, is_in_line=True)
+            for key, entry in entries
+        ]
+        return start + pad + ", ".join(parts) + pad + end
+    inner, lines = indent + style.step, [start]
+    for n, (key, entry) in enumerate(entries, 1):
+        lines += [f"{inner}{notation.comment} {note}" for note in entry.before]
+        comma = "," if n < len(entries) or style.has_last_comma else ""
+        after = f" {notation.comment} {entry.after}" if entry.after else ""
+        lines.append(inner + key + in_brackets(entry.value, style, notation, inner) + comma + after)
+    return "\n".join([*lines, indent + end])
+
+
+def is_short(value: Value) -> bool:
+    return isinstance(value, list) and not any(
+        entry.before or entry.after or isinstance(entry.value, dict | list) for entry in value
+    )
+
+
+def quoted(value: Scalar, style: Style) -> str:
+    return json.dumps(value, ensure_ascii=style.is_ascii)
+
+
+# --- JSON ---
 
 
 def json_style(author: random.Random, has_comments: bool) -> Style:
@@ -456,40 +563,11 @@ def json_style(author: random.Random, has_comments: bool) -> Style:
     )
 
 
+IN_JSON = Notation("//", lambda name, style: quoted(name, style) + ": ", quoted)
+
+
 def to_json(document: dict[str, Entry], style: Style) -> str:
-    return json_text(document, style, "") + "\n"
-
-
-def json_text(value: Value, style: Style, indent: str) -> str:
-    if not isinstance(value, dict | list):
-        return json.dumps(value, ensure_ascii=style.is_ascii)
-    start, end = "{}" if isinstance(value, dict) else "[]"
-    if isinstance(value, dict):
-        entries = [
-            (json.dumps(name, ensure_ascii=style.is_ascii) + ": ", entry)
-            for name, entry in value.items()
-        ]
-    else:
-        entries = [("", entry) for entry in value]
-    if not entries or style.is_compact or (style.has_short_lists and is_short(value)):
-        return (
-            start
-            + ", ".join(key + json_text(entry.value, style, indent) for key, entry in entries)
-            + end
-        )
-    inner, lines = indent + style.step, [start]
-    for n, (key, entry) in enumerate(entries, 1):
-        lines += [f"{inner}// {note}" for note in entry.before]
-        comma = "," if n < len(entries) or style.has_last_comma else ""
-        after = f" // {entry.after}" if entry.after else ""
-        lines.append(inner + key + json_text(entry.value, style, inner) + comma + after)
-    return "\n".join([*lines, indent + end])
-
-
-def is_short(value: Value) -> bool:
-    return isinstance(value, list) and not any(
-        entry.before or entry.after or isinstance(entry.value, dict | list) for entry in value
-    )
+    return in_brackets(document, style, IN_JSON) + "\n"
 
 
 STRING = r'"(?:\\.|[^"\\])*"'
@@ -507,13 +585,154 @@ def no_twice(pairs: list[tuple[str, Plain]]) -> dict[str, Plain]:
     return dict(pairs)
 
 
+# --- TOML ---
+
+
+# What a map can be, by what is around it
+TOML_FORMS: dict[type, list[type]] = {
+    Table: [Table, Table, Space, Dotted, dict],
+    Space: [Table, Space],
+    Dotted: [Dotted, dict],
+}
+
+
+def in_toml(document: dict[str, Entry], seed: int) -> dict[str, Entry]:
+    """The document with one of the forms of TOML for each map and list. The form depends on the
+    name alone, so all versions have the same. What it has no place for is left out."""
+
+    def pick[T](name: str, forms: list[T]) -> T:
+        return random.Random(f"{seed} {name}").choice(forms)
+
+    def entries(value: dict[str, Entry], around: type) -> Iterator[tuple[str, Entry]]:
+        for name, entry in value.items():
+            shaped = shape(name, entry, around)
+            if shaped:
+                yield name, shaped
+
+    def shape(name: str, entry: Entry, around: type) -> Entry | None:
+        value = entry.value
+        if isinstance(value, dict):
+            form = pick(name, TOML_FORMS[around])
+            if form is dict:
+                return Entry(without_notes(value), entry.before)
+            table = form(entries(value, form))
+            if form is Table:
+                return Entry(table, entry.before)
+            return Entry(table) if table else None
+        has_headers = around is Space or (around is Table and pick(name, [True, False]))
+        if isinstance(value, list) and has_headers and is_of_maps(value):
+            items = (Entry(Table(entries(map_of(each), Table)), each.before) for each in value)
+            return Entry(Tables(items)) if value else None
+        if around is Space:
+            return None
+        if isinstance(value, list):
+            notes = (Entry(without_notes(each.value), each.before, each.after) for each in value)
+            return Entry(list(notes), entry.before)
+        return entry
+
+    return dict(entries(document, Table))
+
+
+def is_of_maps(value: list[Entry]) -> bool:
+    return all(isinstance(entry.value, dict) for entry in value)
+
+
+def map_of(entry: Entry) -> dict[str, Entry]:
+    assert isinstance(entry.value, dict)
+    return entry.value
+
+
+def without_notes(value: Value) -> Value:
+    """An inline table has no place for comments."""
+    if isinstance(value, dict):
+        return {name: Entry(without_notes(entry.value)) for name, entry in value.items()}
+    if isinstance(value, list):
+        return [Entry(without_notes(entry.value)) for entry in value]
+    return value
+
+
+def toml_style(author: random.Random, has_comments: bool) -> Style:
+    return Style(
+        step=author.choice(["  ", "    ", "\t"]),
+        has_short_lists=author.random() < 0.5,
+        has_last_comma=author.random() < 0.5,
+        is_ascii=author.random() < 0.2,
+        has_single_quotes=author.random() < 0.2,
+        line_end="\r\n" if author.random() < 0.1 else "\n",
+    )
+
+
+def toml_key(name: str, style: Style) -> str:
+    return name if re.fullmatch(r"[\w-]+", name, re.ASCII) else quoted(name, style)
+
+
+def toml_scalar(value: Scalar, style: Style) -> str:
+    if style.has_single_quotes and isinstance(value, str) and re.fullmatch(r"[^'\n]*", value):
+        return f"'{value}'"
+    return quoted(value, style)
+
+
+ON_TOML_LINE = Notation(
+    "#",
+    lambda name, style: toml_key(name, style) + " = ",
+    toml_scalar,
+    has_long_maps=False,
+    pad=" ",
+)
+
+
+def to_toml(document: dict[str, Entry], style: Style) -> str:
+    lines = list(toml_lines(document, [], style))
+    # Only the first header has no empty line before it
+    return "\n".join(lines[1:] if lines and not lines[0] else lines) + "\n"
+
+
+def toml_lines(table: dict[str, Entry], path: list[str], style: Style) -> Iterator[str]:
+    yield from lines_with_keys(table, "", style)
+    for name, entry in table.items():
+        if not is_section(entry):
+            continue
+        inner = [*path, toml_key(name, style)]
+        if isinstance(entry.value, Space):
+            yield from toml_lines(entry.value, inner, style)
+            continue
+        is_list = isinstance(entry.value, list)
+        for each in entry.value if isinstance(entry.value, list) else [entry]:
+            header = ".".join(inner)
+            yield from ["", *(f"# {note}" for note in each.before)]
+            yield f"[[{header}]]" if is_list else f"[{header}]"
+            yield from toml_lines(map_of(each), inner, style)
+
+
+def lines_with_keys(table: dict[str, Entry], start: str, style: Style) -> Iterator[str]:
+    for name, entry in table.items():
+        key = start + toml_key(name, style)
+        if isinstance(entry.value, Dotted):
+            yield from lines_with_keys(entry.value, key + ".", style)
+        elif not is_section(entry):
+            yield from (f"# {note}" for note in entry.before)
+            after = f" # {entry.after}" if entry.after else ""
+            yield f"{key} = {in_brackets(entry.value, style, ON_TOML_LINE)}{after}"
+
+
+# --- all of them ---
+
+
 @dataclass
 class Format:
     name: str
     style: Callable[[random.Random, bool], Style]
     write: Callable[[dict[str, Entry], Style], str]
     read: Callable[[str], Plain]
-    can_have_comments: bool
+    can_have_comments: bool = True
+    # Gives a document what only this format has
+    shape: Callable[[dict[str, Entry], int], dict[str, Entry]] = lambda document, _: document
 
 
-FORMATS = {"json": Format("json", json_style, to_json, from_json, can_have_comments=True)}
+FORMATS = {
+    each.name: each
+    for each in (
+        Format("json", json_style, to_json, from_json),
+        Format("toml", toml_style, to_toml, tomllib.loads, shape=in_toml),
+    )
+}

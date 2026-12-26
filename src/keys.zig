@@ -8,6 +8,8 @@ const std = @import("std");
 const json = @import("json.zig");
 const lists = @import("lists.zig");
 const steps = @import("steps.zig");
+const tables = @import("tables.zig");
+const toml = @import("toml.zig");
 const tree = @import("tree.zig");
 const Allocator = std.mem.Allocator;
 const Document = tree.Document;
@@ -16,7 +18,7 @@ const Hash = tree.Hash;
 const Node = tree.Node;
 
 pub const command = "merge-keys";
-pub const Format = enum { json };
+pub const Format = enum { json, toml };
 
 const has_conflicts = 1;
 /// Bytes in a version. More is merged by lines.
@@ -139,6 +141,7 @@ fn read(arena: Allocator, format: Format, text: []const u8, place: *usize) tree.
     errdefer place.* = @min(reader.at, text.len);
     const whole = try switch (format) {
         .json => json.read(&reader),
+        .toml => toml.read(&reader),
     };
     return .{ .text = text, .whole = whole, .comments = reader.comments.items };
 }
@@ -170,6 +173,8 @@ const Merger = struct {
     is_in_comment: bool = false,
     /// What leads to the value it is at
     path: std.ArrayList(Step) = .empty,
+    /// Set for the merge of a table with a header (TOML)
+    table: ?struct { name: []const u8, broken: *const NameSet } = null,
     conflicts: usize = 0,
     said: std.ArrayList(u8) = .empty,
 
@@ -203,22 +208,6 @@ const Merger = struct {
         return self.documents.get(side).text[span.from..span.to];
     }
 
-    /// Sum over the comments in a part of a text
-    fn notesIn(self: *const Merger, side: Side, span: Span) Hash {
-        const document = self.documents.get(side);
-        const first = std.sort.lowerBound(tree.Comment, document.comments, span.from, struct {
-            fn order(from: usize, comment: tree.Comment) std.math.Order {
-                return std.math.order(from, comment.start);
-            }
-        }.order);
-        var sum: Hash = 0;
-        for (document.comments[first..]) |comment| {
-            if (comment.start >= span.to) break;
-            sum +%= tree.hashOf('c', &.{std.mem.trim(u8, document.text[comment.start..comment.end], &std.ascii.whitespace)});
-        }
-        return sum;
-    }
-
     /// The side whose text counts, when no more than one changed it.
     fn pickText(self: *const Merger, spans: Three(Span)) ?Side {
         const base, const own, const their = .{ self.textOf(.base, spans.base), self.textOf(.own, spans.own), self.textOf(.their, spans.their) };
@@ -234,14 +223,17 @@ const Merger = struct {
         return if (own == base) .their else null;
     }
 
+    fn notesIn(self: *const Merger, side: Side, span: Span) Hash {
+        return self.documents.get(side).notesIn(span.from, span.to);
+    }
+
     fn sameValue(self: *const Merger, side_a: Side, a: *const Node, side_b: Side, b: *const Node) bool {
         return a.value == b.value and
             self.notesIn(side_a, .{ .from = a.start, .to = a.end }) == self.notesIn(side_b, .{ .from = b.start, .to = b.end });
     }
 
     fn sameEntry(self: *const Merger, side_a: Side, a: *const Entry, side_b: Side, b: *const Entry) bool {
-        return a.value.value == b.value.value and
-            self.notesIn(side_a, .{ .from = a.start, .to = a.end }) == self.notesIn(side_b, .{ .from = b.start, .to = b.end });
+        return self.documents.get(side_a).sumOf(a) == self.documents.get(side_b).sumOf(b);
     }
 
     // --- the result ---
@@ -257,6 +249,11 @@ const Merger = struct {
     fn copy(self: *Merger, side: Side, span: Span, shift: isize) Error!void {
         const text = self.documents.get(side).text;
         var from = span.from;
+        if (self.out.items.len == 0 and from > 0 and span.to < text.len) {
+            // What comes first now does not need the empty lines that were before it
+            const start = text.len - std.mem.trimStart(u8, text[from..], " \t\n").len;
+            if (std.mem.findScalarLast(u8, text[from..@min(start, span.to)], '\n')) |line| from += line + 1;
+        }
         while (std.mem.findScalarPos(u8, text[0..span.to], from, '\n')) |end| {
             try self.put(text[from .. end + 1]);
             from = end + 1;
@@ -279,6 +276,7 @@ const Merger = struct {
     }
 
     fn copyValue(self: *Merger, side: Side, node: *const Node, shifts: Shifts) Error!Hash {
+        if (node.entries.len > 0 and node.kind == .list and node.entries[0].is_section) try self.startTable(side, &node.entries[0]);
         try self.copy(side, .{ .from = node.start, .to = node.end }, shifts.get(side));
         return node.value;
     }
@@ -288,7 +286,9 @@ const Merger = struct {
     fn copyLead(self: *Merger, side: Side, entry: *const Entry, place: Place) Error!void {
         const span: Span = .{ .from = entry.start, .to = entry.key };
         const text = self.textOf(side, span);
-        if (place.containers) |containers| if (isSpace(text)) {
+        if (place.containers) |containers| if (containers.own.style == .lines) {
+            return self.copyLineLead(side, entry, place, containers);
+        } else if (isSpace(text)) {
             const from = place.layout;
             const has_lines = self.hasLines(from, containers.get(from)).?;
             const was_first = entry.start == containers.get(side).open;
@@ -298,6 +298,65 @@ const Merger = struct {
             }
         };
         try self.copy(side, span, place.shifts.get(side));
+    }
+
+    /// The same for an entry with lines of its own. Its comments stay, whatever comes before them.
+    fn copyLineLead(self: *Merger, side: Side, entry: *const Entry, place: Place, containers: Nodes) Error!void {
+        // A list of tables starts with the space before its first item
+        if (entry.is_section and entry.value.kind == .list) return;
+        const span: Span = .{ .from = entry.start, .to = entry.key };
+        const shift = place.shifts.get(side);
+        if (entry.is_section and containers.own.kind == .list and place.is_first) {
+            try self.startTable(side, entry);
+            return self.copy(side, span, shift);
+        }
+        const space = self.lineSpace(side, entry);
+        const entries = containers.get(place.layout).entries;
+        const neighbour = if (place.is_first)
+            self.lineSpace(place.layout, &entries[0])
+        else if (entry.start == containers.get(side).open)
+            self.findSpace(place.layout, entries, entry.is_section)
+        else
+            return self.copy(side, span, shift);
+        const is_same = place.is_first and entry.start == containers.get(side).open and self.hasLine(side, space) == self.hasLine(place.layout, neighbour);
+        if (is_same or (neighbour == null and self.hasLine(side, space))) return self.copy(side, span, shift);
+
+        if (neighbour) |known| {
+            try self.copy(place.layout, known, place.shifts.get(place.layout));
+        } else if (!place.is_first) {
+            try self.put(if (entry.is_section) "\n\n" else "\n");
+            const column = @as(isize, @intCast(containers.get(place.layout).column orelse 0)) + place.shifts.get(place.layout);
+            if (!entry.is_section) try self.out.appendNTimes(self.arena, ' ', @intCast(@max(0, column)));
+        }
+        try self.copy(side, .{ .from = if (space) |known| known.to else entry.start, .to = entry.key }, shift);
+    }
+
+    /// Put an empty line before a table that was the first thing in its file and is not any more.
+    fn startTable(self: *Merger, side: Side, item: *const Entry) Error!void {
+        if (self.out.items.len > 0 and !self.hasLine(side, self.lineSpace(side, item))) try self.put("\n\n");
+    }
+
+    /// The least white space that an entry has before it which is not the first one
+    fn findSpace(self: *const Merger, side: Side, entries: []const Entry, is_section: bool) ?Span {
+        var found: ?Span = null;
+        for (entries[@min(1, entries.len)..]) |*entry| {
+            if (entry.is_section != is_section) continue;
+            const space = self.lineSpace(side, entry) orelse continue;
+            if (found == null or space.to - space.from < found.?.to - found.?.from) found = space;
+        }
+        return found;
+    }
+
+    /// The white space before an entry and its comments
+    fn lineSpace(self: *const Merger, side: Side, entry: *const Entry) ?Span {
+        // In a list of tables the first item has it
+        if (entry.is_section and entry.value.kind == .list) return if (entry.value.entries.len > 0) self.lineSpace(side, &entry.value.entries[0]) else null;
+        const text = self.textOf(side, .{ .from = entry.start, .to = entry.key });
+        return .{ .from = entry.start, .to = entry.start + text.len - std.mem.trimStart(u8, text, " \t\r\n").len };
+    }
+
+    fn hasLine(self: *const Merger, side: Side, space: ?Span) bool {
+        return std.mem.findScalar(u8, self.textOf(side, space orelse return false), '\n') != null;
     }
 
     /// The white space before the first entry of a container or before the others, without
@@ -333,11 +392,14 @@ const Merger = struct {
     }
 
     fn copyEntry(self: *Merger, side: Side, entry: *const Entry, place: Place) Error!Hash {
+        const shift = place.shifts.get(side);
         try self.copyLead(side, entry, place);
-        try self.copy(side, .{ .from = entry.key, .to = entry.stop }, place.shifts.get(side));
+        try self.copy(side, .{ .from = entry.key, .to = entry.value.start }, shift);
+        const value = try self.copyValue(side, &entry.value, place.shifts);
+        try self.copy(side, .{ .from = entry.value.end, .to = entry.stop }, shift);
         if (place.has_comma) try self.put(",");
-        try self.copy(side, .{ .from = entry.rest, .to = entry.end }, place.shifts.get(side));
-        return entry.value.value;
+        try self.copy(side, .{ .from = entry.rest, .to = entry.end }, shift);
+        return value;
     }
 
     // --- the merge ---
@@ -378,13 +440,15 @@ const Merger = struct {
 
     fn mergeValue(self: *Merger, nodes: Nodes, shifts: Shifts) Error!Hash {
         const base, const own, const their = .{ nodes.base, nodes.own, nodes.their };
-        if (self.pickText(.{
+        // Some of the changes in a table can be among those that do not fit
+        const is_whole = if (self.table) |table| table.broken.count() == 0 else true;
+        if (is_whole) if (self.pickText(.{
             .base = .{ .from = base.start, .to = base.end },
             .own = .{ .from = own.start, .to = own.end },
             .their = .{ .from = their.start, .to = their.end },
         })) |side| return self.copyValue(side, nodes.get(side), shifts);
         var why: ?[]const u8 = null;
-        if (base.kind == own.kind and own.kind == their.kind) switch (own.kind) {
+        if (base.kind == own.kind and own.kind == their.kind and own.style == their.style) switch (own.kind) {
             .map => return self.mergeEntries(nodes, .{
                 .base = try self.keysOf(base),
                 .own = try self.keysOf(own),
@@ -421,12 +485,21 @@ const Merger = struct {
         own: ?*const Entry = null,
         their: ?*const Entry = null,
 
-        fn has(self: Slot, side: Side) bool {
+        fn get(self: Slot, side: Side) ?*const Entry {
             return switch (side) {
-                inline else => |known| @field(self, @tagName(known)) != null,
+                inline else => |known| @field(self, @tagName(known)),
             };
         }
+
+        /// The key, and nothing for an item of a list
+        fn name(self: Slot) []const u8 {
+            return (self.own orelse self.their orelse self.base.?).name;
+        }
     };
+    const Slots = std.StringArrayHashMapUnmanaged(Slot);
+    const NameSet = std.StringHashMapUnmanaged(void);
+    const From = enum { own, their, both };
+    const Kept = struct { index: usize, from: From, is_section: bool };
 
     /// In the place of the common start when both sides added an entry. So two new maps with the
     /// same key are merged as well.
@@ -438,11 +511,12 @@ const Merger = struct {
         .rest = 0,
         .end = 0,
     };
+    const no_items = (tree.Sum{ .kind = .list }).end();
 
     fn mergeEntries(self: *Merger, nodes: Nodes, names: lists.Names, above: Shifts) Error!Hash {
         const is_map = nodes.own.kind == .map;
         // Those of the start come first, so their place here says their order there
-        var slots: std.StringArrayHashMapUnmanaged(Slot) = .empty;
+        var slots: Slots = .empty;
         inline for (.{ "base", "own", "their" }) |side| {
             for (@field(names, side), @field(nodes, side).entries) |name, *entry| {
                 const slot = try slots.getOrPutValue(self.arena, name, .{});
@@ -457,24 +531,28 @@ const Merger = struct {
         const frame: Side = if (is_their_new and !is_own_new) .their else .own;
         const order = try self.weave(&slots, frame, names);
 
-        const Kept = struct { index: usize, from: enum { own, their, both } };
+        // Names in a table are known by the table around it, and here is where it comes from
+        const table = self.table;
+        self.table = null;
+        var clashing: NameSet = .empty;
+        if (is_map and table == null) try self.findClashes(nodes, &clashing);
+        const broken = if (table) |known| known.broken else &clashing;
         var kept: std.ArrayList(Kept) = .empty;
         for (order) |index| {
-            const slot = slots.values()[index];
-            try self.path.append(self.arena, try self.stepTo(nodes, names, slots.keys()[index], slot));
+            const name, const slot = .{ slots.keys()[index], slots.values()[index] };
+            try self.path.append(self.arena, try self.stepTo(nodes, names, name, slot));
             defer _ = self.path.pop();
-            if (slot.own != null and slot.their != null) {
-                try kept.append(self.arena, .{ .index = index, .from = .both });
-            } else if (slot.own) |own| {
-                const is_deleted = if (slot.base) |base| self.sameEntry(.own, own, .base, base) else false;
-                if (slot.base != null and !is_deleted) try self.clash("changed in {s}, deleted in {s}", .{ self.labels[1], self.labels[2] });
-                if (!is_deleted) try kept.append(self.arena, .{ .index = index, .from = .own });
-            } else if (slot.their) |their| {
-                if (slot.base) |base| {
-                    if (!self.sameEntry(.their, their, .base, base)) try self.clash("deleted in {s}, changed in {s}", .{ self.labels[1], self.labels[2] });
-                } else try kept.append(self.arena, .{ .index = index, .from = .their });
-            }
+            const is_broken = broken.count() > 0 and isBroken(broken, if (table) |known| try std.mem.concat(self.arena, u8, &.{ known.name, ".", name }) else name);
+            const from: From = if (!is_broken) try self.pickEntry(slot) orelse continue else if (slot.own != null) .own else continue;
+            const entry = if (from == .their) slot.their.? else slot.own.?;
+            try kept.append(self.arena, .{ .index = index, .from = from, .is_section = entry.is_section });
         }
+        // In TOML, a key after the header of the next table belongs to that one
+        std.mem.sort(Kept, kept.items, {}, struct {
+            fn isBefore(_: void, a: Kept, b: Kept) bool {
+                return !a.is_section and b.is_section;
+            }
+        }.isBefore);
 
         // Both sides can have moved the lines of the whole map
         var shifts = above;
@@ -488,6 +566,7 @@ const Merger = struct {
         }, above);
         var sum: tree.Sum = .{ .kind = nodes.own.kind };
         const layout = self.pickLook(nodes, hasLines);
+        const has_commas = nodes.own.style == .commas;
         const ends_with_comma = nodes.get(self.pickLook(nodes, endsWithComma)).ends_with_comma;
         for (kept.items, 0..) |each, index| {
             const name, const slot = .{ slots.keys()[each.index], slots.values()[each.index] };
@@ -497,22 +576,28 @@ const Merger = struct {
                 .containers = nodes,
                 .layout = layout,
                 .is_first = index == 0,
-                .has_comma = index + 1 < kept.items.len or ends_with_comma,
+                .has_comma = has_commas and (index + 1 < kept.items.len or ends_with_comma),
                 .shifts = shifts,
             };
-            sum.add(if (is_map) name else "", switch (each.from) {
+            self.table = if (each.is_section and is_map) .{ .name = name, .broken = broken } else null;
+            defer self.table = null;
+            const value = switch (each.from) {
                 .own => try self.copyEntry(.own, slot.own.?, place),
                 .their => try self.copyEntry(.their, slot.their.?, place),
                 .both => try self.mergeEntry(.{ .base = slot.base orelse &nothing, .own = slot.own.?, .their = slot.their.? }, place),
-            });
+            };
+            // A list of tables with headers is not there without any
+            if (!each.is_section or value != no_items) sum.add(if (is_map) name else "", value);
         }
         const close: Three(Span) = .{
             .base = .{ .from = nodes.base.close, .to = nodes.base.end },
             .own = .{ .from = nodes.own.close, .to = nodes.own.end },
             .their = .{ .from = nodes.their.close, .to = nodes.their.end },
         };
-        // Without entries, only a comment needs lines
-        if (kept.items.len == 0 and self.isEmpty(.own, close.own) and self.isEmpty(.their, close.their)) {
+        if (!has_commas) {
+            try self.mergeNotes(close, above);
+        } else if (kept.items.len == 0 and self.isEmpty(.own, close.own) and self.isEmpty(.their, close.their)) {
+            // Without entries, only a comment needs lines
             try self.copy(.own, .{ .from = close.own.to - 1, .to = close.own.to }, above.own);
         } else if (self.isEmpty(.own, close.own) and self.isEmpty(.their, close.their)) {
             try self.copy(layout, close.get(layout), above.get(layout));
@@ -520,10 +605,59 @@ const Merger = struct {
         return sum.end();
     }
 
+    /// Add the names of all tables whose changes do not fit together. What the view has there stays.
+    fn findClashes(self: *Merger, nodes: Nodes, clashing: *NameSet) Error!void {
+        const documents = .{ self.documents.base, self.documents.own, self.documents.their };
+        for (try tables.findClashes(self.arena, documents, .{ nodes.base, nodes.own, nodes.their })) |each| {
+            try clashing.put(self.arena, each.name, {});
+            try self.path.append(self.arena, .{ .name = each.name, .is_item = false });
+            defer _ = self.path.pop();
+            const own, const their = .{ each.own, each.their };
+            if (own.what == .nothing or their.what == .nothing) {
+                try self.clash("{s} in {s}, {s} in {s}", .{ if (own.what == .nothing) "deleted" else "changed", self.labels[1], if (their.what == .nothing) "deleted" else "changed", self.labels[2] });
+            } else if (own.isTable() and their.isTable()) {
+                try self.clash("both sides made it a table", .{});
+            } else try self.clash("{s} in {s}, {s} in {s}", .{ try self.describe(.own, own), self.labels[1], try self.describe(.their, their), self.labels[2] });
+        }
+    }
+
+    fn describe(self: *Merger, side: Side, cell: tables.Cell) Error![]const u8 {
+        return switch (cell.what) {
+            .nothing, .space, .table => "a table",
+            .list => "a list of tables",
+            .value => self.quote(side, &cell.entry.?.value),
+        };
+    }
+
+    /// The side that an entry comes from, or null when it goes.
+    fn pickEntry(self: *Merger, slot: Slot) Error!?From {
+        const own_label, const their_label = .{ self.labels[1], self.labels[2] };
+        if (slot.own) |own| if (slot.their) |their| {
+            if (own.is_section == their.is_section and (!own.is_section or own.value.kind == their.value.kind)) return .both;
+            // A table with a header, a list of these and an inline one have no parts in common, but
+            // only one side has changed it
+            return if (self.sameEntry(.own, own, .base, slot.base orelse return .own)) .their else .own;
+        };
+        if (slot.own) |own| {
+            if (self.sameEntry(.own, own, .base, slot.base orelse return .own)) return null;
+            try self.clash("changed in {s}, deleted in {s}", .{ own_label, their_label });
+            return .own;
+        }
+        const their = slot.their orelse return null;
+        if (!self.sameEntry(.their, their, .base, slot.base orelse return .their)) try self.clash("deleted in {s}, changed in {s}", .{ own_label, their_label });
+        return null;
+    }
+
+    fn isBroken(broken: *const NameSet, name: []const u8) bool {
+        var names: tree.NamesAbove = .{ .name = name };
+        while (names.next()) |above| if (broken.contains(above)) return true;
+        return broken.contains(name);
+    }
+
     /// What to call an entry in a message. Items are counted in the view, if it has them.
     fn stepTo(self: *Merger, nodes: Nodes, names: lists.Names, name: []const u8, slot: Slot) Error!Step {
         if (nodes.own.kind == .map) return .{ .name = name, .is_item = false };
-        if (names.are_ids) return .{ .name = name, .is_item = true };
+        if (names.are_ids) return .{ .name = try tree.nameOf(self.arena, &.{name}), .is_item = true };
         const entries, const entry = if (slot.own) |own| .{ nodes.own.entries, own } else if (slot.their) |their| .{ nodes.their.entries, their } else .{ nodes.base.entries, slot.base.? };
         return .{ .name = try std.fmt.allocPrint(self.arena, "{d}", .{entry - entries.ptr}), .is_item = true };
     }
@@ -534,11 +668,11 @@ const Merger = struct {
     }
 
     /// The entries that both sides have, in the order of one
-    fn orderOf(self: *Merger, slots: *const std.StringArrayHashMapUnmanaged(Slot), names: []const []const u8) Error![]const usize {
+    fn orderOf(self: *Merger, slots: *const Slots, names: []const []const u8) Error![]const usize {
         var order: std.ArrayList(usize) = .empty;
         for (names) |name| {
             const index = slots.getIndex(name).?;
-            if (slots.values()[index].has(.own) and slots.values()[index].has(.their)) try order.append(self.arena, index);
+            if (slots.values()[index].own != null and slots.values()[index].their != null) try order.append(self.arena, index);
         }
         return order.items;
     }
@@ -554,8 +688,9 @@ const Merger = struct {
     }
 
     /// Put the entries of the other side between those of `frame`, each after the one that is
-    /// before it there. What is new in `frame` at the same place comes first.
-    fn weave(self: *Merger, slots: *const std.StringArrayHashMapUnmanaged(Slot), frame: Side, names: lists.Names) Error![]const usize {
+    /// before it there. What is new in `frame` at the same place comes first. But names such as
+    /// `a.b` and `a.c` stay next to each other.
+    fn weave(self: *Merger, slots: *const Slots, frame: Side, names: lists.Names) Error![]const usize {
         const other: Side = if (frame == .own) .their else .own;
         // The next entry for each one. The last one leads to the end, and that to the first.
         const end = slots.count();
@@ -572,7 +707,7 @@ const Merger = struct {
         for (if (frame == .own) names.their else names.own) |name| {
             const index = slots.getIndex(name).?;
             if (next[index] == null) {
-                while (next[last].? != end and !slots.values()[next[last].?].has(.base) and !slots.values()[next[last].?].has(other)) last = next[last].?;
+                last = findPlace(slots, next, last, index, other);
                 next[index] = next[last];
                 next[last] = index;
             }
@@ -584,6 +719,29 @@ const Merger = struct {
         return order.items;
     }
 
+    /// The entry to put a new one after. On its side, `before` is the one before it.
+    fn findPlace(slots: *const Slots, next: []const ?usize, before: usize, new: usize, other: Side) usize {
+        const all, const end = .{ slots.values(), slots.count() };
+        const name = all[new].name();
+        const name_before = if (before == end) "" else all[before].name();
+        // After the new ones that are here, or after those of them whose names are more like it
+        const shared = tree.sharedParts(name_before, name);
+        var most = shared;
+        var place = before;
+        var at = next[before].?;
+        while (at != end and all[at].base == null and all[at].get(other) == null) : (at = next[at].?) {
+            const with_new = tree.sharedParts(name, all[at].name());
+            if (with_new >= most or (most == shared and tree.sharedParts(name_before, all[at].name()) >= shared)) place = at;
+            most = @max(most, with_new);
+        }
+        // Not between two whose names are more like each other
+        while (place != end and next[place].? != end) : (place = next[place].?) {
+            const here, const after = .{ all[place].name(), all[next[place].?].name() };
+            if (tree.sharedParts(here, after) <= tree.sharedParts(here, name)) break;
+        }
+        return place;
+    }
+
     // --- conflicts ---
 
     /// Note that both sides changed the value that the path leads to.
@@ -591,11 +749,8 @@ const Merger = struct {
         self.conflicts += 1;
         if (self.conflicts > max_said) return;
         for (self.path.items, 0..) |step, index| {
-            const is_simple = for (step.name) |letter| {
-                if (letter <= ' ' or letter == '.' or letter == '"' or letter == 127) break false;
-            } else step.name.len > 0;
             if (step.is_item) try self.said.append(self.arena, '[') else if (index > 0) try self.said.append(self.arena, '.');
-            if (is_simple) try self.said.appendSlice(self.arena, step.name) else try self.said.print(self.arena, "{f}", .{std.json.fmt(step.name, .{})});
+            try self.said.appendSlice(self.arena, step.name);
             if (step.is_item) try self.said.append(self.arena, ']');
         }
         try self.said.print(self.arena, "{s}" ++ format ++ "\n", .{if (self.path.items.len > 0) ": " else ""} ++ values);

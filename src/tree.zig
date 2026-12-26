@@ -15,6 +15,26 @@ pub const Document = struct {
     whole: Entry,
     /// In the order of the text
     comments: []const Comment,
+
+    /// Sum over the comments in a part of the text
+    pub fn notesIn(self: *const Document, from: usize, to: usize) Hash {
+        const first = std.sort.lowerBound(Comment, self.comments, from, struct {
+            fn order(wanted: usize, comment: Comment) std.math.Order {
+                return std.math.order(wanted, comment.start);
+            }
+        }.order);
+        var sum: Hash = 0;
+        for (self.comments[first..]) |comment| {
+            if (comment.start >= to) break;
+            sum +%= hashOf('c', &.{std.mem.trim(u8, self.text[comment.start..comment.end], &std.ascii.whitespace)});
+        }
+        return sum;
+    }
+
+    /// The same for two entries with the same value and comments
+    pub fn sumOf(self: *const Document, entry: *const Entry) Hash {
+        return entry.value.value +% self.notesIn(entry.start, entry.end);
+    }
 };
 
 pub const Comment = struct {
@@ -26,6 +46,8 @@ pub const Comment = struct {
 
 pub const Node = struct {
     kind: Kind,
+    /// Whether commas and brackets or the ends of lines are around the entries
+    style: enum { commas, lines } = .commas,
     start: usize,
     /// The entries are between these two, with their white space and comments.
     open: usize,
@@ -49,8 +71,10 @@ pub const Node = struct {
 /// A value with its key and all text up to the next entry. A comma can come between `stop` and
 /// `rest`.
 pub const Entry = struct {
-    /// The key without quotes and the like. Nothing in a list.
+    /// The key as `nameOf` writes it. Nothing in a list.
     name: []const u8 = "",
+    /// Whether it has a header (TOML). Then it comes after all entries that have none.
+    is_section: bool = false,
     /// White space and comments start here
     start: usize,
     key: usize,
@@ -60,6 +84,55 @@ pub const Entry = struct {
     /// After a comment on the same line
     end: usize,
 };
+
+/// One way to write a key of several parts, such as `tool."a b".c`.
+pub fn nameOf(arena: Allocator, parts: []const []const u8) Allocator.Error![]const u8 {
+    var name: std.ArrayList(u8) = .empty;
+    for (parts, 0..) |part, index| {
+        const is_simple = for (part) |letter| {
+            if (letter <= ' ' or letter == '.' or letter == '"' or letter == 127) break false;
+        } else part.len > 0;
+        if (index > 0) try name.append(arena, '.');
+        if (is_simple) try name.appendSlice(arena, part) else try name.print(arena, "{f}", .{std.json.fmt(part, .{})});
+    }
+    return name.items;
+}
+
+/// The names above such a key, for example `a` and `a.b` for `a.b.c`
+pub const NamesAbove = struct {
+    name: []const u8,
+    at: usize = 0,
+
+    pub fn next(self: *NamesAbove) ?[]const u8 {
+        if (self.name.len == 0) return null;
+        const end = partEnd(self.name, self.at);
+        if (end == self.name.len) return null;
+        self.at = end + 1;
+        return self.name[0..end];
+    }
+};
+
+/// How many parts two names have in common at their start
+pub fn sharedParts(a: []const u8, b: []const u8) usize {
+    var count: usize = 0;
+    var at: usize = 0;
+    while (at < a.len and at < b.len) : (count += 1) {
+        const end = partEnd(a, at);
+        if (end != partEnd(b, at) or !std.mem.eql(u8, a[at..end], b[at..end])) break;
+        at = end + 1;
+    }
+    return count;
+}
+
+/// Where the part of a name ends that begins at `from`. A part in quotes can have dots.
+pub fn partEnd(name: []const u8, from: usize) usize {
+    var at = from;
+    if (at < name.len and name[at] == '"') {
+        at += 1;
+        while (name[at] != '"') at += if (name[at] == '\\') 2 else 1;
+    }
+    return std.mem.findScalarPos(u8, name, at, '.') orelse name.len;
+}
 
 // --- comparing ---
 
@@ -111,7 +184,7 @@ pub const Reader = struct {
     count: usize = 0,
 
     /// Files from agents must not end the program with a full stack or without memory.
-    const max_depth = 200;
+    pub const max_depth = 200;
     const max_entries = 500_000;
 
     pub fn peek(self: *const Reader) u8 {
@@ -146,7 +219,7 @@ pub const Reader = struct {
     }
 
     /// Go over comments at the end of this line. They are about what comes before them.
-    fn skipLineComments(self: *Reader, format: anytype) Error!void {
+    pub fn skipLineComments(self: *Reader, format: anytype) Error!void {
         const start = self.at;
         const known = self.comments.items.len;
         var end = start;
@@ -163,6 +236,54 @@ pub const Reader = struct {
                 break :start start;
             },
         };
+    }
+
+    /// Where the text before a key begins that is about it. Comments with an empty line after
+    /// them are about what comes before.
+    pub fn leadOf(self: *const Reader, from: usize, key: usize) usize {
+        var below = key;
+        var count = self.comments.items.len;
+        while (count > 0 and self.comments.items[count - 1].start >= from) : (count -= 1) {
+            const comment = self.comments.items[count - 1];
+            if (std.mem.countScalar(u8, self.text[comment.end..below], '\n') > 1) return comment.end;
+            below = comment.start;
+        }
+        return from;
+    }
+
+    /// Read an escape such as `\n` or `\u00e9`, and add what it stands for to `out`. `known` has
+    /// the letters that can follow the backslash.
+    pub fn readEscape(self: *Reader, out: *std.ArrayList(u8), known: []const u8) Error!void {
+        const letter = if (self.at + 1 < self.text.len) self.text[self.at + 1] else 0;
+        if (letter == 0 or std.mem.findScalar(u8, known, letter) == null) return error.Unreadable;
+        self.at += 2;
+        const digits = self.text[self.at..@min(self.text.len, self.at + @as(usize, switch (letter) {
+            'x' => 2,
+            'u' => 4,
+            'U' => 8,
+            else => 0,
+        }))];
+        var code: u32 = switch (letter) {
+            '0', 'x', 'u', 'U' => 0,
+            'a' => 7,
+            'b' => 8,
+            't' => 9,
+            'n' => 10,
+            'v' => 11,
+            'f' => 12,
+            'r' => 13,
+            'e' => 27,
+            'N' => 0x85,
+            '_' => 0xa0,
+            'L' => 0x2028,
+            'P' => 0x2029,
+            else => letter,
+        };
+        for (digits) |digit| code = code *% 16 + (std.fmt.charToDigit(digit, 16) catch return error.Unreadable);
+        self.at += digits.len;
+        var bytes: [4]u8 = undefined;
+        const count = std.unicode.utf8Encode(std.math.cast(u21, code) orelse return error.Unreadable, &bytes) catch return error.Unreadable;
+        try out.appendSlice(self.arena, bytes[0..count]);
     }
 
     /// Read the map or list that begins here with a bracket. `format` reads keys and values.
@@ -196,10 +317,13 @@ pub const Reader = struct {
         }
         const close = if (entries.items.len > 0) entries.last().?.end else open;
         self.at += 1;
-        return self.finish(kind, .{ start, open, close, self.at }, entries.items, has_comma and entries.items.len > 0);
+        var node = try self.finish(kind, .{ start, open, close, self.at }, entries.items);
+        node.ends_with_comma = has_comma and entries.items.len > 0;
+        return node;
     }
 
-    pub fn finish(self: *Reader, kind: Node.Kind, places: [4]usize, entries: []const Entry, ends_with_comma: bool) Error!Node {
+    /// Put the entries of a map or list together. `places` are its start, `open`, `close` and end.
+    pub fn finish(self: *Reader, kind: Node.Kind, places: [4]usize, entries: []const Entry) Error!Node {
         self.count += entries.len;
         if (self.count > max_entries) return error.TooLarge;
         var sum: Sum = .{ .kind = kind };
@@ -221,7 +345,6 @@ pub const Reader = struct {
             .end = places[3],
             .value = sum.end(),
             .entries = entries,
-            .ends_with_comma = ends_with_comma,
             .column = if (entries.len > 0) columnOf(self.text, entries[0].key) else null,
         };
     }

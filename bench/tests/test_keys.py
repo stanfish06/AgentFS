@@ -17,6 +17,7 @@ from .documents import (
     Format,
     Model,
     Plain,
+    Space,
     Style,
     Unsure,
     agrees,
@@ -70,6 +71,7 @@ def check(files: Files, format: Format, seed: int) -> str:
     for side in (own, their):
         for _ in range(rng.randrange(1, 6)):
             author.change(side)
+    base, own, their = (format.shape(version, seed) for version in (base, own, their))
     style = format.style(rng, has_comments)
     styles = [style] + [
         format.style(rng, has_comments) if rng.random() < 0.15 else style for _ in range(2)
@@ -87,7 +89,12 @@ def check(files: Files, format: Format, seed: int) -> str:
         if has_one_look and (is_merged or not model.is_unsure) and is_exact(expected):
             arranged = arrange(expected, format.read(text))
             assert isinstance(arranged, dict)
-            assert text == write(format, arranged, style)
+            wanted = write(format, arranged, style)
+            if any(isinstance(each.value, Space) for each in walk(expected)):
+                # Each side can have put a name with the same start at another place
+                assert sorted(text.splitlines()) == sorted(wanted.splitlines())
+            else:
+                assert text == wanted
     except AssertionError:
         for name, part in zip(("base", "own", "their", "made"), (*texts, text), strict=True):
             print(f"--- {name}\n{part}")

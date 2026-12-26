@@ -20,6 +20,7 @@ pub const server = @import("server.zig");
 pub const steps = @import("steps.zig");
 pub const store = @import("store.zig");
 pub const sys = @import("sys.zig");
+pub const toml = @import("toml.zig");
 pub const tree = @import("tree.zig");
 pub const write = @import("write.zig");
 
@@ -44,6 +45,7 @@ test {
     _ = steps;
     _ = store;
     _ = sys;
+    _ = toml;
     _ = tree;
     _ = write;
 }

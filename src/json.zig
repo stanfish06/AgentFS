@@ -34,7 +34,7 @@ pub fn readKey(reader: *Reader) Error![]const u8 {
     if (reader.peek() != ':') return error.Unreadable;
     reader.at += 1;
     try reader.skip(@This());
-    return name;
+    return tree.nameOf(reader.arena, &.{name});
 }
 
 pub fn readValue(reader: *Reader) Error!tree.Node {
