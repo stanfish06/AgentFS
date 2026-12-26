@@ -138,6 +138,8 @@ test "merge" {
         .{ .base = "{}", .own = "{\"a\": {\"x\": 1}}", .their = "{\"a\": {\"y\": 2}}", .result = "{\"a\": {\"x\": 1, \"y\": 2}}" },
         .{ .base = "{}", .own = "{\"a\": {}}", .their = "{\"a\": {\"y\": 2}}", .result = "{\"a\": {\"y\": 2}}" },
         .{ .base = "{}", .own = "{\"a\": {}}", .their = "{\"a\": 2}", .result = "{\"a\": {}}", .says = "a: {} in own, 2 in their\n" },
+        .{ .base = "{\"a\": null}", .own = "{\"a\": {\"x\": 1}}", .their = "{\"a\": {\"y\": 2}}", .result = "{\"a\": {\"x\": 1, \"y\": 2}}" },
+        .{ .base = "{\"a\": null}", .own = "{\"a\": {}}", .their = "{\"a\": 2}", .result = "{\"a\": {}}", .says = "a: {} in own, 2 in their\n" },
         // Another way to write the same
         .{ .base = "{\"a\": \"é\", \"b\": 1}", .own = "{\"a\": \"\\u00e9\", \"b\": 1}", .their = "{\"a\": \"e\", \"b\": 1}", .result = "{\"a\": \"e\", \"b\": 1}" },
         // Items with an id, in another order

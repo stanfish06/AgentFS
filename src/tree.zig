@@ -150,6 +150,9 @@ pub fn hashOf(kind: u8, parts: []const []const u8) Hash {
     return hash.finalInt();
 }
 
+/// The hash of null
+pub const no_value = hashOf('n', &.{"null"});
+
 /// The hash of a map or a list. The order counts only in a list.
 pub const Sum = struct {
     kind: Node.Kind,

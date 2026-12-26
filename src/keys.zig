@@ -440,8 +440,12 @@ const Merger = struct {
         try self.copy(side, spans.get(side), shifts.get(side));
     }
 
-    fn mergeValue(self: *Merger, nodes: Nodes, shifts: Shifts) Error!Hash {
-        const base, const own, const their = .{ nodes.base, nodes.own, nodes.their };
+    fn mergeValue(self: *Merger, versions: Nodes, shifts: Shifts) Error!Hash {
+        const own, const their = .{ versions.own, versions.their };
+        // Two maps in the place of null are like two new ones
+        const is_new = versions.base.value == tree.no_value and own.kind == .map and their.kind == .map;
+        const base = if (is_new) &nothing.value else versions.base;
+        const nodes: Nodes = .{ .base = base, .own = own, .their = their };
         // Some of the changes in a table can be among those that do not fit
         const is_whole = if (self.table) |table| table.broken.count() == 0 else true;
         if (is_whole) if (self.pickText(.{

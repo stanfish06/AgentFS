@@ -248,6 +248,9 @@ class Model:
             return own
         if own == base:
             return their
+        if base is None and isinstance(own, dict) and isinstance(their, dict):
+            # Like two new maps
+            base = {}
         if isinstance(base, dict) and isinstance(own, dict) and isinstance(their, dict):
             return type(own)(self.merge_maps(base, own, their, path))
         if isinstance(base, list) and isinstance(own, list) and isinstance(their, list):
@@ -658,6 +661,28 @@ def quoted(value: Scalar, style: Style) -> str:
 # --- JSON ---
 
 
+def with_null(document: dict[str, Entry], seed: int) -> dict[str, Entry]:
+    """The document with null in the place of some empty maps. It depends on the name alone, so all
+    versions have the same."""
+
+    def shape(value: Value) -> Value:
+        if isinstance(value, list):
+            return [with_value(item, shape(item.value)) for item in value]
+        if not isinstance(value, dict):
+            return value
+        return {
+            name: with_value(
+                entry, None if entry.value == {} and is_null(name) else shape(entry.value)
+            )
+            for name, entry in value.items()
+        }
+
+    def is_null(name: str) -> bool:
+        return random.Random(f"{seed} {name}").random() < 0.5
+
+    return {name: with_value(entry, shape(entry.value)) for name, entry in document.items()}
+
+
 def json_style(author: random.Random, has_comments: bool) -> Style:
     return Style(
         step=author.choice(["  ", "    ", "\t"]),
@@ -841,7 +866,7 @@ class Format:
 FORMATS = {
     each.name: each
     for each in (
-        Format("json", json_style, to_json, from_json),
+        Format("json", json_style, to_json, from_json, shape=with_null),
         Format("toml", toml_style, to_toml, tomllib.loads, shape=in_toml),
     )
 }
