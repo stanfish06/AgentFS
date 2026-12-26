@@ -87,6 +87,8 @@ def check(files: Files, format: Format, seed: int) -> str:
         judge(format, model, expected, is_merged, text, said)
         # A comment decides whether a short list has one line, and each side can have another one
         has_one_look = styles == [style] * 3 and not (has_comments and style.has_short_lists)
+        # Empty lines between the entries show only where there are two
+        has_one_look &= not style.has_gaps or max(len(own), len(their)) > 1
         if has_one_look and (is_merged or not model.is_unsure) and is_exact(expected):
             arranged = arrange(expected, format.read(text))
             assert isinstance(arranged, dict)

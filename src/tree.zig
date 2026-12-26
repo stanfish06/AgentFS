@@ -46,8 +46,7 @@ pub const Comment = struct {
 
 pub const Node = struct {
     kind: Kind,
-    /// Whether commas and brackets or the ends of lines are around the entries
-    style: enum { commas, lines } = .commas,
+    style: Style = .commas,
     start: usize,
     /// The entries are between these two, with their white space and comments.
     open: usize,
@@ -55,6 +54,8 @@ pub const Node = struct {
     end: usize,
     /// The same for two values that mean the same, whatever their text looks like
     value: Hash,
+    /// Of an anchor and a tag (YAML). They are a part of `value`.
+    marks: Hash = 0,
     entries: []const Entry = &.{},
     /// Whether a comma comes after the last entry too
     ends_with_comma: bool = false,
@@ -62,6 +63,16 @@ pub const Node = struct {
     column: ?usize = null,
 
     pub const Kind = enum { scalar, map, list };
+
+    /// How the entries of a map or list are kept apart
+    pub const Style = enum {
+        /// They are in brackets, with commas between them.
+        commas,
+        /// Each one has lines of its own, up to the next header (TOML).
+        lines,
+        /// Each one has lines of its own, and all start at the same column (YAML).
+        columns,
+    };
 
     pub fn scalar(start: usize, end: usize, value: Hash) Node {
         return .{ .kind = .scalar, .start = start, .open = end, .close = end, .end = end, .value = value };
@@ -152,6 +163,11 @@ pub fn hashOf(kind: u8, parts: []const []const u8) Hash {
 
 /// The hash of null
 pub const no_value = hashOf('n', &.{"null"});
+
+/// The hash of a value with an anchor or a tag
+pub fn withMarks(value: Hash, marks: Hash) Hash {
+    return if (marks == 0) value else hashOf('m', &.{ std.mem.asBytes(&marks), std.mem.asBytes(&value) });
+}
 
 /// The hash of a map or a list. The order counts only in a list.
 pub const Sum = struct {
@@ -354,7 +370,7 @@ pub const Reader = struct {
 
     /// Null when something else than spaces is before it in its line. Looks at no more than
     /// these, because a whole file can be one line.
-    fn columnOf(text: []const u8, at: usize) ?usize {
+    pub fn columnOf(text: []const u8, at: usize) ?usize {
         const line = std.mem.trimEnd(u8, text[0..at], " ").len;
         return if (line == 0 or text[line - 1] == '\n') at - line else null;
     }

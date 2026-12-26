@@ -43,7 +43,7 @@ fn namesBy(arena: Allocator, key: []const u8, version: Version) Allocator.Error!
             if (std.mem.eql(u8, entry.name, key)) break entry.value;
         } else return null;
         if (item.value.kind != .map or value.kind != .scalar or value.start == value.end) return null;
-        const text = std.mem.trim(u8, version.text[value.start..value.end], "\"'");
+        const text = std.mem.trim(u8, std.mem.trim(u8, version.text[value.start..value.end], " \n"), "\"'");
         const name = try std.fmt.allocPrint(arena, "{s}={s}", .{ key, text });
         if ((try known.getOrPut(arena, name)).found_existing) return null;
     }

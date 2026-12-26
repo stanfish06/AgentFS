@@ -23,6 +23,7 @@ pub const sys = @import("sys.zig");
 pub const toml = @import("toml.zig");
 pub const tree = @import("tree.zig");
 pub const write = @import("write.zig");
+pub const yaml = @import("yaml.zig");
 
 test {
     _ = btrfs;
@@ -48,4 +49,5 @@ test {
     _ = toml;
     _ = tree;
     _ = write;
+    _ = yaml;
 }

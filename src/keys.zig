@@ -11,6 +11,7 @@ const steps = @import("steps.zig");
 const tables = @import("tables.zig");
 const toml = @import("toml.zig");
 const tree = @import("tree.zig");
+const yaml = @import("yaml.zig");
 const Allocator = std.mem.Allocator;
 const Document = tree.Document;
 const Entry = tree.Entry;
@@ -18,7 +19,7 @@ const Hash = tree.Hash;
 const Node = tree.Node;
 
 pub const command = "merge-keys";
-pub const Format = enum { json, toml };
+pub const Format = enum { json, toml, yaml };
 
 const has_conflicts = 1;
 /// Bytes in a version. More is merged by lines.
@@ -142,6 +143,7 @@ fn read(arena: Allocator, format: Format, text: []const u8, place: *usize) tree.
     const whole = try switch (format) {
         .json => json.read(&reader),
         .toml => toml.read(&reader),
+        .yaml => yaml.read(&reader),
     };
     return .{ .text = text, .whole = whole, .comments = reader.comments.items };
 }
@@ -259,9 +261,9 @@ const Merger = struct {
         while (std.mem.findScalarPos(u8, text[0..span.to], from, '\n')) |end| {
             try self.put(text[from .. end + 1]);
             from = end + 1;
-            // The span can end before the line does
+            // The span can end before the line does. Spaces alone can be a line of a text in YAML
             const spaces = text.len - from - std.mem.trimStart(u8, text[from..], " ").len;
-            const is_empty = from + spaces == text.len or text[from + spaces] == '\n' or text[from + spaces] == '\r';
+            const is_empty = from == text.len or text[from] == '\n' or text[from] == '\r';
             if (shift > 0 and !is_empty) {
                 try self.out.appendNTimes(self.arena, ' ', @intCast(shift));
             } else if (shift < 0) from += @min(spaces, span.to - from, @as(usize, @intCast(-shift)));
@@ -288,7 +290,7 @@ const Merger = struct {
     fn copyLead(self: *Merger, side: Side, entry: *const Entry, place: Place) Error!void {
         const span: Span = .{ .from = entry.start, .to = entry.key };
         const text = self.textOf(side, span);
-        if (place.containers) |containers| if (containers.own.style == .lines) {
+        if (place.containers) |containers| if (containers.get(place.layout).style != .commas) {
             return self.copyLineLead(side, entry, place, containers);
         } else if (isSpace(text)) {
             const from = place.layout;
@@ -308,26 +310,34 @@ const Merger = struct {
         if (entry.is_section and entry.value.kind == .list) return;
         const span: Span = .{ .from = entry.start, .to = entry.key };
         const shift = place.shifts.get(side);
-        if (entry.is_section and containers.own.kind == .list and place.is_first) {
+        const layout = containers.get(place.layout);
+        if (entry.is_section and layout.kind == .list and place.is_first) {
             try self.startTable(side, entry);
             return self.copy(side, span, shift);
         }
         const space = self.lineSpace(side, entry);
-        const entries = containers.get(place.layout).entries;
-        const neighbour = if (place.is_first)
-            self.lineSpace(place.layout, &entries[0])
-        else if (entry.start == containers.get(side).open)
-            self.findSpace(place.layout, entries, entry.is_section)
-        else
-            return self.copy(side, span, shift);
-        const is_same = place.is_first and entry.start == containers.get(side).open and self.hasLine(side, space) == self.hasLine(place.layout, neighbour);
+        const was_first = entry.start == containers.get(side).open;
+        if (!place.is_first and !was_first) return self.copy(side, span, shift);
+        var from = place.layout;
+        var neighbour = if (place.is_first) self.lineSpace(from, &layout.entries[0]) else self.findSpace(from, layout.entries, entry.is_section);
+        if (neighbour == null and !place.is_first) {
+            from = if (from == .own) .their else .own;
+            neighbour = self.findSpace(from, containers.get(from).entries, entry.is_section);
+        }
+        const is_same = place.is_first and was_first and self.hasLine(side, space) and self.hasLine(from, neighbour);
         if (is_same or (neighbour == null and self.hasLine(side, space))) return self.copy(side, span, shift);
 
-        if (neighbour) |known| {
-            try self.copy(place.layout, known, place.shifts.get(place.layout));
+        const column = @as(isize, @intCast(layout.column orelse 0)) + place.shifts.get(place.layout);
+        if (layout.style == .columns) {
+            // It has to start at the column of the others, and the comments of a neighbour need not
+            const text = if (neighbour) |known| self.textOf(from, known) else "\n";
+            try self.put(text[0..if (std.mem.findScalarLast(u8, text, '\n')) |line| line + 1 else 0]);
+            const line = if (std.mem.findScalarLast(u8, self.out.items, '\n')) |end| end + 1 else 0;
+            try self.out.appendNTimes(self.arena, ' ', @as(usize, @intCast(@max(0, column))) -| (self.out.items.len - line));
+        } else if (neighbour) |known| {
+            try self.copy(from, known, place.shifts.get(from));
         } else if (!place.is_first) {
             try self.put(if (entry.is_section) "\n\n" else "\n");
-            const column = @as(isize, @intCast(containers.get(place.layout).column orelse 0)) + place.shifts.get(place.layout);
             if (!entry.is_section) try self.out.appendNTimes(self.arena, ' ', @intCast(@max(0, column)));
         }
         try self.copy(side, .{ .from = if (space) |known| known.to else entry.start, .to = entry.key }, shift);
@@ -370,9 +380,11 @@ const Merger = struct {
         return .{ .from = entry.start + std.mem.trimEnd(u8, text, " \t").len, .to = entry.key };
     }
 
-    /// Whether the entries have lines of their own. Null when there are none.
+    /// Whether the first entry has a line of its own. Null when there is none.
     fn hasLines(self: *const Merger, side: Side, node: *const Node) ?bool {
         if (node.entries.len == 0) return null;
+        // In YAML it can be in the line of a dash
+        if (node.style == .columns) return self.hasLine(side, self.lineSpace(side, &node.entries[0]));
         const lead: Span = .{ .from = node.entries[0].start, .to = node.entries[0].key };
         return std.mem.findScalar(u8, self.textOf(side, lead), '\n') != null;
     }
@@ -420,6 +432,7 @@ const Merger = struct {
             .own = .{ .from = own.key, .to = own.value.start },
             .their = .{ .from = their.key, .to = their.value.start },
         }, place.shifts);
+        const start = self.out.items.len;
         const value = try self.mergeValue(.{ .base = &base.value, .own = &own.value, .their = &their.value }, place.shifts);
         try self.mergeNotes(.{
             .base = .{ .from = base.value.end, .to = base.stop },
@@ -427,11 +440,19 @@ const Merger = struct {
             .their = .{ .from = their.value.end, .to = their.stop },
         }, place.shifts);
         if (place.has_comma) try self.put(",");
-        try self.mergeNotes(.{
+        const after: Three(Span) = .{
             .base = .{ .from = base.rest, .to = base.end },
             .own = .{ .from = own.rest, .to = own.end },
             .their = .{ .from = their.rest, .to = their.end },
-        }, place.shifts);
+        };
+        // In YAML, a comment after the lines of a map or a text would be one of its last line, or a
+        // part of the text. It goes to the line of the key.
+        const made = std.mem.trimStart(u8, self.out.items[start..], " ");
+        if (place.containers != null and made.len > 0 and std.mem.findScalar(u8, "\n|>", made[0]) != null) {
+            const side = self.pickNotes(after) orelse try self.clashInComment();
+            const line = std.mem.findScalarPos(u8, self.out.items, start, '\n') orelse self.out.items.len;
+            try self.out.insertSlice(self.arena, line, self.textOf(side, after.get(side)));
+        } else try self.mergeNotes(after, place.shifts);
         return value;
     }
 
@@ -448,13 +469,16 @@ const Merger = struct {
         const nodes: Nodes = .{ .base = base, .own = own, .their = their };
         // Some of the changes in a table can be among those that do not fit
         const is_whole = if (self.table) |table| table.broken.count() == 0 else true;
-        if (is_whole) if (self.pickText(.{
+        // In YAML a value can have no text, like what is not there
+        if (is_whole and base.value != nothing.value.value) if (self.pickText(.{
             .base = .{ .from = base.start, .to = base.end },
             .own = .{ .from = own.start, .to = own.end },
             .their = .{ .from = their.start, .to = their.end },
         })) |side| return self.copyValue(side, nodes.get(side), shifts);
         var why: ?[]const u8 = null;
-        if (base.kind == own.kind and own.kind == their.kind and own.style == their.style) switch (own.kind) {
+        // In YAML it has brackets when it is empty
+        const is_alike = own.style == their.style or own.entries.len == 0 or their.entries.len == 0;
+        if (base.kind == own.kind and own.kind == their.kind and is_alike) switch (own.kind) {
             .map => return self.mergeEntries(nodes, .{
                 .base = try self.keysOf(base),
                 .own = try self.keysOf(own),
@@ -561,18 +585,31 @@ const Merger = struct {
         }.isBefore);
 
         // Both sides can have moved the lines of the whole map
+        const layout = self.pickLook(nodes, hasLines);
+        const style = nodes.get(layout).style;
         var shifts = above;
-        if (nodes.own.column != null and nodes.their.column != null) {
-            shifts.their = @as(isize, @intCast(nodes.own.column.?)) + above.own - @as(isize, @intCast(nodes.their.column.?));
-        }
-        try self.mergeNotes(.{
+        if (nodes.own.column) |own_column| if (nodes.their.column) |their_column| {
+            const columns: Shifts = .{ .own = @intCast(own_column), .their = @intCast(their_column) };
+            const column = columns.get(layout) + above.get(layout);
+            shifts = .{ .own = column - columns.own, .their = column - columns.their };
+        };
+        // In YAML a map or list without entries needs brackets
+        const is_empty = style == .columns and kept.items.len == 0;
+        const is_whole = self.path.items.len == 0;
+        if (is_empty and !is_whole) try self.put(if (is_map) " {}" else " []");
+        const open: Three(Span) = .{
             .base = .{ .from = nodes.base.start, .to = nodes.base.open },
             .own = .{ .from = nodes.own.start, .to = nodes.own.open },
             .their = .{ .from = nodes.their.start, .to = nodes.their.open },
-        }, above);
+        };
+        const has_one_style = nodes.own.style == nodes.their.style;
+        if (has_one_style) try self.mergeNotes(open, above) else try self.copy(layout, open.get(layout), above.get(layout));
+        if (is_empty and is_whole) {
+            if (self.out.items.len > 0) try self.put("\n");
+            try self.put(if (is_map) "{}" else "[]");
+        }
         var sum: tree.Sum = .{ .kind = nodes.own.kind };
-        const layout = self.pickLook(nodes, hasLines);
-        const has_commas = nodes.own.style == .commas;
+        const has_commas = style == .commas;
         const ends_with_comma = nodes.get(self.pickLook(nodes, endsWithComma)).ends_with_comma;
         for (kept.items, 0..) |each, index| {
             const name, const slot = .{ slots.keys()[each.index], slots.values()[each.index] };
@@ -600,15 +637,26 @@ const Merger = struct {
             .own = .{ .from = nodes.own.close, .to = nodes.own.end },
             .their = .{ .from = nodes.their.close, .to = nodes.their.end },
         };
-        if (!has_commas) {
-            try self.mergeNotes(close, above);
+        if (!has_one_style) {
+            try self.copy(layout, close.get(layout), shifts.get(layout));
+        } else if (!has_commas) {
+            try self.mergeNotes(close, shifts);
         } else if (kept.items.len == 0 and self.isEmpty(.own, close.own) and self.isEmpty(.their, close.their)) {
             // Without entries, only a comment needs lines
             try self.copy(.own, .{ .from = close.own.to - 1, .to = close.own.to }, above.own);
         } else if (self.isEmpty(.own, close.own) and self.isEmpty(.their, close.their)) {
             try self.copy(layout, close.get(layout), above.get(layout));
         } else try self.mergeNotes(close, above);
-        return sum.end();
+        return tree.withMarks(sum.end(), try self.mergeMarks(nodes));
+    }
+
+    /// The anchor and the tag that a map or list gets
+    fn mergeMarks(self: *Merger, nodes: Nodes) Error!Hash {
+        const base, const own, const their = .{ nodes.base.marks, nodes.own.marks, nodes.their.marks };
+        if (own == their or their == base) return own;
+        if (own == base) return their;
+        try self.clash("both sides changed the anchor or the tag", .{});
+        return own;
     }
 
     /// Add the names of all tables whose changes do not fit together. What the view has there stays.
@@ -826,7 +874,8 @@ const Merger = struct {
 
     /// The text of a value when it is short
     fn quote(self: *Merger, side: Side, node: *const Node) Error![]const u8 {
-        const text = self.textOf(side, .{ .from = node.start, .to = node.end });
+        const text = std.mem.trim(u8, self.textOf(side, .{ .from = node.start, .to = node.end }), " \n");
+        if (text.len == 0) return "nothing";
         return if (text.len <= 60 and std.mem.findScalar(u8, text, '\n') == null) text else "a longer value";
     }
 

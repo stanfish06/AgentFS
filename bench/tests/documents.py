@@ -12,6 +12,8 @@ import tomllib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
+import yaml
+
 type Scalar = str | int | float | None
 type Value = Scalar | dict[str, Entry] | list[Entry]
 # The same without comments, as a parser reads it
@@ -52,6 +54,14 @@ class Dotted(Space):
 
 class Tables(list[Entry]):
     """A list of tables with headers. Without any it is not there."""
+
+
+class Block(dict[str, Entry]):
+    """A map of YAML without brackets"""
+
+
+class BlockList(list[Entry]):
+    """A list of YAML without brackets"""
 
 
 def plain(value: Value) -> Plain:
@@ -604,6 +614,15 @@ class Style:
     is_ascii: bool = False
     has_single_quotes: bool = False
     line_end: str = "\n"
+    # Only for YAML: what is before a list in a map and before the text of an item, empty lines
+    # between the outermost entries, a line with dashes at the start, texts that go over several
+    # lines, and quotes around all texts
+    list_step: str = ""
+    dash: str = "- "
+    has_gaps: bool = False
+    has_marker: bool = False
+    has_long_texts: bool = False
+    has_quotes: bool = False
 
 
 @dataclass
@@ -849,6 +868,138 @@ def lines_with_keys(table: dict[str, Entry], start: str, style: Style) -> Iterat
             yield f"{key} = {in_brackets(entry.value, style, ON_TOML_LINE)}{after}"
 
 
+# --- YAML ---
+
+
+# What is put after some of the texts
+MORE_LINES = ["", "", "", "\n", "\n\n  deeper\n  \nlast", "\n\n"]
+
+
+def in_yaml(document: dict[str, Entry], seed: int) -> dict[str, Entry]:
+    """The document with brackets around some maps and lists, texts of several lines, and nothing
+    in the place of some empty texts and maps. It depends on the name alone, so all versions have
+    the same."""
+
+    def pick[T](name: str, forms: list[T]) -> T:
+        return random.Random(f"{seed} {name}").choice(forms)
+
+    def shape(name: str, entry: Entry, in_block: bool) -> Entry:
+        value = entry.value
+        in_block = in_block and pick(name, [True, True, False])
+        if value == {} and not name.endswith("[]") and pick(name, [True, False]):
+            value = None
+        elif isinstance(value, dict):
+            entries = ((key, shape(key, each, in_block)) for key, each in value.items())
+            value = Block(entries) if in_block else dict(entries)
+        elif isinstance(value, list):
+            items = (shape(name + "[]", each, in_block) for each in value)
+            value = BlockList(items) if in_block else list(items)
+        elif isinstance(value, str) and value.startswith("text"):
+            value += pick(name, MORE_LINES)
+        elif value == "" and pick(name, [True, False]):
+            value = None
+        after = "" if isinstance(value, str) and "\n" in value else entry.after
+        return Entry(value, entry.before, after)
+
+    return Block((name, shape(name, entry, True)) for name, entry in document.items())
+
+
+def yaml_style(author: random.Random, has_comments: bool) -> Style:
+    step = author.choice(["  ", "    "])
+    return Style(
+        step=step,
+        has_short_lists=author.random() < 0.5,
+        has_last_comma=author.random() < 0.5,
+        is_ascii=author.random() < 0.2,
+        has_single_quotes=author.random() < 0.5,
+        line_end="\r\n" if author.random() < 0.1 else "\n",
+        list_step=author.choice(["", step]),
+        dash=author.choice(["- ", "- ", "-   "]),
+        has_gaps=author.random() < 0.3,
+        has_marker=author.random() < 0.2,
+        has_long_texts=author.random() < 0.5,
+        has_quotes=author.random() < 0.3,
+    )
+
+
+# What programs can take for something else than a text
+YAML_WORDS = {"null", "true", "false", "yes", "no", "on", "off", "y", "n"}
+
+
+def yaml_scalar(value: Scalar, style: Style) -> str:
+    if not isinstance(value, str):
+        return quoted(value, style)
+    is_simple = re.fullmatch(r"[a-z]([\w /.-]*\w)?", value, re.ASCII) and value not in YAML_WORDS
+    if is_simple and not style.has_quotes:
+        return value
+    if style.has_single_quotes and value.isprintable():
+        return "'" + value.replace("'", "''") + "'"
+    return quoted(value, style)
+
+
+IN_YAML = Notation("#", lambda name, style: yaml_scalar(name, style) + ": ", yaml_scalar)
+
+
+def to_yaml(document: dict[str, Entry], style: Style) -> str:
+    parts = ["\n".join(yaml_lines(Block([each]), "", style)) for each in document.items()]
+    text = ("\n\n" if style.has_gaps else "\n").join(parts) or "{}"
+    return ("---\n" if style.has_marker else "") + text + "\n"
+
+
+def yaml_lines(value: Block | BlockList, indent: str, style: Style) -> Iterator[str]:
+    if isinstance(value, Block):
+        entries = [(yaml_scalar(name, style) + ":", entry) for name, entry in value.items()]
+    else:
+        entries = [("-", entry) for entry in value]
+    for start, entry in entries:
+        yield from (f"{indent}# {note}" for note in entry.before)
+        inner, after = entry.value, f" # {entry.after}" if entry.after else ""
+        if not isinstance(inner, Block | BlockList) or not inner:
+            text = yaml_value(inner, indent, style)
+            # In the lines of a text it would be a part of it
+            head, *rest = text.split("\n") if text.startswith(" |") else [text]
+            yield indent + "\n".join([start + head + after, *rest])
+        elif start == "-":
+            # Its first line is that of the dash
+            first, *rest = yaml_lines(inner, indent + " " * len(style.dash), style)
+            yield from [indent + style.dash + first.lstrip(), *rest]
+        else:
+            yield indent + start + after
+            step = style.list_step if isinstance(inner, BlockList) else style.step
+            yield from yaml_lines(inner, indent + step, style)
+
+
+def yaml_value(value: Value, indent: str, style: Style) -> str:
+    """What comes after a colon or a dash"""
+    if value is None and style.has_long_texts:
+        return ""
+    inner = "\n" + indent + style.step
+    if style.has_long_texts and isinstance(value, str) and re.match(r"\w", value):
+        if re.fullmatch(r"text \d+", value):
+            return " " + yaml_scalar(value, style).replace(" ", inner)
+        if "\n" in value and not value.endswith("\n\n"):
+            lines = value.removesuffix("\n").split("\n")
+            head = " |" if value.endswith("\n") else " |-"
+            return head + "".join(inner + line if line else "\n" for line in lines)
+    return " " + in_brackets(value, style, IN_YAML, indent)
+
+
+class OnceLoader(yaml.SafeLoader):
+    """A key that is there twice is an error."""
+
+
+def read_map(loader: yaml.SafeLoader, node: yaml.MappingNode) -> dict[str, Plain]:
+    pairs = ((loader.construct_object(each, deep=True) for each in pair) for pair in node.value)
+    return no_twice([(name, value) for name, value in pairs])
+
+
+OnceLoader.add_constructor("tag:yaml.org,2002:map", read_map)
+
+
+def from_yaml(text: str) -> Plain:
+    return yaml.load(text, OnceLoader)
+
+
 # --- all of them ---
 
 
@@ -868,5 +1019,6 @@ FORMATS = {
     for each in (
         Format("json", json_style, to_json, from_json, shape=with_null),
         Format("toml", toml_style, to_toml, tomllib.loads, shape=in_toml),
+        Format("yaml", yaml_style, to_yaml, from_yaml, shape=in_yaml),
     )
 }
