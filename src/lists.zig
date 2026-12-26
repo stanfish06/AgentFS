@@ -91,16 +91,18 @@ fn byContent(arena: Allocator, base: []const Entry, own: []const Entry, their: [
     };
 
     // What both deleted, both have to replace by the same
-    var place: usize = 0;
-    var checked: ?usize = null;
-    for (is_common, of_own.in_other, of_their.in_other, 0..) |common, a, b, index| {
-        if (common) place = index + 1;
-        if (a != null or b != null or checked == place) continue;
-        checked = place;
-        const own_there = try newAt(arena, own_names, of_own, own_places, place);
-        const their_there = try newAt(arena, their_names, of_their, their_places, place);
-        if (own_there.len != their_there.len) return .{ .clash = "both sides replaced the same items" };
-        for (own_there, their_there) |x, y| if (!std.mem.eql(u8, x, y)) return .{ .clash = "both sides replaced the same items" };
+    var own_new_here = newFrom(own_names, of_own, 0);
+    var their_new_here = newFrom(their_names, of_their, 0);
+    var is_checked = false;
+    for (of_own.in_other, of_their.in_other) |a, b| {
+        if (a) |index| own_new_here = newFrom(own_names, of_own, index + 1);
+        if (b) |index| their_new_here = newFrom(their_names, of_their, index + 1);
+        defer is_checked = a == null and b == null;
+        if (a != null or b != null or is_checked) continue;
+        const is_same = own_new_here.len == their_new_here.len and for (own_new_here, their_new_here) |x, y| {
+            if (!std.mem.eql(u8, x, y)) break false;
+        } else true;
+        if (!is_same) return .{ .clash = "both sides replaced the same items" };
     }
     const names: Names = .{ .base = base_names, .own = own_names, .their = their_names };
     if (try hasTwins(arena, base, own, their, of_own, of_their, names)) return .{ .clash = "both sides added the same item at different places" };
@@ -126,16 +128,12 @@ fn numbered(arena: Allocator, start: []const u8, count: usize) Allocator.Error![
     return names;
 }
 
-/// The names of the new items at a place.
-fn newAt(arena: Allocator, names: []const []const u8, matches: Matches, places: []const usize, place: usize) Allocator.Error![]const []const u8 {
-    const start, const end = std.sort.equalRange(usize, places, place, struct {
-        fn order(wanted: usize, other: usize) std.math.Order {
-            return std.math.order(wanted, other);
-        }
-    }.order);
-    var found: std.ArrayList([]const u8) = .empty;
-    for (names[start..end], matches.in_base[start..end]) |name, known| if (known == null) try found.append(arena, name);
-    return found.items;
+/// The names of the new items from one on, up to the next that is not new.
+fn newFrom(names: []const []const u8, matches: Matches, start: usize) []const []const u8 {
+    const end = for (matches.in_base[start..], start..) |known, index| {
+        if (known != null) break index;
+    } else names.len;
+    return names[start..end];
 }
 
 /// Whether an item would be there twice that no version has twice.
@@ -178,7 +176,7 @@ const Matches = struct {
         @memset(self.is_anchor, false);
         try self.findCommon(arena, base, other);
         try self.findMoved(arena, base, other);
-        self.findChanged(base, other);
+        try self.findChanged(arena, base, other);
         return self;
     }
 
@@ -286,7 +284,7 @@ const Matches = struct {
     }
 
     /// Between two anchors, as many items as before are the old ones with new values.
-    fn findChanged(self: *const Matches, base: []const Entry, other: []const Entry) void {
+    fn findChanged(self: *const Matches, arena: Allocator, base: []const Entry, other: []const Entry) Allocator.Error!void {
         var from_a: usize = 0;
         var from_b: usize = 0;
         while (from_a < base.len or from_b < other.len) {
@@ -299,7 +297,7 @@ const Matches = struct {
                 for (from_a..a) |i| {
                     if (self.in_other[i] != null) continue;
                     while (self.in_base[j] != null) j += 1;
-                    if (isLike(&base[i].value, &other[j].value)) self.pair(i, j);
+                    if (try isLike(arena, &base[i].value, &other[j].value)) self.pair(i, j);
                     j += 1;
                 }
             }
@@ -314,19 +312,48 @@ const Matches = struct {
     }
 };
 
-/// Whether one can be a new version of the other. In a map, at least half of the entries stay.
-fn isLike(a: *const tree.Node, b: *const tree.Node) bool {
-    if (a.kind != b.kind) return false;
-    if (a.kind == .scalar) return true;
-    var same: usize = 0;
-    for (a.entries, 0..) |entry, index| {
-        if (a.kind == .list) {
-            same += @intFromBool(index < b.entries.len and b.entries[index].value.value == entry.value.value);
-        } else for (b.entries) |other| if (std.mem.eql(u8, entry.name, other.name)) {
-            same += @intFromBool(entry.value.value == other.value.value);
+/// Whether one can be a new version of the other. At least half of a map or list stays.
+fn isLike(arena: Allocator, a: *const tree.Node, b: *const tree.Node) Allocator.Error!bool {
+    return a.kind == b.kind and (a.kind == .scalar or try likeness(arena, a, b) >= 0.5);
+}
+
+/// How much of a value is in another one, from 0 to 1. Each entry of a map or list counts the
+/// same, and one that changed counts for the part of it that stays.
+fn likeness(arena: Allocator, a: *const tree.Node, b: *const tree.Node) Allocator.Error!f64 {
+    if (a.value == b.value) return 1;
+    if (a.kind != b.kind or a.entries.len == 0 or b.entries.len == 0) return 0;
+    var sum: f64 = 0;
+    if (a.kind == .map) {
+        var others: std.StringHashMapUnmanaged(*const tree.Node) = .empty;
+        defer others.deinit(arena);
+        for (b.entries) |*entry| try others.put(arena, entry.name, &entry.value);
+        for (a.entries) |*entry| if (others.get(entry.name)) |other| {
+            sum += try likeness(arena, &entry.value, other);
+        };
+    } else {
+        // Items that did not change can be anywhere, and the others are compared in turn
+        var counts: std.AutoHashMapUnmanaged(Hash, usize) = .empty;
+        defer counts.deinit(arena);
+        for (b.entries) |entry| (try counts.getOrPutValue(arena, entry.value.value, 0)).value_ptr.* += 1;
+        var changed: std.ArrayList(*const tree.Node) = .empty;
+        defer changed.deinit(arena);
+        for (a.entries) |*entry| {
+            const count = counts.getPtr(entry.value.value);
+            if (count != null and count.?.* > 0) {
+                count.?.* -= 1;
+                sum += 1;
+            } else try changed.append(arena, &entry.value);
+        }
+        var next: usize = 0;
+        for (b.entries) |*entry| if (next < changed.items.len) {
+            const count = counts.getPtr(entry.value.value).?;
+            if (count.* == 0) continue;
+            count.* -= 1;
+            sum += try likeness(arena, changed.items[next], &entry.value);
+            next += 1;
         };
     }
-    return same * 2 >= @max(a.entries.len, b.entries.len);
+    return sum / @as(f64, @floatFromInt(@max(a.entries.len, b.entries.len)));
 }
 
 test "findCommon finds the longest common list" {

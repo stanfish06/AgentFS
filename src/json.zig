@@ -155,6 +155,15 @@ test "merge" {
             .their = "[{\"run\": 10}, {\"run\": 2}, {\"run\": 30}, {\"run\": 4}]",
             .result = "[{\"run\": 10}, {\"run\": 20}, {\"run\": 30}, {\"run\": 4}]",
         },
+        // Both change the same item, whose only key leads to all else
+        .{
+            .base = "[{\"job\": {\"n\": 1, \"a\": 1, \"b\": 1}}, {\"job\": {\"n\": 2, \"a\": 1}}]",
+            .own = "[{\"job\": {\"n\": 1, \"a\": 5, \"b\": 1}}, {\"job\": {\"n\": 2, \"a\": 1}}]",
+            .their = "[{\"job\": {\"n\": 1, \"a\": 1, \"b\": 6}}, {\"job\": {\"n\": 2, \"a\": 1}}]",
+            .result = "[{\"job\": {\"n\": 1, \"a\": 5, \"b\": 6}}, {\"job\": {\"n\": 2, \"a\": 1}}]",
+        },
+        // Both delete the first item, and one replaces another one
+        .{ .base = "[{\"a\": 1}, {\"b\": 1}, {\"c\": 1}]", .own = "[{\"b\": 1}, {\"d\": 1}]", .their = "[{\"c\": 1}]", .result = "[{\"d\": 1}]" },
         .{ .base = "{\"a\": 1, \"b\": 2, \"c\": 3}", .own = "{\"a\": 1, \"b\": 2, \"b2\": 2, \"c\": 3}", .their = "{\"a\": 1, \"new b\": 2, \"c\": 3}", .result = "{\"a\": 1, \"new b\": 2, \"b2\": 2, \"c\": 3}" },
         // Both leave the comment at another item
         .{ .base = "[\n// x\n{\"id\": 1}]", .own = "[\n// x\n{\"id\": 2}]", .their = "[\n// x\n{\"id\": 3}]", .result = "[\n// x\n{\"id\": 2},\n// x\n{\"id\": 3}]" },

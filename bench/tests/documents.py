@@ -125,7 +125,13 @@ class Author:
         if depth < 4 and roll < 0.3:
             return self.map(depth, self.random.randrange(5))
         if depth < 4 and roll < 0.5:
-            item = self.random.choice([self.scalar_item, self.item_with_id, self.item_without_id])
+            kinds = [
+                self.scalar_item,
+                self.item_with_id,
+                self.item_without_id,
+                self.item_with_one_key,
+            ]
+            item = self.random.choice(kinds)
             return [self.entry(item(depth)) for _ in range(self.random.randrange(6))]
         return self.scalar()
 
@@ -148,6 +154,9 @@ class Author:
         names = self.random.sample(range(40), 4)
         return {f"k{number}": Entry(f"part {next(self.made)}") for number in names}
 
+    def item_with_one_key(self, _: int = 0) -> Value:
+        return {"job": Entry(self.item_without_id())}
+
     def entry(self, value: Value) -> Entry:
         before, after = (), ""
         if self.has_comments and self.random.random() < 0.15:
@@ -169,8 +178,8 @@ class Author:
             self.change_list(place)
 
     def change_map(self, place: dict[str, Entry]) -> None:
-        # Without its id an item would be another one
-        names = [name for name in place if name != "id"]
+        # Without these an item would be another one, or the same as others
+        names = [name for name in place if name not in ("id", "job")]
         roll = self.random.random()
         if roll < 0.35 or not names:
             # Put it anywhere
@@ -212,8 +221,10 @@ class Author:
         like = place[0].value if place else None
         if not isinstance(like, dict):
             new = self.scalar_item()
+        elif "id" in like:
+            new = self.item_with_id(3)
         else:
-            new = self.item_with_id(3) if "id" in like else self.item_without_id()
+            new = self.item_with_one_key() if "job" in like else self.item_without_id()
         if place and roll < 0.6:
             self.random.choice(place).value = new
         else:
@@ -354,23 +365,44 @@ def is_like(old: Value, new: Value) -> bool:
     """Whether it can be a new version of the item. Half of what a map has stays."""
     if not isinstance(old, dict) or not isinstance(new, dict):
         return not isinstance(old, dict) and not isinstance(new, dict)
-    before, after = dict(parts_of(old)), dict(parts_of(new))
-    same = [name for name in before if name in after and before[name] == after[name]]
-    return len(same) * 2 >= max(len(before), len(after))
+    return likeness(old, new) >= 0.5
 
 
-def parts_of(table: dict[str, Entry], path: tuple[str, ...] = ()) -> Iterator[tuple[object, Plain]]:
+def likeness(old: Value, new: Value) -> float:
+    """How much of a value stays. Each entry counts the same."""
+    if plain(old) == plain(new):
+        return 1
+    if isinstance(old, dict) and isinstance(new, dict):
+        before, after = dict(parts_of(old)), dict(parts_of(new))
+        pairs = [(before[name], after[name]) for name in before if name in after]
+        same, most = 0, max(len(before), len(after))
+    elif isinstance(old, list) and isinstance(new, list):
+        # No item is there twice
+        items = [[entry.value for entry in version] for version in (old, new)]
+        known = [[plain(item) for item in version] for version in items]
+        changed = [
+            [item for item in version if plain(item) not in others]
+            for version, others in zip(items, reversed(known), strict=True)
+        ]
+        pairs = list(zip(*changed, strict=False))
+        same, most = len(old) - len(changed[0]), max(len(old), len(new))
+    else:
+        return 0
+    return (same + sum(likeness(*pair) for pair in pairs)) / most if most else 0
+
+
+def parts_of(table: dict[str, Entry], path: tuple[str, ...] = ()) -> Iterator[tuple[object, Value]]:
     """The entries of a map. A table with a header of its own is one of them."""
     for name, entry in table.items():
         here = (*path, name)
         if isinstance(entry.value, Table):
             sections = {key: each for key, each in entry.value.items() if is_section(each)}
-            yield here, plain({k: v for k, v in entry.value.items() if k not in sections})
+            yield here, {k: v for k, v in entry.value.items() if k not in sections}
             yield from parts_of(sections, here)
         elif isinstance(entry.value, Space):
             yield from parts_of(entry.value, here)
         else:
-            yield here, plain(entry.value)
+            yield here, entry.value
 
 
 def by_id(version: list[Entry]) -> dict[str, Entry] | None:
@@ -411,10 +443,12 @@ def between(versions: list[list[Entry]]) -> Unsure:
 def agrees(expected: Value, made: Plain) -> bool:
     """Whether a file has the values of the model."""
     if isinstance(expected, dict):
+        # A list of tables without items is not there
+        empty = {name: [] for name, entry in expected.items() if isinstance(entry.value, Tables)}
         return (
             isinstance(made, dict)
-            and expected.keys() == made.keys()
-            and all(agrees(entry.value, made[name]) for name, entry in expected.items())
+            and expected.keys() == (empty | made).keys()
+            and all(agrees(entry.value, (empty | made)[name]) for name, entry in expected.items())
         )
     if not isinstance(expected, list):
         return type(expected) is type(made) and expected == made
@@ -653,6 +687,9 @@ def in_toml(document: dict[str, Entry], seed: int) -> dict[str, Entry]:
         value = entry.value
         if isinstance(value, dict):
             form = pick(name, TOML_FORMS[around])
+            if name == "job" and form is Space:
+                # Without its texts it would be the same as others
+                form = Table
             if form is dict:
                 return Entry(without_notes(value), entry.before)
             table = form(entries(value, form))
