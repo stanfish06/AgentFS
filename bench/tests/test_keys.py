@@ -41,6 +41,7 @@ class Files:
             cwd=self.folder,
             capture_output=True,
             text=True,
+            timeout=60,
         )
         assert done.returncode in (0, 1), done.stdout + done.stderr
         assert not done.stderr
@@ -130,6 +131,19 @@ def judge(
     if is_exact(expected):
         notes = [note for each in walk(expected) for note in (*each.before, each.after) if note]
         assert sorted(re.findall(r"note \d+", text)) == sorted(notes)
+
+
+def test_long_line(tmp_path: Path) -> None:
+    """A whole file can be one line. Going back to its start for each value takes minutes."""
+
+    def text(first: dict[str, int], last: dict[str, int]) -> str:
+        items = [{"id": n, "at": [n, n]} for n in range(40_000)]
+        items[0] |= first
+        items[-1] |= last
+        return json.dumps(items)
+
+    done = Files(tmp_path, "json").merge(text({}, {}), text({"a": 1}, {}), text({}, {"b": 2}))
+    assert done == (True, text({"a": 1}, {"b": 2}), "")
 
 
 @pytest.mark.parametrize("name", FORMATS)

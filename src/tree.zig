@@ -349,9 +349,10 @@ pub const Reader = struct {
         };
     }
 
-    /// Null when something else than spaces is before it in its line.
+    /// Null when something else than spaces is before it in its line. Looks at no more than
+    /// these, because a whole file can be one line.
     fn columnOf(text: []const u8, at: usize) ?usize {
-        const line = if (std.mem.findScalarLast(u8, text[0..at], '\n')) |end| end + 1 else 0;
-        return if (std.mem.trimStart(u8, text[line..at], " ").len == 0) at - line else null;
+        const line = std.mem.trimEnd(u8, text[0..at], " ").len;
+        return if (line == 0 or text[line - 1] == '\n') at - line else null;
     }
 };
