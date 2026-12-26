@@ -5,10 +5,12 @@ import json
 import random
 import re
 import subprocess
+from collections import Counter
 from pathlib import Path
 
 import pytest
 
+from . import tables
 from .daemon import AGENTFS
 from .documents import (
     FORMATS,
@@ -135,6 +137,85 @@ def judge(
         assert sorted(re.findall(r"note \d+", text)) == sorted(notes)
 
 
+def check_table(files: Files, seed: int) -> str:
+    """Merge the work of two sides on a random table. Returns how it went."""
+    author = tables.Author(seed)
+    base = author.table()
+    start = copy.deepcopy(base)
+    if author.random.random() < 0.3:
+        # Both do the same
+        author.change(start)
+    own, their = copy.deepcopy(start), copy.deepcopy(start)
+    for side in (own, their):
+        for _ in range(author.random.randrange(1, 6)):
+            author.change(side)
+    look = tables.look(author.random, author.random.choice(",,;\t|"))
+    looks = [look] + [
+        tables.look(author.random, look.delimiter) if author.random.random() < 0.15 else look
+        for _ in range(2)
+    ]
+    texts = [each.write(table) for each, table in zip(looks, (base, own, their), strict=True)]
+    # The first one is what the sides did
+    readings = list(tables.readings(base, own, their))
+    models = [tables.Model(base, *sides) for sides in readings]
+    # Without a key, a changed row can be a new one
+    rows = [list(table.rows.items()) for table in (base, own, their)]
+    are_rows_clear = base.key is not None or rows[0] in rows[1:]
+
+    is_merged, text, said = files.merge(*texts)
+    if not all(look.lines(table) for table in (base, own, their)):
+        assert "merged by lines" in said
+        return "by lines"
+    try:
+        assert "merged by lines" not in said
+        rows = looks[0].read(text)
+        if is_merged:
+            is_right = any(not each.has_clashes and fits(each, looks, text) for each in models)
+            if not are_rows_clear:
+                is_right |= tables.has_cells(rows, base, *readings[-1])
+            assert is_right
+        elif len(models) == 1 and are_rows_clear:
+            assert models[0].has_clashes and "would not have" not in said
+            assert fits(models[0], looks, text)
+    except AssertionError:
+        for name, part in zip(("base", "own", "their", "made"), (*texts, text), strict=True):
+            print(f"--- {name}\n{part}")
+        print("--- said\n" + said)
+        raise
+    if is_merged:
+        return "missed" if models[0].has_clashes else "merged"
+    return "conflict" if models[0].has_clashes else "needless"
+
+
+def fits(model: tables.Model, looks: list[tables.Look], text: str) -> bool:
+    """Whether a file is what the model has to get."""
+    result = model.result
+    rows = looks[0].read(text)
+    # Without a header, no column has another place
+    columns = sorted(result.names, key=lambda number: abs(number) % 1000)
+    if result.has_header:
+        numbers = {name: number for number, name in result.names.items()}
+        if sorted(numbers) != sorted(rows[0]):
+            return False
+        columns = [numbers[name] for name in rows.pop(0)]
+    # No two rows are the same
+    numbers = {tuple(row[n] or "" for n in columns): number for number, row in result.rows.items()}
+    if sorted(numbers) != sorted(map(tuple, rows)):
+        return False
+    made = [numbers[tuple(row)] for row in rows]
+    if not model.has_clashes:
+        base, own, their = model.base, model.own, model.their
+        if not tables.has_order(columns, base.names, own.names, their.names):
+            return False
+        if not tables.has_order(made, base.rows, own.rows, their.rows):
+            return False
+    if looks != [looks[0]] * 3:
+        return True
+    names = {number: result.names[number] for number in columns}
+    in_order = {number: result.rows[number] for number in made}
+    return text == looks[0].write(tables.Table(names, in_order, None, result.has_header))
+
+
 def test_long_line(tmp_path: Path) -> None:
     """A whole file can be one line. Going back to its start for each value takes minutes."""
 
@@ -153,3 +234,11 @@ def test_random_documents(tmp_path: Path, name: str) -> None:
     files = Files(tmp_path, name)
     seen = [check(files, FORMATS[name], seed) for seed in range(300)]
     assert {"merged", "conflict", "unsure"} == set(seen)
+
+
+def test_random_tables(tmp_path: Path) -> None:
+    files = Files(tmp_path, "csv")
+    seen = Counter(check_table(files, seed) for seed in range(600))
+    assert seen["merged"] > 200 and seen["conflict"] > 200
+    # It can be careful without a need, but not often
+    assert seen["needless"] * 20 < seen.total()

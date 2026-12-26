@@ -3,6 +3,7 @@
 pub const btrfs = @import("btrfs.zig");
 pub const changes = @import("changes.zig");
 pub const conflicts = @import("conflicts.zig");
+pub const csv = @import("csv.zig");
 pub const diff = @import("diff.zig");
 pub const edit = @import("edit.zig");
 pub const freezer = @import("freezer.zig");
@@ -30,6 +31,7 @@ test {
     _ = btrfs;
     _ = changes;
     _ = conflicts;
+    _ = csv;
     _ = diff;
     _ = edit;
     _ = freezer;

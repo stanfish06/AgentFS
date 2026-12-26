@@ -19,6 +19,7 @@ The daemon, its command line client and the system calls below them. Read `docs/
 - `src/keys.zig`: the merge of data files by their keys, as such a program.
 - `src/lists.zig`: finds the same items in three versions of a list.
 - `src/order.zig`: finds one order for the entries of three versions.
+- `src/csv.zig`: the merge of tables by rows and columns.
 - `src/tables.zig`: finds tables of TOML that both sides changed in ways that do not fit.
 - `src/tree.zig`, `src/json.zig`, `src/toml.zig`, `src/yaml.zig`: read a data file as a tree that knows where each value is in the text.
 - `src/edit.zig`: saves a view before and after its files are replaced, and brings the old ones back after a failure or a crash.

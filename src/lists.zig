@@ -14,14 +14,14 @@ pub const Names = struct {
     base: []const []const u8,
     own: []const []const u8,
     their: []const []const u8,
-    /// Whether they are from the items, such as `id=7`
-    are_ids: bool = false,
+    /// The key that they are from, such as `id` for `id=7`
+    key: ?[]const u8 = null,
 };
 
 pub const Version = struct { document: *const tree.Document, items: []const Entry };
 
 /// Keys that tell the items of a list apart, when each item has one and no two have the same
-const identities = [_][]const u8{ "id", "uuid", "key", "name" };
+pub const identities = [_][]const u8{ "id", "uuid", "key", "name" };
 
 pub const Result = union(enum) {
     names: Names,
@@ -31,15 +31,27 @@ pub const Result = union(enum) {
 };
 
 /// An item has another id in one side, and the other side did something with one of the two.
-pub const Renumbered = struct { side: Side, old: []const u8, new: []const u8, touched: []const u8, what: []const u8 };
+pub const Renumbered = struct {
+    side: Side,
+    old: []const u8,
+    new: []const u8,
+    touched: []const u8,
+    what: []const u8,
 
-pub fn nameItems(arena: Allocator, versions: Three(Version)) Allocator.Error!Result {
-    for (identities) |key| {
+    pub fn describe(self: Renumbered, arena: Allocator, labels: [3][]const u8) Allocator.Error![]const u8 {
+        const side, const other = if (self.side == .own) .{ labels[1], labels[2] } else .{ labels[2], labels[1] };
+        return std.fmt.allocPrint(arena, "{s} became {s} in {s}, and {s} {s} {s}", .{ self.old, self.new, side, other, self.what, self.touched });
+    }
+};
+
+/// Name the items by the first one of `keys` that tells them apart, or else by what is in them.
+pub fn nameItems(arena: Allocator, keys: []const []const u8, versions: Three(Version)) Allocator.Error!Result {
+    for (keys) |key| {
         const names: Names = .{
             .base = try namesBy(arena, key, versions.base) orelse continue,
             .own = try namesBy(arena, key, versions.own) orelse continue,
             .their = try namesBy(arena, key, versions.their) orelse continue,
-            .are_ids = true,
+            .key = key,
         };
         return if (try findRenumbered(arena, key, names, versions)) |item| .{ .renumbered = item } else .{ .names = names };
     }
@@ -109,7 +121,8 @@ fn namesBy(arena: Allocator, key: []const u8, version: Version) Allocator.Error!
             if (std.mem.eql(u8, entry.name, key)) break entry.value;
         } else return null;
         if (item.value.kind != .map or value.kind != .scalar or value.start == value.end) return null;
-        const text = std.mem.trim(u8, std.mem.trim(u8, version.document.text[value.start..value.end], " \n"), "\"'");
+        // A side can have put it in quotes
+        const text = std.mem.trim(u8, version.document.text[value.start..value.end], " \n\"'");
         const name = try std.fmt.allocPrint(arena, "{s}={s}", .{ key, text });
         if ((try known.getOrPut(arena, name)).found_existing) return null;
     }

@@ -47,6 +47,8 @@ const standard = [_]Rule{
     byKeys("*.toml", .toml),
     byKeys("*.yaml", .yaml),
     byKeys("*.yml", .yaml),
+    byKeys("*.csv", .csv),
+    byKeys("*.tsv", .csv),
     by_lines,
 };
 

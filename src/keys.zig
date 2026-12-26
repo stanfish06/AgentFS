@@ -5,6 +5,7 @@
 //! own result, which has to say what the merge decided.
 
 const std = @import("std");
+const csv = @import("csv.zig");
 const json = @import("json.zig");
 const lists = @import("lists.zig");
 const ordering = @import("order.zig");
@@ -22,7 +23,7 @@ const Side = ordering.Side;
 const Three = ordering.Three;
 
 pub const command = "merge-keys";
-pub const Format = enum { json, toml, yaml };
+pub const Format = enum { json, toml, yaml, csv };
 
 const has_conflicts = 1;
 /// Bytes in a version. More is merged by lines.
@@ -92,6 +93,7 @@ pub const Result = union(enum) {
 /// Merge the texts `base`, `own` and `their`. Says to `out` where both sides changed the same,
 /// or why a text is unreadable.
 pub fn merge(arena: Allocator, format: Format, versions: [3][]const u8, labels: [3][]const u8, out: *std.Io.Writer) !Result {
+    if (format == .csv) return csv.merge(arena, versions, labels, out);
     // One side can have changed all line ends
     var texts: [3][]const u8 = undefined;
     var has_returns: [3]bool = undefined;
@@ -132,13 +134,32 @@ fn mergeTexts(arena: Allocator, format: Format, texts: [3][]const u8, labels: [3
         .{ .is_first = true, .has_comma = false },
     );
     const is_right = try merger.check(format, value);
-    if (is_right and merger.conflicts == 0) return .{ .merged = merger.out.items };
-    try out.writeAll(merger.said.items);
-    if (merger.conflicts > Merger.max_said) try out.print("and {d} more\n", .{merger.conflicts - Merger.max_said});
-    if (is_right) return .{ .conflict = merger.out.items };
-    try out.writeAll("The merged file would not have the values of both versions.\n");
-    return .{ .conflict = texts[1] };
+    return merger.clashes.finish(out, if (is_right) merger.out.items else null, texts[1]);
 }
+
+/// The places that both sides changed
+pub const Clashes = struct {
+    count: usize = 0,
+    said: std.ArrayList(u8) = .empty,
+
+    const max_said = 20;
+
+    /// Count one. The list is for its message, unless there are many already.
+    pub fn add(self: *Clashes) ?*std.ArrayList(u8) {
+        self.count += 1;
+        return if (self.count > max_said) null else &self.said;
+    }
+
+    /// Say what there is to say. `made` is null when the program cannot trust its own result.
+    pub fn finish(self: *const Clashes, out: *std.Io.Writer, made: ?[]const u8, own: []const u8) !Result {
+        const text = made orelse own;
+        if (made != null and self.count == 0) return .{ .merged = text };
+        try out.writeAll(self.said.items);
+        if (self.count > max_said) try out.print("and {d} more\n", .{self.count - max_said});
+        if (made == null) try out.writeAll("The merged file would not have the values of both versions.\n");
+        return .{ .conflict = text };
+    }
+};
 
 fn read(arena: Allocator, format: Format, text: []const u8, place: *usize) tree.Error!Document {
     var reader: tree.Reader = .{ .arena = arena, .text = text };
@@ -147,6 +168,8 @@ fn read(arena: Allocator, format: Format, text: []const u8, place: *usize) tree.
         .json => json.read(&reader),
         .toml => toml.read(&reader),
         .yaml => yaml.read(&reader),
+        // It has no tree
+        .csv => unreachable,
     };
     return .{ .text = text, .whole = whole, .comments = reader.comments.items };
 }
@@ -167,10 +190,7 @@ const Merger = struct {
     table: ?struct { name: []const u8, broken: *const NameSet } = null,
     /// Whether both sides deleted the same entry
     has_deleted_twice: bool = false,
-    conflicts: usize = 0,
-    said: std.ArrayList(u8) = .empty,
-
-    const max_said = 20;
+    clashes: Clashes = .{},
 
     const Step = struct { name: []const u8, is_item: bool };
 
@@ -472,17 +492,14 @@ const Merger = struct {
                 .own = try self.keysOf(own),
                 .their = try self.keysOf(their),
             }, shifts),
-            .list => switch (try lists.nameItems(self.arena, .{
+            .list => switch (try lists.nameItems(self.arena, &lists.identities, .{
                 .base = self.itemsOf(.base, base),
                 .own = self.itemsOf(.own, own),
                 .their = self.itemsOf(.their, their),
             })) {
                 .names => |names| return self.mergeEntries(nodes, names, shifts),
                 .clash => |reason| why = reason,
-                .renumbered => |item| {
-                    const side, const other = if (item.side == .own) .{ self.labels[1], self.labels[2] } else .{ self.labels[2], self.labels[1] };
-                    why = try std.fmt.allocPrint(self.arena, "{s} became {s} in {s}, and {s} {s} {s}", .{ item.old, item.new, side, other, item.what, item.touched });
-                },
+                .renumbered => |item| why = try item.describe(self.arena, self.labels),
             },
             .scalar => {},
         };
@@ -691,7 +708,7 @@ const Merger = struct {
     /// What to call an entry in a message. Items are counted in the view, if it has them.
     fn stepTo(self: *Merger, nodes: Nodes, names: lists.Names, name: []const u8, places: ordering.Places) Error!Step {
         if (nodes.own.kind == .map) return .{ .name = name, .is_item = false };
-        if (names.are_ids) return .{ .name = try tree.nameOf(self.arena, &.{name}), .is_item = true };
+        if (names.key != null) return .{ .name = try tree.nameOf(self.arena, &.{name}), .is_item = true };
         const place = places.own orelse places.their orelse places.base.?;
         return .{ .name = try std.fmt.allocPrint(self.arena, "{d}", .{place}), .is_item = true };
     }
@@ -705,14 +722,13 @@ const Merger = struct {
 
     /// Note that both sides changed the value that the path leads to.
     fn clash(self: *Merger, comptime format: []const u8, values: anytype) Error!void {
-        self.conflicts += 1;
-        if (self.conflicts > max_said) return;
+        const said = self.clashes.add() orelse return;
         for (self.path.items, 0..) |step, index| {
-            if (step.is_item) try self.said.append(self.arena, '[') else if (index > 0) try self.said.append(self.arena, '.');
-            try self.said.appendSlice(self.arena, step.name);
-            if (step.is_item) try self.said.append(self.arena, ']');
+            if (step.is_item) try said.append(self.arena, '[') else if (index > 0) try said.append(self.arena, '.');
+            try said.appendSlice(self.arena, step.name);
+            if (step.is_item) try said.append(self.arena, ']');
         }
-        try self.said.print(self.arena, "{s}" ++ format ++ "\n", .{if (self.path.items.len > 0) ": " else ""} ++ values);
+        try said.print(self.arena, "{s}" ++ format ++ "\n", .{if (self.path.items.len > 0) ": " else ""} ++ values);
     }
 
     fn clashInComment(self: *Merger) Error!Side {
@@ -752,7 +768,7 @@ const Merger = struct {
             const one = if (!is_same_way) own + their else if (own > 0) @max(own, their) else @min(own, their);
             // Each side can have left it at another entry in the place of the old one
             const extra = if (self.has_deleted_twice) count.base else 0;
-            if (self.conflicts == 0 and (made_new < @min(one, own + their) or made_new > @max(one, own + their + extra))) return false;
+            if (self.clashes.count == 0 and (made_new < @min(one, own + their) or made_new > @max(one, own + their + extra))) return false;
         }
         return true;
     }

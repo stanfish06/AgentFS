@@ -128,6 +128,9 @@ def test_keys(daemon: Daemon) -> None:
     def compose(*services: str) -> str:
         return "\n".join(["services:", *(f"  {name}:\n    image: {name}" for name in services), ""])
 
+    def table(*rows: str, header: str = "id,name") -> str:
+        return "\n".join([header, *rows, ""])
+
     base, own, their = package(b="1"), package(b="1", c="1"), package(b="1", d="1")
     names = ["web/package.json", "tsconfig.jsonc", "lines/a.json", "a.ipynb"]
     child = fork(
@@ -136,6 +139,8 @@ def test_keys(daemon: Daemon) -> None:
             **dict.fromkeys(names, base),
             "Cargo.toml": cargo(b="1"),
             **dict.fromkeys(["compose.yaml", "ci.yml"], compose("b")),
+            "a.csv": table("1,b"),
+            "a.tsv": table("1\tb", header="id\tname"),
             "clash.json": base,
             "broken.json": lines(),
         },
@@ -143,12 +148,16 @@ def test_keys(daemon: Daemon) -> None:
             **dict.fromkeys(names, own),
             "Cargo.toml": cargo(b="1", c="1"),
             **dict.fromkeys(["compose.yaml", "ci.yml"], compose("b", "c")),
+            "a.csv": table("1,b", "2,c"),
+            "a.tsv": table("1\tb", "2\tc", header="id\tname"),
             "clash.json": package("2", b="1", c="1"),
         },
         {
             **dict.fromkeys(names, their),
             "Cargo.toml": cargo(b="1", d="1"),
             **dict.fromkeys(["compose.yaml", "ci.yml"], compose("b", "d")),
+            "a.csv": table("1,b,5", "3,d,6", header="id,name,size"),
+            "a.tsv": table("1\tb", "3\td", header="id\tname"),
             "clash.json": package("3", b="1", d="1"),
         },
     )
@@ -162,13 +171,15 @@ def test_keys(daemon: Daemon) -> None:
     daemon.call("rules", rules=rules)
     answer = daemon.call("rebase", view="child")
     both = package(b="1", c="1", d="1")
-    merged = ["Cargo.toml", "a.ipynb", "broken.json", "ci.yml", "compose.yaml"]
+    merged = ["Cargo.toml", "a.csv", "a.ipynb", "a.tsv", "broken.json", "ci.yml", "compose.yaml"]
     assert answer["merged"] == [*merged, "tsconfig.jsonc", "web/package.json"]
     for name in ("web/package.json", "tsconfig.jsonc", "a.ipynb"):
         assert (child / name).read_text() == both
     assert (child / "Cargo.toml").read_text() == cargo(b="1", c="1", d="1")
     assert (child / "compose.yaml").read_text() == compose("b", "c", "d")
     assert (child / "ci.yml").read_text() == compose("b", "c", "d")
+    assert (child / "a.csv").read_text() == table("1,b,5", "2,c,", "3,d,6", header="id,name,size")
+    assert (child / "a.tsv").read_text() == table("1\tb", "2\tc", "3\td", header="id\tname")
     assert (child / "broken.json").read_text() == lines(l3="main", l15="child")
     conflicts = by_path(answer)
     assert conflicts.keys() == {"clash.json", "lines/a.json"}

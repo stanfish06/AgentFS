@@ -30,6 +30,8 @@ pub const Order = struct {
     places: std.StringArrayHashMapUnmanaged(Places),
     /// Indexes into `places`, also of entries that somebody deleted
     all: []const usize,
+    /// For a new entry, the one of the start in whose place it is
+    replaced: []const ?usize,
     /// Whether both sides changed the order. Then it is that of the view.
     is_clash: bool,
 };
@@ -64,6 +66,7 @@ pub fn find(arena: Allocator, names: Three([]const []const u8), has_parts: bool)
     return .{
         .places = known,
         .all = try chain.weave(arena, frame, indexes),
+        .replaced = chain.replaced,
         .is_clash = is_own_new == is_their_new and !std.mem.eql(usize, own_order, their_order),
     };
 }
@@ -92,7 +95,7 @@ const Chain = struct {
     names: ?[]const []const u8,
     /// The next entry for each one. The last one leads to the end, and that to the first.
     next: []?usize,
-    /// For a new entry, the one of the start in whose place it is
+    /// As in `Order`
     replaced: []?usize,
 
     /// The entries of the start come as in `frame`. New ones come in the place of those that
