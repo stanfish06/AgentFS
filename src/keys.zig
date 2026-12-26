@@ -7,6 +7,7 @@
 const std = @import("std");
 const json = @import("json.zig");
 const lists = @import("lists.zig");
+const ordering = @import("order.zig");
 const steps = @import("steps.zig");
 const tables = @import("tables.zig");
 const toml = @import("toml.zig");
@@ -17,6 +18,8 @@ const Document = tree.Document;
 const Entry = tree.Entry;
 const Hash = tree.Hash;
 const Node = tree.Node;
+const Side = ordering.Side;
+const Three = ordering.Three;
 
 pub const command = "merge-keys";
 pub const Format = enum { json, toml, yaml };
@@ -148,21 +151,6 @@ fn read(arena: Allocator, format: Format, text: []const u8, place: *usize) tree.
     return .{ .text = text, .whole = whole, .comments = reader.comments.items };
 }
 
-const Side = enum { base, own, their };
-
-fn Three(comptime T: type) type {
-    return struct {
-        base: T,
-        own: T,
-        their: T,
-
-        fn get(self: @This(), side: Side) T {
-            return switch (side) {
-                inline else => |known| @field(self, @tagName(known)),
-            };
-        }
-    };
-}
 const Nodes = Three(*const Node);
 const Span = struct { from: usize, to: usize };
 
@@ -510,26 +498,18 @@ const Merger = struct {
     }
 
     /// An entry in the three versions
-    const Slot = struct {
-        base: ?*const Entry = null,
-        own: ?*const Entry = null,
-        their: ?*const Entry = null,
-
-        fn get(self: Slot, side: Side) ?*const Entry {
-            return switch (side) {
-                inline else => |known| @field(self, @tagName(known)),
-            };
-        }
-
-        /// The key, and nothing for an item of a list
-        fn name(self: Slot) []const u8 {
-            return (self.own orelse self.their orelse self.base.?).name;
-        }
-    };
-    const Slots = std.StringArrayHashMapUnmanaged(Slot);
+    const Slot = Three(?*const Entry);
     const NameSet = std.StringHashMapUnmanaged(void);
     const From = enum { own, their, both };
     const Kept = struct { index: usize, from: From, is_section: bool };
+
+    fn slotOf(nodes: Nodes, places: ordering.Places) Slot {
+        return .{
+            .base = if (places.base) |place| &nodes.base.entries[place] else null,
+            .own = if (places.own) |place| &nodes.own.entries[place] else null,
+            .their = if (places.their) |place| &nodes.their.entries[place] else null,
+        };
+    }
 
     /// In the place of the common start when both sides added an entry. So two new maps with the
     /// same key are merged as well. No value is the same as this one, not even an empty map.
@@ -545,21 +525,8 @@ const Merger = struct {
 
     fn mergeEntries(self: *Merger, nodes: Nodes, names: lists.Names, above: Shifts) Error!Hash {
         const is_map = nodes.own.kind == .map;
-        // Those of the start come first, so their place here says their order there
-        var slots: Slots = .empty;
-        inline for (.{ "base", "own", "their" }) |side| {
-            for (@field(names, side), @field(nodes, side).entries) |name, *entry| {
-                const slot = try slots.getOrPutValue(self.arena, name, .{});
-                @field(slot.value_ptr, side) = entry;
-            }
-        }
-
-        // The order is that of the view, unless only the other side changed it
-        const own_order, const their_order = .{ try self.orderOf(&slots, names.own), try self.orderOf(&slots, names.their) };
-        const is_own_new, const is_their_new = .{ isNewOrder(own_order, nodes.base.entries.len), isNewOrder(their_order, nodes.base.entries.len) };
-        if (!is_map and is_own_new == is_their_new and !std.mem.eql(usize, own_order, their_order)) try self.clash("both sides changed the order", .{});
-        const frame: Side = if (is_their_new and !is_own_new) .their else .own;
-        const order = try self.weave(&slots, frame, names, nodes.base.entries.len);
+        const order = try ordering.find(self.arena, .{ .base = names.base, .own = names.own, .their = names.their }, is_map);
+        if (!is_map and order.is_clash) try self.clash("both sides changed the order", .{});
 
         // Names in a table are known by the table around it, and here is where it comes from
         const table = self.table;
@@ -568,16 +535,17 @@ const Merger = struct {
         if (is_map and table == null) try self.findClashes(nodes, &clashing);
         const broken = if (table) |known| known.broken else &clashing;
         var kept: std.ArrayList(Kept) = .empty;
-        for (order) |index| {
-            const name, const slot = .{ slots.keys()[index], slots.values()[index] };
-            try self.path.append(self.arena, try self.stepTo(nodes, names, name, slot));
+        for (order.all) |index| {
+            const name, const places = .{ order.places.keys()[index], order.places.values()[index] };
+            const slot = slotOf(nodes, places);
+            try self.path.append(self.arena, try self.stepTo(nodes, names, name, places));
             defer _ = self.path.pop();
             const is_broken = broken.count() > 0 and isBroken(broken, if (table) |known| try std.mem.concat(self.arena, u8, &.{ known.name, ".", name }) else name);
             const from: From = if (!is_broken) try self.pickEntry(slot) orelse continue else if (slot.own != null) .own else continue;
             const entry = if (from == .their) slot.their.? else slot.own.?;
             try kept.append(self.arena, .{ .index = index, .from = from, .is_section = entry.is_section });
         }
-        try self.checkIds(nodes, names, &slots, kept.items);
+        try self.checkIds(names, order.places.values(), kept.items);
         // In TOML, a key after the header of the next table belongs to that one
         std.mem.sort(Kept, kept.items, {}, struct {
             fn isBefore(_: void, a: Kept, b: Kept) bool {
@@ -613,8 +581,9 @@ const Merger = struct {
         const has_commas = style == .commas;
         const ends_with_comma = nodes.get(self.pickLook(nodes, endsWithComma)).ends_with_comma;
         for (kept.items, 0..) |each, index| {
-            const name, const slot = .{ slots.keys()[each.index], slots.values()[each.index] };
-            try self.path.append(self.arena, try self.stepTo(nodes, names, name, slot));
+            const name, const places = .{ order.places.keys()[each.index], order.places.values()[each.index] };
+            const slot = slotOf(nodes, places);
+            try self.path.append(self.arena, try self.stepTo(nodes, names, name, places));
             defer _ = self.path.pop();
             const place: Place = .{
                 .containers = nodes,
@@ -652,14 +621,14 @@ const Merger = struct {
     }
 
     /// Report two items with the same id, which can be there when a side gave ids to other items.
-    fn checkIds(self: *Merger, nodes: Nodes, names: lists.Names, slots: *const Slots, kept: []const Kept) Error!void {
+    fn checkIds(self: *Merger, names: lists.Names, all: []const ordering.Places, kept: []const Kept) Error!void {
         for (names.given_anew) |ids| {
             var seen: NameSet = .empty;
             for (kept) |each| {
-                const slot = slots.values()[each.index];
-                const own = if (slot.own) |entry| ids.own[entry - nodes.own.entries.ptr] else "";
-                const their = if (slot.their) |entry| ids.their[entry - nodes.their.entries.ptr] else "";
-                const is_same = if (slot.base) |entry| std.mem.eql(u8, ids.base[entry - nodes.base.entries.ptr], own) else false;
+                const places = all[each.index];
+                const own = if (places.own) |place| ids.own[place] else "";
+                const their = if (places.their) |place| ids.their[place] else "";
+                const is_same = if (places.base) |place| std.mem.eql(u8, ids.base[place], own) else false;
                 const id = if (each.from == .their or (each.from == .both and is_same)) their else own;
                 if ((try seen.getOrPut(self.arena, id)).found_existing) return self.clash("two items would have {s}", .{id});
             }
@@ -728,146 +697,17 @@ const Merger = struct {
     }
 
     /// What to call an entry in a message. Items are counted in the view, if it has them.
-    fn stepTo(self: *Merger, nodes: Nodes, names: lists.Names, name: []const u8, slot: Slot) Error!Step {
+    fn stepTo(self: *Merger, nodes: Nodes, names: lists.Names, name: []const u8, places: ordering.Places) Error!Step {
         if (nodes.own.kind == .map) return .{ .name = name, .is_item = false };
         if (names.are_ids) return .{ .name = try tree.nameOf(self.arena, &.{name}), .is_item = true };
-        const entries, const entry = if (slot.own) |own| .{ nodes.own.entries, own } else if (slot.their) |their| .{ nodes.their.entries, their } else .{ nodes.base.entries, slot.base.? };
-        return .{ .name = try std.fmt.allocPrint(self.arena, "{d}", .{entry - entries.ptr}), .is_item = true };
+        const place = places.own orelse places.their orelse places.base.?;
+        return .{ .name = try std.fmt.allocPrint(self.arena, "{d}", .{place}), .is_item = true };
     }
 
     /// Whether nothing is between the last entry and the bracket.
     fn isEmpty(self: *const Merger, side: Side, close: Span) bool {
         return isSpace(self.textOf(side, .{ .from = close.from, .to = close.to - 1 }));
     }
-
-    /// The entries that both sides have, in the order of one
-    fn orderOf(self: *Merger, slots: *const Slots, names: []const []const u8) Error![]const usize {
-        var order: std.ArrayList(usize) = .empty;
-        for (names) |name| {
-            const index = slots.getIndex(name).?;
-            if (slots.values()[index].own != null and slots.values()[index].their != null) try order.append(self.arena, index);
-        }
-        return order.items;
-    }
-
-    /// Whether the first entries, which are those of the start, are in another order.
-    fn isNewOrder(order: []const usize, of_base: usize) bool {
-        var last: usize = 0;
-        for (order) |index| if (index < of_base) {
-            if (index < last) return true;
-            last = index;
-        };
-        return false;
-    }
-
-    /// The order of all entries, also of those that somebody deleted. The entries of the start
-    /// come as in `frame`. New ones come in the place of those that their side deleted there, or
-    /// else after the one before them. At one place, those of `frame` are first. But names such as
-    /// `a.b` and `a.c` stay next to each other.
-    fn weave(self: *Merger, slots: *const Slots, frame: Side, names: lists.Names, of_base: usize) Error![]const usize {
-        const frame_names, const other_names = if (frame == .own) .{ names.own, names.their } else .{ names.their, names.own };
-        const end = slots.count();
-        const next = try self.arena.alloc(?usize, end + 1);
-        @memset(next, null);
-        const replaced = try self.arena.alloc(?usize, end + 1);
-        @memset(replaced, null);
-        const chain: Chain = .{ .slots = slots, .next = next, .replaced = replaced };
-
-        var last = end;
-        for (0..frame_names.len + 1) |n| {
-            const kept = if (n == 0) end else slots.getIndex(frame_names[n - 1]).?;
-            if (kept != end and kept >= of_base) continue;
-            // What the frame deleted stays after the one before it
-            var index = if (kept == end) 0 else kept;
-            while (index < of_base and (index == kept or slots.values()[index].get(frame) == null)) : (index += 1) {
-                next[last] = index;
-                last = index;
-            }
-        }
-        next[last] = end;
-        try chain.add(self.arena, frame, frame_names, true);
-        try chain.add(self.arena, if (frame == .own) .their else .own, other_names, false);
-
-        var order: std.ArrayList(usize) = .empty;
-        var at = next[end].?;
-        while (at != end) : (at = next[at].?) try order.append(self.arena, at);
-        return order.items;
-    }
-
-    /// Entries in an order that is not finished yet
-    const Chain = struct {
-        slots: *const Slots,
-        /// The next entry for each one. The last one leads to the end, and that to the first.
-        next: []?usize,
-        /// For a new entry, the one of the start in whose place it is
-        replaced: []?usize,
-
-        /// Add the new entries of a side.
-        fn add(self: Chain, arena: Allocator, side: Side, names: []const []const u8, is_frame: bool) Error!void {
-            const all, const end = .{ self.slots.values(), self.slots.count() };
-            var before = end;
-            var from: usize = 0;
-            while (true) {
-                // The new ones after `before`, up to one that is here already
-                const to = for (names[from..], from..) |name, n| {
-                    if (self.next[self.slots.getIndex(name).?] != null) break n;
-                } else names.len;
-                // and what the side deleted there
-                var deleted: std.ArrayList(usize) = .empty;
-                var at = self.next[before].?;
-                while (at != end and all[at].get(side) == null) : (at = self.next[at].?) {
-                    if (all[at].base != null) try deleted.append(arena, at);
-                }
-                var last = before;
-                for (names[from..to], 0..) |name, n| {
-                    const index = self.slots.getIndex(name).?;
-                    // One for one when they are as many, or else all in the place of the last
-                    const old = if (deleted.items.len == to - from) deleted.items[n] else deleted.getLastOrNull();
-                    const spot = old orelse before;
-                    const is_same_spot = n > 0 and self.replaced[last] == old;
-                    const start = if (is_same_spot or self.sharedParts(last, index) > self.sharedParts(spot, index)) last else spot;
-                    self.replaced[index] = old;
-                    const place = if (is_frame) start else self.findPlace(start, index, side);
-                    self.next[index] = self.next[place];
-                    self.next[place] = index;
-                    last = index;
-                }
-                if (to == names.len) return;
-                before = self.slots.getIndex(names[to]).?;
-                from = to + 1;
-            }
-        }
-
-        /// The entry to put a new one of the other side after, from `before` on.
-        fn findPlace(self: Chain, before: usize, new: usize, other: Side) usize {
-            const all, const end = .{ self.slots.values(), self.slots.count() };
-            // After the new ones that are here, or after those of them whose names are more like it
-            const shared = self.sharedParts(before, new);
-            var most = shared;
-            var place = before;
-            var at = self.next[before].?;
-            while (at != end and all[at].base == null) : (at = self.next[at].?) {
-                // Not past one that comes later on the other side. Its entries are in one array.
-                if (all[at].get(other)) |known| if (@intFromPtr(known) > @intFromPtr(all[new].get(other).?)) break;
-                // What follows an old entry also follows what is in its place
-                if (self.replaced[new] != null and self.replaced[at] != self.replaced[new]) break;
-                const with_new = self.sharedParts(new, at);
-                if (with_new >= most or (most == shared and self.sharedParts(before, at) >= shared)) place = at;
-                most = @max(most, with_new);
-            }
-            // Not between two whose names are more like each other
-            while (place != end and self.next[place].? != end) : (place = self.next[place].?) {
-                if (self.sharedParts(place, self.next[place].?) <= self.sharedParts(place, new)) break;
-            }
-            return place;
-        }
-
-        /// How many parts the keys of two entries have in common at the start
-        fn sharedParts(self: Chain, a: usize, b: usize) usize {
-            const all = self.slots.values();
-            return if (a == all.len or b == all.len) 0 else tree.sharedParts(all[a].name(), all[b].name());
-        }
-    };
 
     // --- conflicts ---
 

@@ -13,6 +13,7 @@ pub const lists = @import("lists.zig");
 pub const log = @import("log.zig");
 pub const merge = @import("merge.zig");
 pub const mount = @import("mount.zig");
+pub const order = @import("order.zig");
 pub const rebase = @import("rebase.zig");
 pub const repository = @import("repository.zig");
 pub const runner = @import("runner.zig");
@@ -39,6 +40,7 @@ test {
     _ = log;
     _ = merge;
     _ = mount;
+    _ = order;
     _ = rebase;
     _ = repository;
     _ = runner;
