@@ -63,5 +63,6 @@ These files go to `git merge-file`, and a message says why:
 - The items of most lists have no names, so the program has to find the old item for a new one. When there are as many new items at one place as old ones, they belong together in turn. If not, a map belongs to the only one that it is like. Two maps are alike when at least half of their entries are the same. An entry with a map or list in it counts for the part of that which is the same.
 - When one side writes `a = { b = 1 }` as a table with a header and the other one changes it, that is a conflict. So is a map or list of YAML that both changed when it has brackets on one side only.
 - A table is a conflict when it is not clear which columns are the same, for example after a side swapped two columns with the same values.
+- A column whose name and most values changed is a new one. Its values go with a row that the other side deleted, without a conflict.
 - Without a column that tells the rows apart, a row that a side both moved and changed is a deleted one and a new one. The other side's values in a new column go with the deleted one.
 - Two changes under different keys can still be wrong together, such as a new name and an old use of it.
