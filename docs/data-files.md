@@ -33,6 +33,8 @@ agentfs rules WORKSPACE '[
 
 A new entry comes after the one that it followed on its side, or in the place of the one that it replaced there. It gets the columns of the entries around it. A new `[a.c]` comes after `[a.b]` and all other tables that start with `a`.
 
+An `id` says which item is which as long as it stays with the item. When one side puts an item in and numbers all of them again, they are matched by their other values. Two items with one `id` in the result are a conflict then.
+
 A conflict has a message for each place, such as `dependencies.react: "19.1.0" in own, "19.2.0" in their`. The file then has all that fits together, with the values of `own` in these places. After a `rebase` this is the version `merged` in the folder of the conflict.
 
 At the end, the program reads its own result. When that does not have the values the merge decided on, the file is a conflict.

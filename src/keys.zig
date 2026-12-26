@@ -577,6 +577,7 @@ const Merger = struct {
             const entry = if (from == .their) slot.their.? else slot.own.?;
             try kept.append(self.arena, .{ .index = index, .from = from, .is_section = entry.is_section });
         }
+        try self.checkIds(nodes, names, &slots, kept.items);
         // In TOML, a key after the header of the next table belongs to that one
         std.mem.sort(Kept, kept.items, {}, struct {
             fn isBefore(_: void, a: Kept, b: Kept) bool {
@@ -648,6 +649,21 @@ const Merger = struct {
             try self.copy(layout, close.get(layout), above.get(layout));
         } else try self.mergeNotes(close, above);
         return tree.withMarks(sum.end(), try self.mergeMarks(nodes));
+    }
+
+    /// Report two items with the same id, which can be there when a side gave ids to other items.
+    fn checkIds(self: *Merger, nodes: Nodes, names: lists.Names, slots: *const Slots, kept: []const Kept) Error!void {
+        for (names.given_anew) |ids| {
+            var seen: NameSet = .empty;
+            for (kept) |each| {
+                const slot = slots.values()[each.index];
+                const own = if (slot.own) |entry| ids.own[entry - nodes.own.entries.ptr] else "";
+                const their = if (slot.their) |entry| ids.their[entry - nodes.their.entries.ptr] else "";
+                const is_same = if (slot.base) |entry| std.mem.eql(u8, ids.base[entry - nodes.base.entries.ptr], own) else false;
+                const id = if (each.from == .their or (each.from == .both and is_same)) their else own;
+                if ((try seen.getOrPut(self.arena, id)).found_existing) return self.clash("two items would have {s}", .{id});
+            }
+        }
     }
 
     /// The anchor and the tag that a map or list gets

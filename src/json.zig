@@ -149,6 +149,35 @@ test "merge" {
             .their = "[{\"id\": 1, \"n\": 5}, {\"id\": 2, \"n\": 1}]",
             .result = "[{\"id\": 2, \"n\": 1}, {\"id\": 1, \"n\": 5}]",
         },
+        // One side puts an item in and numbers all of them again
+        .{
+            .base = "[{\"id\": 1, \"t\": \"a\", \"ok\": 0}, {\"id\": 2, \"t\": \"b\", \"ok\": 0}, {\"id\": 3, \"t\": \"c\", \"ok\": 0}]",
+            .own = "[{\"id\": 1, \"t\": \"a\", \"ok\": 0}, {\"id\": 2, \"t\": \"new\", \"ok\": 0}, {\"id\": 3, \"t\": \"b\", \"ok\": 0}, {\"id\": 4, \"t\": \"c\", \"ok\": 0}]",
+            .their = "[{\"id\": 1, \"t\": \"a\", \"ok\": 0}, {\"id\": 2, \"t\": \"b\", \"ok\": 1}, {\"id\": 3, \"t\": \"c\", \"ok\": 0}]",
+            .result = "[{\"id\": 1, \"t\": \"a\", \"ok\": 0}, {\"id\": 2, \"t\": \"new\", \"ok\": 0}, {\"id\": 3, \"t\": \"b\", \"ok\": 1}, {\"id\": 4, \"t\": \"c\", \"ok\": 0}]",
+        },
+        // The same with one that it takes out
+        .{
+            .base = "[{\"id\": 1, \"t\": \"a\", \"ok\": 0}, {\"id\": 2, \"t\": \"b\", \"ok\": 0}, {\"id\": 3, \"t\": \"c\", \"ok\": 0}]",
+            .own = "[{\"id\": 1, \"t\": \"b\", \"ok\": 0}, {\"id\": 2, \"t\": \"c\", \"ok\": 0}]",
+            .their = "[{\"id\": 1, \"t\": \"a\", \"ok\": 0}, {\"id\": 2, \"t\": \"b\", \"ok\": 1}, {\"id\": 3, \"t\": \"c\", \"ok\": 0}]",
+            .result = "[{\"id\": 1, \"t\": \"b\", \"ok\": 1}, {\"id\": 2, \"t\": \"c\", \"ok\": 0}]",
+        },
+        // And the other side adds one with a number that is used now
+        .{
+            .base = "{\"l\": [{\"id\": 1, \"t\": \"a\"}, {\"id\": 2, \"t\": \"b\"}]}",
+            .own = "{\"l\": [{\"id\": 1, \"t\": \"new\"}, {\"id\": 2, \"t\": \"a\"}, {\"id\": 3, \"t\": \"b\"}]}",
+            .their = "{\"l\": [{\"id\": 1, \"t\": \"a\"}, {\"id\": 2, \"t\": \"b\"}, {\"id\": 3, \"t\": \"c\"}]}",
+            .result = "{\"l\": [{\"id\": 1, \"t\": \"new\"}, {\"id\": 2, \"t\": \"a\"}, {\"id\": 3, \"t\": \"b\"}, {\"id\": 3, \"t\": \"c\"}]}",
+            .says = "l: two items would have id=3\n",
+        },
+        // Another name for the same item
+        .{
+            .base = "[{\"name\": \"a\", \"run\": \"x\", \"if\": 0}, {\"name\": \"b\", \"run\": \"y\", \"if\": 0}]",
+            .own = "[{\"name\": \"new\", \"run\": \"x\", \"if\": 0}, {\"name\": \"b\", \"run\": \"y\", \"if\": 0}]",
+            .their = "[{\"name\": \"a\", \"run\": \"x\", \"if\": 1}, {\"name\": \"b\", \"run\": \"y\", \"if\": 0}]",
+            .result = "[{\"name\": \"new\", \"run\": \"x\", \"if\": 1}, {\"name\": \"b\", \"run\": \"y\", \"if\": 0}]",
+        },
         .{ .base = "{\"a b\": {\"c\": [1, 2]}}", .own = "{\"a b\": {\"c\": [1, 3]}}", .their = "{\"a b\": {\"c\": [1, 4]}}", .result = "{\"a b\": {\"c\": [1, 3]}}", .says = "\"a b\".c[1]: 3 in own, 4 in their\n" },
         .{ .base = "{\"a\": 1, \"b\": 2}", .own = "{\"b\": 2}", .their = "{\"a\": 5, \"b\": 6}", .result = "{\"b\": 6}", .says = "a: deleted in own, changed in their\n" },
         .{ .base = "[1, 2]", .own = "[2, 1]", .their = "[1, 2, 3]", .result = "[2, 3, 1]" },

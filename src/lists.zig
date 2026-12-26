@@ -13,6 +13,8 @@ pub const Names = struct {
     their: []const []const u8,
     /// Whether they are from the items, such as `id=7`
     are_ids: bool = false,
+    /// The same by ids that a side gave to other items. No two items of the result may have one.
+    given_anew: []const Names = &.{},
 };
 
 pub const Version = struct { text: []const u8, items: []const Entry };
@@ -27,13 +29,31 @@ pub const Result = union(enum) {
 };
 
 pub fn nameItems(arena: Allocator, base: Version, own: Version, their: Version) Allocator.Error!Result {
-    for (identities) |key| return .{ .names = .{
-        .base = try namesBy(arena, key, base) orelse continue,
-        .own = try namesBy(arena, key, own) orelse continue,
-        .their = try namesBy(arena, key, their) orelse continue,
-        .are_ids = true,
-    } };
-    return byContent(arena, base.items, own.items, their.items);
+    var items: [3][]const Entry = .{ base.items, own.items, their.items };
+    // What a side can be matched by when the other one has numbered its items again
+    var known: [2]?Names = @splat(null);
+    var given_anew: std.ArrayList(Names) = .empty;
+    var result: Result = for (identities) |key| {
+        const names: Names = .{
+            .base = try namesBy(arena, key, base) orelse continue,
+            .own = try namesBy(arena, key, own) orelse continue,
+            .their = try namesBy(arena, key, their) orelse continue,
+            .are_ids = true,
+        };
+        const start = try valuesWithout(arena, key, items[0]);
+        const are_known: [2]bool = .{
+            !try hasOtherIds(arena, names.base, start, names.own, try valuesWithout(arena, key, items[1])),
+            !try hasOtherIds(arena, names.base, start, names.their, try valuesWithout(arena, key, items[2])),
+        };
+        if (are_known[0] and are_known[1]) break .{ .names = names };
+        try given_anew.append(arena, names);
+        for (&items) |*version| version.* = try without(arena, key, version.*);
+        for (&known, are_known, items[1..], [_][]const []const u8{ names.own, names.their }) |*side, is_known, version, ids| {
+            if (side.* == null and is_known and try areLike(arena, names.base, items[0], ids, version)) side.* = names;
+        }
+    } else try byContent(arena, items, known);
+    if (result == .names) result.names.given_anew = given_anew.items;
+    return result;
 }
 
 fn namesBy(arena: Allocator, key: []const u8, version: Version) Allocator.Error!?[]const []const u8 {
@@ -50,10 +70,67 @@ fn namesBy(arena: Allocator, key: []const u8, version: Version) Allocator.Error!
     return known.keys();
 }
 
-/// Take items with the same value as the same item, and items that changed in their place.
-fn byContent(arena: Allocator, base: []const Entry, own: []const Entry, their: []const Entry) Allocator.Error!Result {
-    const of_own: Matches = try .init(arena, base, own);
-    const of_their: Matches = try .init(arena, base, their);
+/// Whether a version gave ids to other items, for example new numbers to all after a new one.
+/// Then an item that is there once in both has another id. One with nothing but an id can be any.
+fn hasOtherIds(arena: Allocator, base_ids: []const []const u8, base: []const Hash, ids: []const []const u8, other: []const Hash) Allocator.Error!bool {
+    const Places = struct { in_base: ?usize = null, in_other: ?usize = null, is_twice: bool = false };
+    var known: std.AutoArrayHashMapUnmanaged(Hash, Places) = .empty;
+    for (base, 0..) |value, index| {
+        const places = (try known.getOrPutValue(arena, value, .{})).value_ptr;
+        places.is_twice = places.is_twice or places.in_base != null;
+        places.in_base = index;
+    }
+    for (other, 0..) |value, index| {
+        const places = known.getPtr(value) orelse continue;
+        places.is_twice = places.is_twice or places.in_other != null;
+        places.in_other = index;
+    }
+    _ = known.swapRemove((tree.Sum{ .kind = .map }).end());
+    for (known.values()) |places| {
+        const index = places.in_other orelse continue;
+        if (!places.is_twice and !std.mem.eql(u8, base_ids[places.in_base.?], ids[index])) return true;
+    }
+    return false;
+}
+
+/// Whether each item is like the one that has its id in the start.
+fn areLike(arena: Allocator, base_ids: []const []const u8, base: []const Entry, ids: []const []const u8, other: []const Entry) Allocator.Error!bool {
+    var places: std.StringHashMapUnmanaged(usize) = .empty;
+    for (base_ids, 0..) |id, index| try places.put(arena, id, index);
+    for (ids, other) |id, item| if (places.get(id)) |index| {
+        if (!try isLike(arena, &base[index].value, &item.value)) return false;
+    };
+    return true;
+}
+
+fn valuesWithout(arena: Allocator, key: []const u8, items: []const Entry) Allocator.Error![]const Hash {
+    const values = try arena.alloc(Hash, items.len);
+    for (values, items) |*value, item| {
+        var sum: tree.Sum = .{ .kind = .map };
+        for (item.value.entries) |entry| if (!std.mem.eql(u8, entry.name, key)) sum.add(entry.name, entry.value.value);
+        value.* = sum.end();
+    }
+    return values;
+}
+
+/// The items as if they did not have the key
+fn without(arena: Allocator, key: []const u8, items: []const Entry) Allocator.Error![]const Entry {
+    const rests = try arena.dupe(Entry, items);
+    for (rests, try valuesWithout(arena, key, items)) |*rest, value| {
+        var entries: std.ArrayList(Entry) = try .initCapacity(arena, rest.value.entries.len);
+        for (rest.value.entries) |entry| if (!std.mem.eql(u8, entry.name, key)) entries.appendAssumeCapacity(entry);
+        rest.value.entries = entries.items;
+        rest.value.value = value;
+    }
+    return rests;
+}
+
+/// Take items with the same value as the same item, and items that changed in their place. The
+/// items of a side in `known` are matched by their ids.
+fn byContent(arena: Allocator, items: [3][]const Entry, known_names: [2]?Names) Allocator.Error!Result {
+    const base, const own, const their = items;
+    const of_own: Matches = if (known_names[0]) |ids| try .byIds(arena, ids.base, ids.own) else try .init(arena, base, own);
+    const of_their: Matches = if (known_names[1]) |ids| try .byIds(arena, ids.base, ids.their) else try .init(arena, base, their);
     const is_common = try arena.alloc(bool, base.len);
     for (is_common, of_own.is_anchor, of_their.is_anchor) |*common, a, b| common.* = a and b;
     const own_places = try of_own.findPlaces(arena, is_common);
@@ -166,6 +243,21 @@ const Matches = struct {
     is_anchor: []bool,
 
     fn init(arena: Allocator, base: []const Entry, other: []const Entry) Allocator.Error!Matches {
+        const self = try bySame(arena, try valuesOf(arena, base), try valuesOf(arena, other));
+        try self.findChanged(arena, base, other);
+        return self;
+    }
+
+    fn byIds(arena: Allocator, base: []const []const u8, other: []const []const u8) Allocator.Error!Matches {
+        var ids: [2][]Hash = undefined;
+        for (&ids, [_][]const []const u8{ base, other }) |*hashes, names| {
+            hashes.* = try arena.alloc(Hash, names.len);
+            for (hashes.*, names) |*hash, name| hash.* = tree.hashOf('s', &.{name});
+        }
+        return bySame(arena, ids[0], ids[1]);
+    }
+
+    fn bySame(arena: Allocator, base: []const Hash, other: []const Hash) Allocator.Error!Matches {
         const self: Matches = .{
             .in_other = try arena.alloc(?usize, base.len),
             .in_base = try arena.alloc(?usize, other.len),
@@ -176,8 +268,13 @@ const Matches = struct {
         @memset(self.is_anchor, false);
         try self.findCommon(arena, base, other);
         try self.findMoved(arena, base, other);
-        try self.findChanged(arena, base, other);
         return self;
+    }
+
+    fn valuesOf(arena: Allocator, items: []const Entry) Allocator.Error![]const Hash {
+        const values = try arena.alloc(Hash, items.len);
+        for (values, items) |*value, item| value.* = item.value.value;
+        return values;
     }
 
     /// For each item of the version, the number of items of the start up to the last common one
@@ -225,11 +322,11 @@ const Matches = struct {
     /// Find the longest list of items that both have in this order, with the algorithm in
     /// E. Myers, "An O(ND) Difference Algorithm and Its Variations" (1986). When there are more
     /// changes, only the start and the end are taken as common.
-    fn findCommon(self: *const Matches, arena: Allocator, all_a: []const Entry, all_b: []const Entry) Allocator.Error!void {
+    fn findCommon(self: *const Matches, arena: Allocator, all_a: []const Hash, all_b: []const Hash) Allocator.Error!void {
         var start: usize = 0;
-        while (start < @min(all_a.len, all_b.len) and same(all_a[start], all_b[start])) : (start += 1) self.anchor(start, start);
+        while (start < @min(all_a.len, all_b.len) and all_a[start] == all_b[start]) : (start += 1) self.anchor(start, start);
         var end: usize = 0;
-        while (end < @min(all_a.len, all_b.len) - start and same(all_a[all_a.len - 1 - end], all_b[all_b.len - 1 - end])) : (end += 1) {
+        while (end < @min(all_a.len, all_b.len) - start and all_a[all_a.len - 1 - end] == all_b[all_b.len - 1 - end]) : (end += 1) {
             self.anchor(all_a.len - 1 - end, all_b.len - 1 - end);
         }
         const a, const b = .{ all_a[start .. all_a.len - end], all_b[start .. all_b.len - end] };
@@ -244,7 +341,7 @@ const Matches = struct {
             try rows.append(arena, row);
             for (row, 0..) |*x, i| {
                 x.* = if (d == 0) 0 else enter(rows.items[d - 1], i)[0];
-                while (x.* < a.len and x.* + d - 2 * i < b.len and same(a[x.*], b[x.* + d - 2 * i])) x.* += 1;
+                while (x.* < a.len and x.* + d - 2 * i < b.len and a[x.*] == b[x.* + d - 2 * i]) x.* += 1;
                 if (x.* == a.len and x.* + d - 2 * i == b.len) break :search i;
             }
         } else return;
@@ -269,18 +366,14 @@ const Matches = struct {
         return .{ before[i - 1] + 1, i - 1 };
     }
 
-    fn same(a: Entry, b: Entry) bool {
-        return a.value.value == b.value.value;
-    }
-
-    fn findMoved(self: *const Matches, arena: Allocator, base: []const Entry, other: []const Entry) Allocator.Error!void {
+    fn findMoved(self: *const Matches, arena: Allocator, base: []const Hash, other: []const Hash) Allocator.Error!void {
         var left: std.AutoHashMapUnmanaged(Hash, std.ArrayList(usize)) = .empty;
-        for (other, self.in_base, 0..) |item, known, index| if (known == null) {
-            const places = try left.getOrPutValue(arena, item.value.value, .empty);
+        for (other, self.in_base, 0..) |value, known, index| if (known == null) {
+            const places = try left.getOrPutValue(arena, value, .empty);
             try places.value_ptr.append(arena, index);
         };
-        for (base, self.in_other, 0..) |item, known, index| if (known == null) {
-            const places = left.getPtr(item.value.value) orelse continue;
+        for (base, self.in_other, 0..) |value, known, index| if (known == null) {
+            const places = left.getPtr(value) orelse continue;
             if (places.items.len > 0) self.pair(index, places.orderedRemove(0));
         };
     }
@@ -408,15 +501,15 @@ test "findCommon finds the longest common list" {
     const random = prng.random();
     for (0..3000) |_| {
         _ = memory.reset(.retain_capacity);
-        const a = try arena.alloc(Entry, random.uintLessThan(usize, 12));
-        const b = try arena.alloc(Entry, random.uintLessThan(usize, 12));
+        const a = try arena.alloc(Hash, random.uintLessThan(usize, 12));
+        const b = try arena.alloc(Hash, random.uintLessThan(usize, 12));
         const kinds = random.intRangeAtMost(Hash, 1, 8);
-        for ([_][]Entry{ a, b }) |items| for (items) |*item| {
-            item.* = .{ .start = 0, .key = 0, .value = .scalar(0, 0, random.uintLessThan(Hash, kinds)), .stop = 0, .rest = 0, .end = 0 };
+        for ([_][]Hash{ a, b }) |values| for (values) |*value| {
+            value.* = random.uintLessThan(Hash, kinds);
         };
         var lengths: [13][13]usize = @splat(@splat(0));
         for (a, 0..) |x, i| for (b, 0..) |y, j| {
-            lengths[i + 1][j + 1] = if (Matches.same(x, y)) lengths[i][j] + 1 else @max(lengths[i][j + 1], lengths[i + 1][j]);
+            lengths[i + 1][j + 1] = if (x == y) lengths[i][j] + 1 else @max(lengths[i][j + 1], lengths[i + 1][j]);
         };
 
         const matches: Matches = .{
@@ -431,7 +524,7 @@ test "findCommon finds the longest common list" {
         var count: usize = 0;
         var next: usize = 0;
         for (a, matches.in_other) |x, known| if (known) |j| {
-            try std.testing.expect(j >= next and Matches.same(x, b[j]));
+            try std.testing.expect(j >= next and x == b[j]);
             next = j + 1;
             count += 1;
         };
