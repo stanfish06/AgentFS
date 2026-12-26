@@ -263,7 +263,7 @@ Alternatives:
 
 - One text merge for everything: it breaks sheets and other binary formats.
 - Parsers inside the daemon: a fault in one would have the rights of root.
-- mergiraf for data files: it merges many languages by their syntax trees. Of 873 random JSON documents whose result is clear from their values, it merged 21 with a real conflict without a word and wrote wrong values into 7. `git merge-file` found a conflict in 241 that have none. With 876 TOML documents it was 49, 4 and 308. The step here had none of these faults.
+- mergiraf for data files: it merges many languages by their syntax trees. Of 806 random JSON documents whose result is clear from their values, it merged 23 with a real conflict without a word and wrote wrong values into 1. `git merge-file` found a conflict in 205 that have none. With 814 TOML documents it was 47, 4 and 257, and with 806 YAML documents 13, 1 and 186. The step here had none of these faults.
 
 Consequences:
 

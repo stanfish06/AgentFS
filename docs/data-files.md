@@ -10,7 +10,7 @@ agentfs merge-keys json base own their
 
 The other formats are `toml` and `yaml`. The file `own` gets the result. The exit code is 1 when there is a conflict. Three more arguments are names for the versions, to use in messages.
 
-`rebase` and `merge` run it for files with the names `*.json`, `*.jsonc` and `*.toml`, unless a rule of the workspace names something else. These rules use it for notebooks and one lock file as well, and not for the file `tsconfig.json`:
+`rebase` and `merge` run it for files with the names `*.json`, `*.jsonc`, `*.toml`, `*.yaml` and `*.yml`, unless a rule of the workspace names something else. These rules use it for notebooks and one lock file as well, and not for the file `tsconfig.json`:
 
 ```bash
 agentfs rules WORKSPACE '[

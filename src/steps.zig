@@ -41,7 +41,14 @@ pub const Rule = struct {
 const own_program = "agentfs";
 
 /// For text that no rule of the workspace is about
-const standard = [_]Rule{ byKeys("*.json", .json), byKeys("*.jsonc", .json), byKeys("*.toml", .toml), by_lines };
+const standard = [_]Rule{
+    byKeys("*.json", .json),
+    byKeys("*.jsonc", .json),
+    byKeys("*.toml", .toml),
+    byKeys("*.yaml", .yaml),
+    byKeys("*.yml", .yaml),
+    by_lines,
+};
 
 pub const by_lines: Rule = .{
     .path = "*",

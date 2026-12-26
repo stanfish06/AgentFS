@@ -125,6 +125,9 @@ def test_keys(daemon: Daemon) -> None:
     def cargo(**dependencies: str) -> str:
         return "\n".join(["[dependencies]", *(f'{k} = "{v}"' for k, v in dependencies.items()), ""])
 
+    def compose(*services: str) -> str:
+        return "\n".join(["services:", *(f"  {name}:\n    image: {name}" for name in services), ""])
+
     base, own, their = package(b="1"), package(b="1", c="1"), package(b="1", d="1")
     names = ["web/package.json", "tsconfig.jsonc", "lines/a.json", "a.ipynb"]
     child = fork(
@@ -132,17 +135,20 @@ def test_keys(daemon: Daemon) -> None:
         {
             **dict.fromkeys(names, base),
             "Cargo.toml": cargo(b="1"),
+            **dict.fromkeys(["compose.yaml", "ci.yml"], compose("b")),
             "clash.json": base,
             "broken.json": lines(),
         },
         {
             **dict.fromkeys(names, own),
             "Cargo.toml": cargo(b="1", c="1"),
+            **dict.fromkeys(["compose.yaml", "ci.yml"], compose("b", "c")),
             "clash.json": package("2", b="1", c="1"),
         },
         {
             **dict.fromkeys(names, their),
             "Cargo.toml": cargo(b="1", d="1"),
+            **dict.fromkeys(["compose.yaml", "ci.yml"], compose("b", "d")),
             "clash.json": package("3", b="1", d="1"),
         },
     )
@@ -156,11 +162,13 @@ def test_keys(daemon: Daemon) -> None:
     daemon.call("rules", rules=rules)
     answer = daemon.call("rebase", view="child")
     both = package(b="1", c="1", d="1")
-    merged = ["Cargo.toml", "a.ipynb", "broken.json", "tsconfig.jsonc", "web/package.json"]
-    assert answer["merged"] == merged
+    merged = ["Cargo.toml", "a.ipynb", "broken.json", "ci.yml", "compose.yaml"]
+    assert answer["merged"] == [*merged, "tsconfig.jsonc", "web/package.json"]
     for name in ("web/package.json", "tsconfig.jsonc", "a.ipynb"):
         assert (child / name).read_text() == both
     assert (child / "Cargo.toml").read_text() == cargo(b="1", c="1", d="1")
+    assert (child / "compose.yaml").read_text() == compose("b", "c", "d")
+    assert (child / "ci.yml").read_text() == compose("b", "c", "d")
     assert (child / "broken.json").read_text() == lines(l3="main", l15="child")
     conflicts = by_path(answer)
     assert conflicts.keys() == {"clash.json", "lines/a.json"}
