@@ -46,6 +46,6 @@ These files go to `git merge-file`, and a message says why:
 
 ## Limits
 
-- The items of most lists have no names. When both sides changed the only item at one place, it counts as the same item. Two maps are the same item when at least half of their entries are. An entry with a map or list in it counts for the part of that which is the same.
+- The items of most lists have no names, so the program has to find the old item for a new one. When there are as many new items at one place as old ones, they belong together in turn. If not, a map belongs to the only one that it is like. Two maps are alike when at least half of their entries are the same. An entry with a map or list in it counts for the part of that which is the same.
 - When one side writes `a = { b = 1 }` as a table with a header and the other one changes it, that is a conflict.
 - Two changes under different keys can still be wrong together, such as a new name and an old use of it.

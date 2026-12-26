@@ -162,6 +162,20 @@ test "merge" {
             .their = "[{\"job\": {\"n\": 1, \"a\": 1, \"b\": 6}}, {\"job\": {\"n\": 2, \"a\": 1}}]",
             .result = "[{\"job\": {\"n\": 1, \"a\": 5, \"b\": 6}}, {\"job\": {\"n\": 2, \"a\": 1}}]",
         },
+        // Both change the same item, and one adds another one after it
+        .{
+            .base = "[{\"a\": 1, \"b\": 1, \"c\": 1}]",
+            .own = "[{\"a\": 1, \"b\": 5, \"c\": 1}, {\"d\": 1}]",
+            .their = "[{\"a\": 1, \"b\": 1, \"c\": 6}]",
+            .result = "[{\"a\": 1, \"b\": 5, \"c\": 6}, {\"d\": 1}]",
+        },
+        // Either of the new items can be the old one
+        .{
+            .base = "[{\"a\": 1, \"b\": 1, \"c\": 1}]",
+            .own = "[{\"a\": 1, \"b\": 5, \"c\": 1}, {\"a\": 1, \"b\": 7, \"c\": 1}]",
+            .their = "[{\"a\": 1, \"b\": 1, \"c\": 6}]",
+            .says = "[0]: deleted in own, changed in their\n",
+        },
         // Both delete the first item, and one replaces another one
         .{ .base = "[{\"a\": 1}, {\"b\": 1}, {\"c\": 1}]", .own = "[{\"b\": 1}, {\"d\": 1}]", .their = "[{\"c\": 1}]", .result = "[{\"d\": 1}]" },
         .{ .base = "{\"a\": 1, \"b\": 2, \"c\": 3}", .own = "{\"a\": 1, \"b\": 2, \"b2\": 2, \"c\": 3}", .their = "{\"a\": 1, \"new b\": 2, \"c\": 3}", .result = "{\"a\": 1, \"new b\": 2, \"b2\": 2, \"c\": 3}" },

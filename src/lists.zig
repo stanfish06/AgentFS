@@ -219,6 +219,8 @@ const Matches = struct {
 
     /// New and deleted items up to which it finds out what two lists have in common
     const max_changes = 2000;
+    /// Bytes to read at most for the pairs of maps and lists that it compares in a list
+    const max_compared = 10_000_000;
 
     /// Find the longest list of items that both have in this order, with the algorithm in
     /// E. Myers, "An O(ND) Difference Algorithm and Its Variations" (1986). When there are more
@@ -283,10 +285,12 @@ const Matches = struct {
         };
     }
 
-    /// Between two anchors, as many items as before are the old ones with new values.
+    /// Between two anchors, as many items as before are the old ones with new values. When there
+    /// are more or fewer, `findLike` looks for them.
     fn findChanged(self: *const Matches, arena: Allocator, base: []const Entry, other: []const Entry) Allocator.Error!void {
         var from_a: usize = 0;
         var from_b: usize = 0;
+        var left: usize = max_compared;
         while (from_a < base.len or from_b < other.len) {
             var a = from_a;
             while (a < base.len and !self.is_anchor[a]) a += 1;
@@ -301,7 +305,47 @@ const Matches = struct {
                     j += 1;
                 }
             }
+            if (countNew(old) > 0 and countNew(new) > 0) {
+                // Each one is compared with all others
+                const size = new.len * (base[a - 1].end -| base[from_a].start) + old.len * (other[b - 1].end -| other[from_b].start);
+                if (size <= left) {
+                    left -= size;
+                    try self.findLike(arena, base[0..a], other[0..b], from_a, from_b);
+                }
+            }
             from_a, from_b = .{ a + 1, b + 1 };
+        }
+    }
+
+    /// Pair a map or list from `from_a` on with one from `from_b` on, if both are like no other one.
+    fn findLike(self: *const Matches, arena: Allocator, base: []const Entry, other: []const Entry, from_a: usize, from_b: usize) Allocator.Error!void {
+        const Like = struct { count: usize = 0, index: usize = 0 };
+        const of_base = try arena.alloc(Like, base.len - from_a);
+        const of_other = try arena.alloc(Like, other.len - from_b);
+        @memset(of_base, .{});
+        @memset(of_other, .{});
+        for (base[from_a..], self.in_other[from_a..base.len], of_base) |*old, old_known, *a| {
+            if (old_known != null or old.value.kind == .scalar) continue;
+            for (other[from_b..], self.in_base[from_b..other.len], of_other, from_b..) |*new, new_known, *b, index| {
+                if (new_known != null or !try isLike(arena, &old.value, &new.value)) continue;
+                a.* = .{ .count = a.count + 1, .index = index };
+                b.count += 1;
+            }
+        }
+        // They have to be in the same order as the pairs around them
+        var next = from_b;
+        for (from_a..base.len, of_base) |index, like| {
+            if (self.in_other[index]) |known| {
+                if (known >= next and known < other.len) next = known + 1;
+                continue;
+            }
+            if (like.count != 1 or like.index < next or of_other[like.index - from_b].count != 1) continue;
+            const has_later = for (self.in_base[next..like.index]) |known| {
+                if (known != null and known.? > index and known.? < base.len) break true;
+            } else false;
+            if (has_later) continue;
+            self.pair(index, like.index);
+            next = like.index + 1;
         }
     }
 

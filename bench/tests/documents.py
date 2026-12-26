@@ -483,31 +483,46 @@ def fits(parts: Unsure, made: list[Plain]) -> bool:
         [plain(entry.value) for entry in version]
         for version in (parts.base, parts.own, parts.their)
     )
-    if not all(in_order(made, side) for side in (own, their)) or not in_place(
-        made, base, own, their
-    ):
+    if not all(in_order(made, side) for side in (own, their)) or not in_place(made, parts):
         return False
-    if any(isinstance(item, dict) for item in made):
-        # Both can have changed a part of the same item
-        return len(made) <= len(own) + len(their)
-    kept = [item for item in base if item in own and item in their]
     new = [item for item in own + their if item not in base]
-    return all(made.count(item) == 1 for item in kept + new) and all(
-        item in kept + new for item in made
-    )
+    gone = [item for item in new if item not in made]
+    others = [item for item in made if item not in new and (item not in own or item not in their)]
+    if gone or others:
+        # Both can have changed the same item
+        merges = [
+            (versions, item)
+            for versions in itertools.product(parts.base, parts.own, parts.their)
+            for item in made
+            if is_merge(*versions, item)
+        ]
+        used = [plain(entry.value) for versions, _ in merges for entry in versions]
+        results = [item for _, item in merges]
+        if any(item not in used for item in gone) or any(item not in results for item in others):
+            return False
+    return all(made.count(item) == 1 for item in made)
+
+
+def is_merge(base: Entry, own: Entry, their: Entry, made: Plain) -> bool:
+    if not is_like(base.value, own.value) or not is_like(base.value, their.value):
+        return False
+    model = Model()
+    entry = model.merge_entry(base, own, their, [])
+    return entry is not None and not model.clashes and agrees(entry.value, made)
 
 
 def in_order(made: list[Plain], side: list[Plain]) -> bool:
     return [item for item in made if item in side] == [item for item in side if item in made]
 
 
-def in_place(made: list[Plain], base: list[Plain], own: list[Plain], their: list[Plain]) -> bool:
+def in_place(made: list[Plain], parts: Unsure) -> bool:
     """Whether the new items of both sides follow each other like the places they were put in."""
-    if any(item in their and item not in base for item in own):
+    own, their = (list(spots(parts.base, side)) for side in (parts.own, parts.their))
+    if any(item == other for item, *_ in own for other, *_ in their):
         # The two sides can have put the same new item at different places
         return True
-    for item, first, last in spots(base, own):
-        for other, other_first, other_last in spots(base, their):
+    for item, first, last in own:
+        for other, other_first, other_last in their:
             if item not in made or other not in made:
                 continue
             # At one place, those of the view come first
@@ -520,18 +535,27 @@ def in_place(made: list[Plain], base: list[Plain], own: list[Plain], their: list
     return True
 
 
-def spots(base: list[Plain], side: list[Plain]) -> Iterator[tuple[Plain, float, float]]:
+def spots(base: list[Entry], side: list[Entry]) -> Iterator[tuple[Plain, float, float]]:
     """The new items, each with the numbers of the first and the last old item that it replaces.
     One that was put between two old ones has a number between theirs."""
-    kept = [(n, side.index(item)) for n, item in enumerate(base) if item in side]
+    items = [plain(entry.value) for entry in side]
+    kept = [
+        (n, items.index(old)) for n, old in enumerate(plain(e.value) for e in base) if old in items
+    ]
     ends = [(-1, -1), *kept, (len(base), len(side))]
     for (old, at), (next_old, next_at) in itertools.pairwise(ends):
-        gone, new = range(old + 1, next_old), side[at + 1 : next_at]
-        for n, item in enumerate(new):
-            if len(gone) == len(new):
-                yield item, gone[n], gone[n]
-            else:
-                yield item, gone[0] if gone else old + 0.5, gone[-1] if gone else old + 0.5
+        gone, new = range(old + 1, next_old), range(at + 1, next_at)
+        first, last = (gone[0], gone[-1]) if gone else (old + 0.5, old + 0.5)
+        is_changed = any(
+            isinstance(side[n].value, dict) and is_like(base[each].value, side[n].value)
+            for n in new
+            for each in gone
+        )
+        if is_changed:
+            # The others can be before or after the changed one
+            first, last = first - 0.5, last + 0.5
+        for n, number in enumerate(new):
+            yield items[number], *((gone[n], gone[n]) if len(gone) == len(new) else (first, last))
 
 
 def arrange(value: Value, made: Plain) -> Value:
