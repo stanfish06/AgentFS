@@ -148,6 +148,16 @@ test "merge" {
         .{ .base = "{\"a b\": {\"c\": [1, 2]}}", .own = "{\"a b\": {\"c\": [1, 3]}}", .their = "{\"a b\": {\"c\": [1, 4]}}", .result = "{\"a b\": {\"c\": [1, 3]}}", .says = "\"a b\".c[1]: 3 in own, 4 in their\n" },
         .{ .base = "{\"a\": 1, \"b\": 2}", .own = "{\"b\": 2}", .their = "{\"a\": 5, \"b\": 6}", .result = "{\"b\": 6}", .says = "a: deleted in own, changed in their\n" },
         .{ .base = "[1, 2]", .own = "[2, 1]", .their = "[1, 2, 3]", .result = "[2, 3, 1]" },
+        // New entries come where the old ones were that they replace
+        .{
+            .base = "[{\"run\": 1}, {\"run\": 2}, {\"run\": 3}, {\"run\": 4}]",
+            .own = "[{\"run\": 1}, {\"run\": 20}, {\"run\": 3}, {\"run\": 4}]",
+            .their = "[{\"run\": 10}, {\"run\": 2}, {\"run\": 30}, {\"run\": 4}]",
+            .result = "[{\"run\": 10}, {\"run\": 20}, {\"run\": 30}, {\"run\": 4}]",
+        },
+        .{ .base = "{\"a\": 1, \"b\": 2, \"c\": 3}", .own = "{\"a\": 1, \"b\": 2, \"b2\": 2, \"c\": 3}", .their = "{\"a\": 1, \"new b\": 2, \"c\": 3}", .result = "{\"a\": 1, \"new b\": 2, \"b2\": 2, \"c\": 3}" },
+        // Both leave the comment at another item
+        .{ .base = "[\n// x\n{\"id\": 1}]", .own = "[\n// x\n{\"id\": 2}]", .their = "[\n// x\n{\"id\": 3}]", .result = "[\n// x\n{\"id\": 2},\n// x\n{\"id\": 3}]" },
         .{ .base = "[1, 2]", .own = "[3, 1, 2]", .their = "[1, 2, 3]", .result = "[3, 1, 2]", .says = "both sides added the same item at different places\n" },
         // A key that is there twice has no clear value
         .{ .base = "{\n\"a\": 1}", .own = "{\n\"a\": 1, \"a\": 2}", .their = "{\n\"a\": 3}", .says = "merged by lines, because line 2 of own is not JSON that this can read\n" },

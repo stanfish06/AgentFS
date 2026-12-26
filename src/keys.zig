@@ -175,6 +175,8 @@ const Merger = struct {
     path: std.ArrayList(Step) = .empty,
     /// Set for the merge of a table with a header (TOML)
     table: ?struct { name: []const u8, broken: *const NameSet } = null,
+    /// Whether both sides deleted the same entry
+    has_deleted_twice: bool = false,
     conflicts: usize = 0,
     said: std.ArrayList(u8) = .empty,
 
@@ -529,7 +531,7 @@ const Merger = struct {
         const is_own_new, const is_their_new = .{ isNewOrder(own_order, nodes.base.entries.len), isNewOrder(their_order, nodes.base.entries.len) };
         if (!is_map and is_own_new == is_their_new and !std.mem.eql(usize, own_order, their_order)) try self.clash("both sides changed the order", .{});
         const frame: Side = if (is_their_new and !is_own_new) .their else .own;
-        const order = try self.weave(&slots, frame, names);
+        const order = try self.weave(&slots, frame, names, nodes.base.entries.len);
 
         // Names in a table are known by the table around it, and here is where it comes from
         const table = self.table;
@@ -643,7 +645,10 @@ const Merger = struct {
             try self.clash("changed in {s}, deleted in {s}", .{ own_label, their_label });
             return .own;
         }
-        const their = slot.their orelse return null;
+        const their = slot.their orelse {
+            self.has_deleted_twice = true;
+            return null;
+        };
         if (!self.sameEntry(.their, their, .base, slot.base orelse return .their)) try self.clash("deleted in {s}, changed in {s}", .{ own_label, their_label });
         return null;
     }
@@ -687,60 +692,114 @@ const Merger = struct {
         return false;
     }
 
-    /// Put the entries of the other side between those of `frame`, each after the one that is
-    /// before it there. What is new in `frame` at the same place comes first. But names such as
+    /// The order of all entries, also of those that somebody deleted. The entries of the start
+    /// come as in `frame`. New ones come in the place of those that their side deleted there, or
+    /// else after the one before them. At one place, those of `frame` are first. But names such as
     /// `a.b` and `a.c` stay next to each other.
-    fn weave(self: *Merger, slots: *const Slots, frame: Side, names: lists.Names) Error![]const usize {
-        const other: Side = if (frame == .own) .their else .own;
-        // The next entry for each one. The last one leads to the end, and that to the first.
+    fn weave(self: *Merger, slots: *const Slots, frame: Side, names: lists.Names, of_base: usize) Error![]const usize {
+        const frame_names, const other_names = if (frame == .own) .{ names.own, names.their } else .{ names.their, names.own };
         const end = slots.count();
         const next = try self.arena.alloc(?usize, end + 1);
         @memset(next, null);
+        const replaced = try self.arena.alloc(?usize, end + 1);
+        @memset(replaced, null);
+        const chain: Chain = .{ .slots = slots, .next = next, .replaced = replaced };
+
         var last = end;
-        for (if (frame == .own) names.own else names.their) |name| {
-            const index = slots.getIndex(name).?;
-            next[last] = index;
-            last = index;
+        for (0..frame_names.len + 1) |n| {
+            const kept = if (n == 0) end else slots.getIndex(frame_names[n - 1]).?;
+            if (kept != end and kept >= of_base) continue;
+            // What the frame deleted stays after the one before it
+            var index = if (kept == end) 0 else kept;
+            while (index < of_base and (index == kept or slots.values()[index].get(frame) == null)) : (index += 1) {
+                next[last] = index;
+                last = index;
+            }
         }
         next[last] = end;
-        last = end;
-        for (if (frame == .own) names.their else names.own) |name| {
-            const index = slots.getIndex(name).?;
-            if (next[index] == null) {
-                last = findPlace(slots, next, last, index, other);
-                next[index] = next[last];
-                next[last] = index;
-            }
-            last = index;
-        }
+        try chain.add(self.arena, frame, frame_names, true);
+        try chain.add(self.arena, if (frame == .own) .their else .own, other_names, false);
+
         var order: std.ArrayList(usize) = .empty;
         var at = next[end].?;
         while (at != end) : (at = next[at].?) try order.append(self.arena, at);
         return order.items;
     }
 
-    /// The entry to put a new one after. On its side, `before` is the one before it.
-    fn findPlace(slots: *const Slots, next: []const ?usize, before: usize, new: usize, other: Side) usize {
-        const all, const end = .{ slots.values(), slots.count() };
-        const name = all[new].name();
-        const name_before = if (before == end) "" else all[before].name();
-        // After the new ones that are here, or after those of them whose names are more like it
-        const shared = tree.sharedParts(name_before, name);
-        var most = shared;
-        var place = before;
-        var at = next[before].?;
-        while (at != end and all[at].base == null and all[at].get(other) == null) : (at = next[at].?) {
-            const with_new = tree.sharedParts(name, all[at].name());
-            if (with_new >= most or (most == shared and tree.sharedParts(name_before, all[at].name()) >= shared)) place = at;
-            most = @max(most, with_new);
+    /// Entries in an order that is not finished yet
+    const Chain = struct {
+        slots: *const Slots,
+        /// The next entry for each one. The last one leads to the end, and that to the first.
+        next: []?usize,
+        /// For a new entry, the one of the start in whose place it is
+        replaced: []?usize,
+
+        /// Add the new entries of a side.
+        fn add(self: Chain, arena: Allocator, side: Side, names: []const []const u8, is_frame: bool) Error!void {
+            const all, const end = .{ self.slots.values(), self.slots.count() };
+            var before = end;
+            var from: usize = 0;
+            while (true) {
+                // The new ones after `before`, up to one that is here already
+                const to = for (names[from..], from..) |name, n| {
+                    if (self.next[self.slots.getIndex(name).?] != null) break n;
+                } else names.len;
+                // and what the side deleted there
+                var deleted: std.ArrayList(usize) = .empty;
+                var at = self.next[before].?;
+                while (at != end and all[at].get(side) == null) : (at = self.next[at].?) {
+                    if (all[at].base != null) try deleted.append(arena, at);
+                }
+                var last = before;
+                for (names[from..to], 0..) |name, n| {
+                    const index = self.slots.getIndex(name).?;
+                    // One for one when they are as many, or else all in the place of the last
+                    const old = if (deleted.items.len == to - from) deleted.items[n] else deleted.getLastOrNull();
+                    const spot = old orelse before;
+                    const is_same_spot = n > 0 and self.replaced[last] == old;
+                    const start = if (is_same_spot or self.sharedParts(last, index) > self.sharedParts(spot, index)) last else spot;
+                    self.replaced[index] = old;
+                    const place = if (is_frame) start else self.findPlace(start, index, side);
+                    self.next[index] = self.next[place];
+                    self.next[place] = index;
+                    last = index;
+                }
+                if (to == names.len) return;
+                before = self.slots.getIndex(names[to]).?;
+                from = to + 1;
+            }
         }
-        // Not between two whose names are more like each other
-        while (place != end and next[place].? != end) : (place = next[place].?) {
-            const here, const after = .{ all[place].name(), all[next[place].?].name() };
-            if (tree.sharedParts(here, after) <= tree.sharedParts(here, name)) break;
+
+        /// The entry to put a new one of the other side after, from `before` on.
+        fn findPlace(self: Chain, before: usize, new: usize, other: Side) usize {
+            const all, const end = .{ self.slots.values(), self.slots.count() };
+            // After the new ones that are here, or after those of them whose names are more like it
+            const shared = self.sharedParts(before, new);
+            var most = shared;
+            var place = before;
+            var at = self.next[before].?;
+            while (at != end and all[at].base == null) : (at = self.next[at].?) {
+                // Not past one that comes later on the other side. Its entries are in one array.
+                if (all[at].get(other)) |known| if (@intFromPtr(known) > @intFromPtr(all[new].get(other).?)) break;
+                // What follows an old entry also follows what is in its place
+                if (self.replaced[new] != null and self.replaced[at] != self.replaced[new]) break;
+                const with_new = self.sharedParts(new, at);
+                if (with_new >= most or (most == shared and self.sharedParts(before, at) >= shared)) place = at;
+                most = @max(most, with_new);
+            }
+            // Not between two whose names are more like each other
+            while (place != end and self.next[place].? != end) : (place = self.next[place].?) {
+                if (self.sharedParts(place, self.next[place].?) <= self.sharedParts(place, new)) break;
+            }
+            return place;
         }
-        return place;
-    }
+
+        /// How many parts the keys of two entries have in common at the start
+        fn sharedParts(self: Chain, a: usize, b: usize) usize {
+            const all = self.slots.values();
+            return if (a == all.len or b == all.len) 0 else tree.sharedParts(all[a].name(), all[b].name());
+        }
+    };
 
     // --- conflicts ---
 
@@ -790,7 +849,9 @@ const Merger = struct {
             // Both can have done the same
             const is_same_way = own * their > 0;
             const one = if (!is_same_way) own + their else if (own > 0) @max(own, their) else @min(own, their);
-            if (self.conflicts == 0 and (made_new < @min(one, own + their) or made_new > @max(one, own + their))) return false;
+            // Each side can have left it at another entry in the place of the old one
+            const extra = if (self.has_deleted_twice) count.base else 0;
+            if (self.conflicts == 0 and (made_new < @min(one, own + their) or made_new > @max(one, own + their + extra))) return false;
         }
         return true;
     }

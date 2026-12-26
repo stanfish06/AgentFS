@@ -214,7 +214,7 @@ class Author:
             new = self.scalar_item()
         else:
             new = self.item_with_id(3) if "id" in like else self.item_without_id()
-        if place and roll < 0.6 and not isinstance(like, dict):
+        if place and roll < 0.6:
             self.random.choice(place).value = new
         else:
             place.insert(self.random.randrange(len(place) + 1), self.entry(new))
@@ -327,6 +327,10 @@ class Model:
             *(side[0] if side else None for side in (parts.own, parts.their)),
         )
         if any(side and not is_like(base.value, side.value) for side in (own, their)):
+            if own and their and plain(own.value) == plain(their.value):
+                # The same new item
+                entry = self.merge_entry(None, own, their, path)
+                return [entry] if entry else []
             self.clashes.append(path)
             # Both versions can be in the file then
             self.is_unsure = True
@@ -445,19 +449,55 @@ def fits(parts: Unsure, made: list[Plain]) -> bool:
         [plain(entry.value) for entry in version]
         for version in (parts.base, parts.own, parts.their)
     )
+    if not all(in_order(made, side) for side in (own, their)) or not in_place(
+        made, base, own, their
+    ):
+        return False
     if any(isinstance(item, dict) for item in made):
         # Both can have changed a part of the same item
         return len(made) <= len(own) + len(their)
     kept = [item for item in base if item in own and item in their]
     new = [item for item in own + their if item not in base]
-    has_all = all(made.count(item) == 1 for item in kept + new) and all(
+    return all(made.count(item) == 1 for item in kept + new) and all(
         item in kept + new for item in made
     )
-    return has_all and all(in_order(made, side) for side in (own, their))
 
 
 def in_order(made: list[Plain], side: list[Plain]) -> bool:
     return [item for item in made if item in side] == [item for item in side if item in made]
+
+
+def in_place(made: list[Plain], base: list[Plain], own: list[Plain], their: list[Plain]) -> bool:
+    """Whether the new items of both sides follow each other like the places they were put in."""
+    if any(item in their and item not in base for item in own):
+        # The two sides can have put the same new item at different places
+        return True
+    for item, first, last in spots(base, own):
+        for other, other_first, other_last in spots(base, their):
+            if item not in made or other not in made:
+                continue
+            # At one place, those of the view come first
+            is_same = first == last == other_first == other_last
+            is_before = made.index(item) < made.index(other)
+            if (last < other_first or is_same) and not is_before:
+                return False
+            if other_last < first and is_before:
+                return False
+    return True
+
+
+def spots(base: list[Plain], side: list[Plain]) -> Iterator[tuple[Plain, float, float]]:
+    """The new items, each with the numbers of the first and the last old item that it replaces.
+    One that was put between two old ones has a number between theirs."""
+    kept = [(n, side.index(item)) for n, item in enumerate(base) if item in side]
+    ends = [(-1, -1), *kept, (len(base), len(side))]
+    for (old, at), (next_old, next_at) in itertools.pairwise(ends):
+        gone, new = range(old + 1, next_old), side[at + 1 : next_at]
+        for n, item in enumerate(new):
+            if len(gone) == len(new):
+                yield item, gone[n], gone[n]
+            else:
+                yield item, gone[0] if gone else old + 0.5, gone[-1] if gone else old + 0.5
 
 
 def arrange(value: Value, made: Plain) -> Value:

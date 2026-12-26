@@ -30,7 +30,7 @@ agentfs rules WORKSPACE '[
 | Other lists | Items that one side added, changed, moved or deleted. When both add items at one place, those of `own` come first | Both replaced the same items, moved items, or added the same item at different places |
 | Comment | It stays with the entry below it or on its line. In TOML, one with an empty line after it stays with the table above | Both changed the comments of one entry |
 
-A new entry comes after the one that it followed on its side. A new `[a.c]` comes after `[a.b]` and all other tables that start with `a`.
+A new entry comes after the one that it followed on its side, or in the place of the one that it replaced there. A new `[a.c]` comes after `[a.b]` and all other tables that start with `a`.
 
 A conflict has a message for each place, such as `dependencies.react: "19.1.0" in own, "19.2.0" in their`. The file then has all that fits together, with the values of `own` in these places. After a `rebase` this is the version `merged` in the folder of the conflict.
 
