@@ -534,7 +534,8 @@ pub const Store = struct {
         defer ws.close();
         const history: History = try .open(ws, try arena.dupeSentinel(u8, view, 0));
         defer history.close();
-        var numbers = try listNumbers(arena, &.{ history.checkpoints, history.log });
+        const recent = if (last) |most| try history.recentNumbers(arena, .{ .last = most }) else null;
+        var numbers = recent orelse try listNumbers(arena, &.{ history.checkpoints, history.log });
         if (last) |most| numbers = numbers[numbers.len -| most..];
         var found: std.ArrayList(Logged) = .empty;
         for (numbers) |number| {
@@ -759,7 +760,8 @@ pub const Store = struct {
     fn fillLog(self: *Store, arena: Allocator, ws: Workspace, view: [:0]const u8, which: enum { newest, all }) Error!void {
         const history: History = try .open(ws, view);
         defer history.close();
-        const numbers = try listNumbers(arena, &.{history.checkpoints});
+        const recent = if (which == .newest) try history.recentNumbers(arena, .missing) else null;
+        const numbers = recent orelse try listNumbers(arena, &.{history.checkpoints});
         var first = numbers.len;
         while (first > 0 and (which == .all or first == numbers.len or !try log.exists(history.log, numbers[first - 1]))) first -= 1;
         for (numbers[first..]) |number| {
@@ -1000,9 +1002,12 @@ pub const Store = struct {
         // Nothing else may come before the thaw: its sandboxes stand still until then
         for ([_]enum { thaw, clean }{ .thaw, .clean }) |phase| {
             for (entries) |entry| {
+                // Release checkpoint listings before opening the next workspace.
+                var scratch: std.heap.ArenaAllocator = .init(self.locks.gpa);
+                defer scratch.deinit();
                 (switch (phase) {
-                    .thaw => self.thawWorkspace(arena, entry.name),
-                    .clean => self.cleanWorkspace(arena, entry.name),
+                    .thaw => self.thawWorkspace(scratch.allocator(), entry.name),
+                    .clean => self.cleanWorkspace(scratch.allocator(), entry.name),
                 }) catch |err| std.log.err("workspace {s}: cannot {t}: {t}", .{ entry.name, phase, err });
             }
         }
@@ -1291,6 +1296,36 @@ pub const History = struct {
 
     pub fn id(self: History, number: u64) CheckpointId {
         return .{ .view = self.view, .number = number };
+    }
+
+    /// Probe a small tail directly instead of sorting a growing history on
+    /// every checkpoint. Return null to use the full listing for old stores,
+    /// gaps beyond the window, or recovery ahead of the recorded counter.
+    fn recentNumbers(self: History, arena: Allocator, query: union(enum) { last: u32, missing }) Error!?[]u64 {
+        var numbers: [32]u64 = undefined;
+        if (query == .last and query.last > numbers.len) return null;
+        const latest = lastNumber(self.checkpoints) catch return null;
+        if (latest == 0 or latest == std.math.maxInt(u64)) return null;
+        if (try log.exists(self.checkpoints, latest + 1) or try log.exists(self.log, latest + 1)) return null;
+        var count: usize = 0;
+        var number = latest;
+        while (number > 0) : (number -= 1) {
+            if (query == .last and count == query.last) break;
+            if (latest - number == numbers.len) return null;
+            const saved = try log.exists(self.checkpoints, number);
+            switch (query) {
+                // Forgotten checkpoints remain in the log.
+                .last => if (!saved and !try log.exists(self.log, number)) continue,
+                .missing => {
+                    if (!saved) continue;
+                    // Always visit the newest, even if a rebase wrote its entry.
+                    if (count > 0 and try log.exists(self.log, number)) break;
+                },
+            }
+            count += 1;
+            numbers[numbers.len - count] = number;
+        }
+        return try arena.dupe(u64, numbers[numbers.len - count ..]);
     }
 
     /// Number of the checkpoint to go back to when a request did not finish.

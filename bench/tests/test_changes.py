@@ -73,6 +73,40 @@ def test_log(daemon: Daemon) -> None:
     assert refused(lambda: daemon.call("checkpoint", view="child", by="x" * 300)) == "NoteTooLong"
 
 
+def test_recent_log_matches_the_full_history(daemon: Daemon) -> None:
+    daemon.call("create")
+    for number in range(6):
+        (daemon.view() / "value").write_text(str(number))
+        daemon.call("checkpoint", view="main")
+    history = daemon.saved("main@1").parent
+    log = daemon.store / "workspaces/w/log/main"
+    expected = daemon.call("log", view="main")
+    # A lost entry and one only partly written must be rebuilt from the files.
+    (log / "6").unlink()
+    (log / "5").write_bytes(b"{")
+    assert daemon.call("log", view="main", last=2) == expected[-2:]
+    daemon.call("forget", checkpoint="main@5")
+    expected[-2]["forgotten"] = True
+    assert daemon.call("log", view="main", last=2) == expected[-2:]
+    assert daemon.call("log", view="main", last=0) == []
+    # Old stores may have no counter. Recovery can also finish a checkpoint
+    # when the counter lags behind it.
+    counter = "trusted.agentfs.counter"
+    os.removexattr(history, counter)
+    assert daemon.call("log", view="main", last=2) == expected[-2:]
+    os.setxattr(history, counter, b"5")
+    assert daemon.call("log", view="main", last=2) == expected[-2:]
+    # Failed attempts consume numbers and leave gaps without checkpoints or logs.
+    os.setxattr(history, counter, b"150")
+    assert daemon.call("log", view="main", last=2) == expected[-2:]
+    (daemon.view() / "value").write_text("new")
+    daemon.call("checkpoint", view="main")
+    tail = daemon.call("log", view="main", last=2)
+    assert [item["checkpoint"] for item in tail] == ["main@6", "main@151"]
+    assert tail[-1]["from"] == "main@6"
+    assert daemon.call("log", view="main") == [*expected, tail[-1]]
+
+
 def test_log_outlives_checkpoints_and_views(daemon: Daemon) -> None:
     daemon.call("create")
     daemon.call("branch", **{"from": "main"}, view="child")
