@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from .daemon import AGENT, REAL_ROOT, Daemon, Disk, Refused, Sandbox, refused
+from .daemon import AGENT, REAL_ROOT, XFS, Daemon, Disk, Refused, Sandbox, refused
 from .repositories import commit, git
 from .work import IMMUTABLE, File, lines, look, set_flag, write
 
@@ -459,13 +459,18 @@ def test_checkpoints_that_get_their_numbers_later(daemon: Daemon) -> None:
     set_flag(child / "dist/out", IMMUTABLE)
     done = daemon.call("rebase", view="child")
     assert done["checkpoint"] == "child@2" and (child / "a").read_text() == "new"
-    assert refused(lambda: daemon.call("diff", view="child")) == "NotPermitted"
-    assert "have no numbers yet" in daemon.log.read_text()
+    if XFS:
+        # Exclusion during the walk never needs to unlink the immutable output.
+        assert daemon.leftovers() == []
+        assert daemon.call("diff", view="child")["start"] == "main@2"
+    else:
+        assert refused(lambda: daemon.call("diff", view="child")) == "NotPermitted"
+        assert "have no numbers yet" in daemon.log.read_text()
+        for unfinished in daemon.leftovers():
+            command = ["btrfs", "property", "set", "-t", "subvol", unfinished, "ro", "false"]
+            subprocess.run(command, check=True)
+            set_flag(unfinished / "dist/out", 0)
     set_flag(child / "dist/out", 0)
-    for unfinished in daemon.leftovers():
-        command = ["btrfs", "property", "set", "-t", "subvol", unfinished, "ro", "false"]
-        subprocess.run(command, check=True)
-        set_flag(unfinished / "dist/out", 0)
     daemon.call("checkpoint", view="child")
     assert daemon.leftovers() == []
     saved = [each["checkpoint"] for each in daemon.call("checkpoints", view="child")]

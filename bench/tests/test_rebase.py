@@ -9,7 +9,16 @@ from typing import Any
 
 import pytest
 
-from .daemon import AGENT, REAL_ROOT, SUBVOLUME_ROOT, Daemon, Sandbox, refused
+from .daemon import (
+    AGENT,
+    REAL_ROOT,
+    SUBVOLUME_ROOT,
+    XFS,
+    Daemon,
+    Sandbox,
+    check_build_folder,
+    refused,
+)
 from .lists import check, entry, read_changes, shorten, summary
 from .model import Family
 from .work import IMMUTABLE, NO_CHECKSUMS, look, look_at, set_flag, write
@@ -230,7 +239,7 @@ def test_moved_folders(daemon: Daemon) -> None:
     daemon.call("checkpoint", view="main")
     child = daemon.branch("child")
     for name in ("web/dist", "app/target", "old/target"):
-        assert (child / name).stat().st_ino == SUBVOLUME_ROOT
+        check_build_folder(child / name)
         write(child, {f"{name}/out": "built"})
     write(child, {"web/own": "child", "a/own": "child"})
     for name in ("page", "own"):
@@ -263,7 +272,7 @@ def test_moved_folders(daemon: Daemon) -> None:
     assert not (child / "site/dist").exists()
     write(child, {"web/page": "2"})
     daemon.call("checkpoint", view="child")
-    assert (child / "web/dist").stat().st_ino == SUBVOLUME_ROOT
+    check_build_folder(child / "web/dist")
 
 
 def test_ordinary_build_folder(daemon: Daemon) -> None:
@@ -274,7 +283,8 @@ def test_ordinary_build_folder(daemon: Daemon) -> None:
     child = daemon.branch("child")
     (child / "app/target").rmdir()
     write(child, {"app/target/out": "built"})
-    assert (child / "app/target").stat().st_ino != SUBVOLUME_ROOT
+    if not XFS:
+        assert (child / "app/target").stat().st_ino != SUBVOLUME_ROOT
     write(main, {"other": "2"})
     daemon.call("checkpoint", view="main")
     daemon.call("rebase", view="child")
@@ -415,6 +425,7 @@ def test_open_files(daemon: Daemon, sandbox: Callable[[str], Sandbox]) -> None:
     assert (child / "out").read_text() == "old" and (child / "file").read_text() == "new"
 
 
+@pytest.mark.skipif(XFS, reason="requires the Btrfs no-checksum inode flag")
 def test_file_without_checksums(daemon: Daemon) -> None:
     """btrfs cannot share the data of such a file with an ordinary one."""
     daemon.call("create")
@@ -450,7 +461,7 @@ def test_rebase_that_fails(daemon: Daemon) -> None:
     assert {path: file[1:] for path, file in after.items()} == {
         path: file[1:] for path, file in before.items()
     }
-    assert (child / "web/dist").stat().st_ino == SUBVOLUME_ROOT
+    check_build_folder(child / "web/dist")
     assert daemon.call("checkpoints", view="child") == []
     assert (
         next(view for view in daemon.call("views") if view["view"] == "child")["base"] == "main@1"

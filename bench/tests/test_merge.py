@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from .daemon import AGENT, REAL_ROOT, SUBVOLUME_ROOT, Daemon, Refused, Sandbox, refused
+from .daemon import AGENT, REAL_ROOT, XFS, Daemon, Refused, Sandbox, check_build_folder, refused
 from .lists import summary
 from .model import Family
 from .work import IMMUTABLE, look, set_flag, without_inodes, write
@@ -53,7 +53,7 @@ def test_merge(daemon: Daemon) -> None:
         "taken_in": {"added": 1, "changed": 1, "moved": 1, "deleted": 0},
     }
     for view, name in ((main, "main"), (child, "child")):
-        assert (view / "target").stat().st_ino == SUBVOLUME_ROOT
+        check_build_folder(view / "target")
         # Each keeps its own build output
         assert (view / "target/app").read_text() == f"of {name}"
         (view / "target/app").unlink()
@@ -226,6 +226,7 @@ def test_parents_of_parents(daemon: Daemon) -> None:
         assert refused(lambda f=fields: daemon.call("merge", **f)) == error
 
 
+@pytest.mark.skipif(XFS, reason="requires Btrfs subvolumes")
 def test_subvolume_in_the_parent(daemon: Daemon) -> None:
     """No checkpoint can hold it, so nothing is merged. The answer says where it is."""
     daemon.call("create")

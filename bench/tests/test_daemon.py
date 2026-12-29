@@ -1,4 +1,4 @@
-"""Behaviour of the daemon on real btrfs. Needs real root for cgroups and trusted
+"""Behaviour of the daemon on Btrfs and XFS. Needs real root for cgroups and trusted
 attributes, so it runs in the test VM."""
 
 import mmap
@@ -21,11 +21,12 @@ from .daemon import (
     AGENT,
     AGENTFS,
     REAL_ROOT,
-    SUBVOLUME_ROOT,
+    XFS,
     Daemon,
     Disk,
     Refused,
     Sandbox,
+    check_build_folder,
     refused,
 )
 
@@ -78,6 +79,7 @@ def test_create_branch_checkpoint_restore(daemon: Daemon) -> None:
     assert daemon.call("workspaces", None) == ["w"]
 
 
+@pytest.mark.skipif(XFS, reason="Btrfs enforces read-only snapshots even for host root")
 def test_checkpoints_cannot_be_changed(daemon: Daemon) -> None:
     daemon.call("create")
     (daemon.view() / "a").write_text("a")
@@ -128,9 +130,11 @@ def test_build_folders(daemon: Daemon) -> None:
     (main / "web").mkdir()
     os.chown(main / "web", AGENT, AGENT)
     saved = daemon.saved(daemon.call("checkpoint", view="main")["checkpoint"])
-    assert read_tree(saved) == {"target/": b"", "web/": b"", "web/dist/": b""}
+    # A nested Btrfs subvolume leaves a stub, XFS omits excluded directories.
+    expected = {"web/": b""} if XFS else {"target/": b"", "web/": b"", "web/dist/": b""}
+    assert read_tree(saved) == expected
     # web/ appeared later, and so did its build folder
-    assert (main / "web/dist").stat().st_ino == SUBVOLUME_ROOT
+    check_build_folder(main / "web/dist")
     assert (main / "web/dist").stat().st_uid == AGENT
 
     child = Path(daemon.call("branch", **{"from": "main"}, view="child")["path"])
@@ -153,8 +157,9 @@ def test_build_folder_recreated_by_a_tool(daemon: Daemon) -> None:
     assert read_tree(daemon.saved(base)) == {"keep": b"kept"}
     assert (daemon.view("child") / "target/deep/app").read_text() == "built"
     assert (main / "target/deep/app").read_text() == "built"
-    with pytest.raises(OSError, match="Read-only"):
-        (daemon.saved(base) / "x").write_text("")
+    if not XFS:
+        with pytest.raises(OSError, match="Read-only"):
+            (daemon.saved(base) / "x").write_text("")
 
 
 # --- hostile workspaces ---
@@ -177,6 +182,7 @@ def test_links_do_not_lead_out_of_a_view(daemon: Daemon, volume: Path) -> None:
     assert (daemon.saved(base) / "target").readlink() == outside / "dist"
 
 
+@pytest.mark.skipif(XFS, reason="requires Btrfs subvolumes")
 def test_subvolume_made_by_an_agent_is_not_lost_silently(daemon: Daemon) -> None:
     daemon.call("create", build=["target"])
     nested = daemon.view() / "deep/own"
@@ -195,6 +201,7 @@ def test_subvolume_made_by_an_agent_is_not_lost_silently(daemon: Daemon) -> None
     assert daemon.call("views") == []
 
 
+@pytest.mark.skipif(XFS, reason="requires Btrfs subvolumes")
 def test_subvolume_above_a_build_folder(daemon: Daemon) -> None:
     """The build folder inside must not stand in for the subvolume around it."""
     daemon.call("create", build=["web/dist"], uid=AGENT, gid=AGENT)
@@ -207,6 +214,7 @@ def test_subvolume_above_a_build_folder(daemon: Daemon) -> None:
     assert (daemon.view() / "web/source").read_text() == "precious"
 
 
+@pytest.mark.skipif(XFS, reason="only Btrfs subvolumes need special handling after a rename")
 def test_renamed_build_folder(daemon: Daemon) -> None:
     daemon.call("create", build=["target"])
     main = daemon.view()
@@ -221,6 +229,7 @@ def test_renamed_build_folder(daemon: Daemon) -> None:
     assert daemon.call("views") == []
 
 
+@pytest.mark.skipif(XFS, reason="requires the Btrfs subvolume read-only property")
 def test_view_made_read_only_by_its_owner(
     daemon: Daemon, sandbox: Callable[[str], Sandbox]
 ) -> None:
@@ -270,6 +279,8 @@ def create(name):
 def test_build_folder_that_is_hard_to_delete(
     daemon: Daemon, sandbox: Callable[[str], Sandbox], content: str, ordinary: bool
 ) -> None:
+    if XFS and (not ordinary or "subvolume" in content):
+        pytest.skip("requires Btrfs subvolumes")
     daemon.call("create", build=["target"], uid=AGENT, gid=AGENT)
     target = daemon.view() / "target"
     if ordinary:
@@ -424,7 +435,7 @@ def test_command_line(daemon: Daemon) -> None:
         return subprocess.run(command, capture_output=True, text=True, check=False)
 
     assert run("create", "w", "--build", "target", "--build", "web/dist").returncode == 0
-    assert (daemon.view() / "target").stat().st_ino == SUBVOLUME_ROOT
+    check_build_folder(daemon.view() / "target")
     done = run("checkpoint", "w", "main", "a note")
     assert done.returncode == 0 and "main@1" in done.stdout
     assert run("branch", "w", "main", "child").returncode == 0
@@ -730,14 +741,23 @@ def test_crash_before_a_checkpoint_has_its_number(daemon: Daemon) -> None:
     shutil.rmtree(main / "target")
     (main / "target/deep").mkdir(parents=True)
     (main / "target/deep/app").write_text("built")
+    # XFS excludes build directories before the complete tree gets its temporary name.
+    if XFS:
+        daemon.call("checkpoint", view="main")
     daemon.stop(signal.SIGKILL)
     unfinished = saved.with_name(".new-2")
-    subprocess.run(["btrfs", "-q", "subvolume", "snapshot", "-r", main, unfinished], check=True)
+    if XFS:
+        daemon.saved("main@2").rename(unfinished)
+        (daemon.store / "workspaces/w/log/main/2").unlink(missing_ok=True)
+    else:
+        subprocess.run(["btrfs", "-q", "subvolume", "snapshot", "-r", main, unfinished], check=True)
     daemon.start()
     assert daemon.leftovers() == []
-    assert read_tree(daemon.saved("main@2")) == {"file": b"new", "dist/": b""}
-    with pytest.raises(OSError, match="Read-only"):
-        (daemon.saved("main@2") / "x").write_text("")
+    expected = {"file": b"new"} if XFS else {"file": b"new", "dist/": b""}
+    assert read_tree(daemon.saved("main@2")) == expected
+    if not XFS:
+        with pytest.raises(OSError, match="Read-only"):
+            (daemon.saved("main@2") / "x").write_text("")
     changed = {"added": 0, "changed": 1, "moved": 0, "deleted": 0}
     assert daemon.call("log", view="main", last=1)[0]["files"] == changed
 

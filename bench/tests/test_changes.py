@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from .daemon import AGENT, REAL_ROOT, Daemon, Refused, refused
+from .daemon import AGENT, REAL_ROOT, XFS, Daemon, Refused, check_build_folder, refused
 from .lists import States, check, entry, read_changes, shorten, summary
 from .work import Worker, look
 
@@ -149,7 +149,7 @@ def test_build_folders_are_not_listed(daemon: Daemon) -> None:
     (main / "web").mkdir()
     (main / "web/page").write_text("x")
     daemon.call("checkpoint", view="main")
-    assert (main / "web/node_modules").stat().st_ino == 256
+    check_build_folder(main / "web/node_modules")
     (main / "web/node_modules/pkg").write_text("x")
     # A tool puts an ordinary folder in the place of the subvolume
     shutil.rmtree(main / "target", ignore_errors=True)
@@ -166,6 +166,7 @@ def test_build_folders_are_not_listed(daemon: Daemon) -> None:
     assert summary(daemon, "child@1") == {"web": "deleted", "web/page": "deleted", "page": "added"}
 
 
+@pytest.mark.skipif(XFS, reason="pre-log stores only existed on Btrfs")
 def test_view_from_before_there_was_a_log(daemon: Daemon) -> None:
     """Bring a workspace into the state that an older daemon left."""
     daemon.call("create")

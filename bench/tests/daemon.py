@@ -17,6 +17,14 @@ import pytest
 REAL_ROOT = os.getuid() == 0 and (
     Path("/proc/self/uid_map").read_text().split() == ["0", "0", "4294967295"]
 )
+XFS = (
+    REAL_ROOT
+    and "AGENTFS_VOLUME" in os.environ
+    and subprocess.check_output(
+        ["stat", "-f", "-c", "%T", os.environ["AGENTFS_VOLUME"]], text=True
+    ).strip()
+    == "xfs"
+)
 AGENTFS = Path(__file__).parents[2] / "zig-out/bin/agentfs"
 CGROUPS = Path("/sys/fs/cgroup")
 # Agents run as an ordinary user
@@ -24,6 +32,12 @@ AGENT = 1000
 # Inode number of the top folder of a subvolume
 SUBVOLUME_ROOT = 256
 FICLONE = 0x40049409
+
+
+def check_build_folder(folder: Path) -> None:
+    assert folder.is_dir() and not folder.is_symlink()
+    if not XFS:
+        assert folder.stat().st_ino == SUBVOLUME_ROOT
 
 
 class Refused(Exception):
@@ -58,6 +72,8 @@ def wait_for(path: Path) -> None:
 
 def delete_subvolumes(folder: Path) -> None:
     """Delete every subvolume below a folder, innermost first."""
+    if XFS:
+        return
     for here, _, _ in os.walk(folder, topdown=False):
         if Path(here).stat().st_ino == SUBVOLUME_ROOT:
             subprocess.run(["btrfs", "-q", "subvolume", "delete", here], check=True)
@@ -176,21 +192,23 @@ class Sandbox:
 
 
 class Disk:
-    """A btrfs image of its own. A copy made while it is mounted is what a power loss
-    would leave: what btrfs has not written yet is missing."""
+    """A disposable image of the tested filesystem. Copy its blocks while mounted to
+    recover only the data already written at the instant of a simulated power loss."""
 
     def __init__(self, folder: Path) -> None:
         self.image, self.mounted = folder / "disk", folder / "mounted"
         self.mounted.mkdir()
         with self.image.open("wb") as file:
             file.truncate(512 << 20)
-        subprocess.run(["mkfs.btrfs", "-q", self.image], check=True)
+        format_command = ["mkfs.xfs", "-q", "-m", "reflink=1"] if XFS else ["mkfs.btrfs", "-q"]
+        subprocess.run([*format_command, self.image], check=True)
         self.mount()
         self.daemon = Daemon(self.mounted)
 
     def mount(self) -> None:
-        # No commit of its own accord during the test
-        command = ["mount", "-t", "btrfs", "-o", "loop,commit=3000", self.image, self.mounted]
+        # Keep Btrfs from committing periodically during the test.
+        kind, options = ("xfs", "loop") if XFS else ("btrfs", "loop,commit=3000")
+        command = ["mount", "-t", kind, "-o", options, self.image, self.mounted]
         subprocess.run(command, check=True)
 
     def unmount(self) -> None:
