@@ -1,6 +1,8 @@
 # fileapi
 
-Expose one live workspace view to an application without a guest. Read `docs/architecture.md` (Contracts, Security and permissions) and records D3 and D6 in `docs/design.md`.
+Expose one live workspace view to an application without a guest. Read `docs/architecture.md` (Contracts, Security and permissions) and records D3, D6 and D22 in `docs/design.md`.
+
+Read `docs/fileapi-usage.md` (Local service, Requests, Remote clients).
 
 ## Layout
 

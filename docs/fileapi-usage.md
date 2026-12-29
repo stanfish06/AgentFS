@@ -1,0 +1,73 @@
+# File API
+
+An application can keep a connection to one workspace directory and work with files without starting a VM (D22). The host chooses the directory when it starts `agentfs-files`. The application never gets the management socket.
+
+## Local service
+
+Run `make build` inside `nix develop`. This example creates an ordinary test directory owned by the current user. For a managed workspace, have the host expose just its live view at that path before starting the service. A directory created for this example has no AgentFS history of its own.
+
+```bash
+view="$HOME/.local/share/agentfs/views/demo"
+mkdir -p "$view" "$HOME/.local/bin" "$HOME/.config/systemd/user"
+install -m 755 zig-out/bin/agentfs-files "$HOME/.local/bin/"
+install -m 644 fileapi/agentfs-files@.service "$HOME/.config/systemd/user/"
+systemctl --user daemon-reload
+systemctl --user enable --now agentfs-files@demo.service
+```
+
+The unit starts with the user manager and restarts after a failed process. Its only listener is a mode 0600 socket in a mode 0700 runtime directory. Its lifetime follows the user manager. Stop it with `systemctl --user disable --now agentfs-files@demo.service`.
+
+```bash
+export AGENTFS_FILES_SOCKET="$XDG_RUNTIME_DIR/agentfs-files-demo/files.sock"
+files="$HOME/.local/bin/agentfs-files"
+printf 'one' | "$files" create notes
+rev=$("$files" stat notes | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')
+printf 'two' | "$files" edit notes --revision "$rev" --offset 0 --delete 3
+"$files" read notes
+curl --unix-socket "$AGENTFS_FILES_SOCKET" 'http://localhost/v1/list?path=.'
+```
+
+The `localhost` in the URL fills the HTTP host field. All bytes travel over the Unix socket. A local agent can reuse one HTTP/1.1 connection across calls. Reconnect after a restart and inspect the current revision before retrying a write.
+
+To run in the foreground, use `zig-out/bin/agentfs-files serve --root "$view" --socket "$socket"`. Both paths must be absolute. Create the parent of `$socket` outside the view with mode 0700. Run as the unprivileged view owner. A second service cannot lock the same directory.
+
+## Requests
+
+Use a relative `path` query parameter, URL-encoded. The path `.` selects the root for `list` and `stat`. The API rejects parent traversal, symlink traversal and crossing into a different mount. Use regular files and directories.
+
+| Method | Path | Request and result |
+| --- | --- | --- |
+| GET | `/v1/list` | `offset` and `limit` select a page of directory entries. Default 100, maximum 1,000. Continue from `next` while present. |
+| GET | `/v1/stat` | Get the kind, size, mode, modification time and opaque revision. |
+| GET | `/v1/read` | Get up to 4 MiB of bytes from `offset`, optionally bounded by `limit`. `X-File-Size` gives the full size. |
+| POST | `/v1/create`, `/v1/mkdir` | Create a new entry, optionally with an octal `mode`. Send file bytes for create. Existing name returns 409, or 412 with `If-None-Match: *`. |
+| POST | `/v1/replace` | Replace the file with the body. |
+| POST | `/v1/edit` | At byte `offset` remove `delete` bytes and insert the body. |
+| POST | `/v1/rename` | Move to `to`. The destination must be absent. |
+| POST | `/v1/remove` | Delete a file or an empty directory. |
+
+Send the quoted `ETag` from a read or stat as `If-Match` on replace, edit, rename and remove. Missing preconditions return 428. A stale revision returns 412. Reread before retrying. Use the same header across list or read pages. The CLI accepts the unquoted `revision` field and pages reads automatically unless given `--limit`.
+
+Writes accept at most 4 MiB. The resulting file after a splice must also fit. The server serializes its writers, syncs a temporary file and renames it over the old one. It preserves permission bits. The new inode has no other hard links or inherited copy of the old file’s extended attributes. A direct editor can still race the final revision check. Coordinate those writers through the application. An `applied_verify_state` response means the operation was published before confirmation failed.
+
+## Remote clients
+
+Only add TCP when an application needs remote access. Run a separate instance configuration with the same required local socket and all four network options. Use a dedicated client CA for this view. Every accepted client certificate gets the same file access. Keep keys and the socket outside the view.
+
+```bash
+zig-out/bin/agentfs-files serve --root "$view" --socket "$socket" \
+  --listen "$address:8443" --cert "$server_cert" --key "$server_key" --client-ca "$client_ca"
+```
+
+The server requires mutual TLS 1.3. The client checks the server hostname. In another shell, set the corresponding certificate paths and use the hostname in the server certificate.
+
+```bash
+zig-out/bin/agentfs-files --url "https://$hostname:8443" \
+  --ca "$server_ca" --cert "$client_cert" --key "$client_key" list .
+```
+
+The listeners each admit 64 connections and share 16 active request slots. The API returns 503 when the slots are busy. Apply bounded retries to reads. A write with an uncertain outcome needs a fresh read.
+
+## Verification
+
+`make checks-api` exercises Unix keep-alive, competing writes, TLS client authentication and the race detector. `make checks-api-vm` kills and restarts the installed user service in a throwaway guest. `make bench-api` measures stat, read, create and edit over persistent local connections at 1, 8 and 16 clients. Set `SAMPLES` and `BYTES` to change requests per client and file size. The JSON report in `bench/results/` retains each latency.

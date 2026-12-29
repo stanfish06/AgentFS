@@ -27,6 +27,7 @@ A record that begins with "Decided" was chosen by the project owner. One that be
 | D19 | A branch can hold only the files it needs | Every file shown, content fetched when opened |
 | D20 | A branch can take files from another branch | Copying files by hand |
 | D21 | One host owns a live workspace | Mount one writable tree from every host |
+| D22 | Use one file API over a Unix socket or mutual TLS | Starting a sandbox for each file operation |
 
 ## D1. The store is btrfs
 
@@ -487,3 +488,28 @@ Alternatives:
 - Use synchronously replicated block storage under the owner when an acknowledged checkpoint must survive immediate loss of that host. Measure the extra commit latency and still fence the old owner.
 
 Consequences: With asynchronous replication, losing a host can lose changes since the last published manifest. Uploading file contents without a manifest does not make a checkpoint recoverable. Recovery time includes downloading and reconstructing the tree. Each host still uses the local store layout in D16.
+
+## D22. Use one file API over a Unix socket or mutual TLS
+
+Decided.
+
+Context: Agents inspect and edit project files between builds. Starting a guest for a directory listing makes these requests depend on VM capacity.
+
+Decision: One long-running process serves one view as its unprivileged owner. Local applications speak HTTP/1.1 over a private Unix socket. A remote application can opt into the same routes over mutually authenticated HTTPS. The privileged workspace daemon keeps a separate Unix socket. D3 remains the application’s responsibility.
+
+Alternatives:
+
+- Starting a sandbox for each file operation adds image setup, boot and teardown. Keep execution in the sandbox.
+- Giving a file client the control socket would let it modify other workspaces.
+
+Consequences: Reuse connections for small requests. Use revision preconditions on destructive operations. Direct editors in a mounted view do not share the API writer lock. Before a checkpoint, pause or stop the service and all other writers (D10). See [File API](fileapi-usage.md).
+
+```text
+decision D22
+  at fileapi/server.go "func serve("
+  at fileapi/http.go "var operations"
+  at fileapi/files.go "func (v *view) mutate"
+  at fileapi/paths_linux.go "func openBelow"
+  at fileapi/agentfs-files@.service "RestrictAddressFamilies=AF_UNIX"
+  at fileapi/server_test.go "func TestUnix("
+```
