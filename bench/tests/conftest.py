@@ -1,6 +1,7 @@
-"""Fixtures: a small workspace on the btrfs volume and the candidates that keep it."""
+"""Fixtures for each test's workspace, storage candidates and daemon."""
 
 import os
+import secrets
 import shutil
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -20,7 +21,8 @@ BUILD_DIRS = ("node_modules", "target")
 
 @pytest.fixture
 def volume() -> Iterator[Path]:
-    root = Path(os.environ["AGENTFS_VOLUME"]) / f"checks-{os.getpid()}"
+    # If cleanup fails, report that failure without blocking every later test.
+    root = Path(os.environ["AGENTFS_VOLUME"]) / f"checks-{secrets.token_hex(6)}"
     root.mkdir()
     yield root
     shutil.rmtree(root)
