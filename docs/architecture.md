@@ -2,7 +2,7 @@
 
 How the parts of AgentFS fit together. The reasons behind each choice are records in `docs/design.md`; this file says what exists and how it connects.
 
-Built so far: the daemon with workspaces, branches, checkpoints, restore, the change log, comparison, rebase and merge, and the benchmark. Rights, events, quotas and idle files are plans, and the text says so where it matters.
+One Linux host serves live views, branches, checkpoints, comparisons and merges. The application can edit files through a long-running service or mount a view in a sandbox. Workspace rights, events, quotas, coordinated live VM checkpoints and multi-host replication are planned.
 
 ## Scope
 
@@ -15,7 +15,7 @@ Not covered: process memory (D2), network effects, and isolation of the sandbox 
 | Workspace | A named line of work with its own rights, a main view and any number of branches |
 | View | The folder one or more sandboxes work in |
 | Branch | A view that starts from the state of another view |
-| Checkpoint | A read-only copy of a view at one moment |
+| Checkpoint | A saved version of the project and Git state, excluding configured build output |
 | Build folder | Output that a build can recreate, such as `node_modules` or `target` |
 
 ## Deployment
@@ -81,16 +81,20 @@ The application mounts the folder of a view into the sandbox itself. A restore n
 
 ## Storage
 
-Everything is on one btrfs volume (D1). The folders of the store are the only record of what exists (D16). A view is a writable snapshot (D8), and each of its build folders is a nested subvolume (D9).
+A store occupies one filesystem. The daemon checks the type at startup (D1). Directory names and attributes record the state (D16). The branch operation captures the parent and opens a writable tree. Restore opens a new view from a checkpoint (D8).
+
+| Operation | Btrfs | XFS with reflinks |
+| --- | --- | --- |
+| Capture | Read-only subvolume snapshot | Walk into a private tree, clone file extents, sync and rename |
+| Build paths (D9) | Nested subvolumes copied separately on branch | Ordinary directories included on branch and skipped on checkpoint |
+| Compare (D17) | Send stream without data within one history | Scan identities, bytes and attributes |
+| Protection | Kernel read-only snapshot | Root-only store, no checkpoint exports |
 
 ```mermaid
-flowchart TB
-    base["workspace start, read-only"] -->|"snapshot"| lead["view of the lead, writable"]
-    lead -->|"snapshot"| ck["checkpoint, read-only"]
-    lead -->|"snapshot"| child["view of a child, writable"]
-    lead --- tl["target/, own subvolume"]
-    child --- tc["target/, own subvolume"]
-    tl -->|"snapshot"| tc
+flowchart LR
+    lead["main + build"] -->|branch| child["branch + build"]
+    lead -->|checkpoint| ck["project + .git"]
+    ck -->|restore| old["new view with empty build paths"]
 ```
 
 - Checkpoints: kept until `forget`. Planned: every step for the last hours, fewer with age.
@@ -98,11 +102,11 @@ flowchart TB
 - Conflicts: a folder in `conflicts/VIEW` for each file that a rebase could not decide, with the versions `base`, `own` and `their` as clones. A version `merged` is there when a program merged a part. `resolve` deletes the folder.
 - Copies for merge programs: in `steps/VIEW` while a rebase runs them.
 - Build folders: kept while a branch is in use. Planned: dropped when it goes idle.
-- All other files: stay recoverable (D5). Idle ones are packed (D14).
-- Compression: Zstandard level 1 as files are written. Planned: a higher level for idle files.
-- Planned quota: one simple quota per view. btrfs has them since kernel 6.7.
+- All other files: stay recoverable (D5). Packing idle files is planned (D14).
+- The Btrfs test volume uses Zstandard level 1. The XFS test volume uses no compression.
+- Per-view quotas are planned.
 
-Compile caches (sccache, ccache) and package stores (pnpm, uv, cargo) are one folder per workspace, mounted writable into its sandboxes, so agents use each other's results live. Views link to the package store instead of holding packages, which also keeps one copy in memory (D15). Every view is mounted at the same path in its sandbox, because build tools store absolute paths. An agent can put a wrong result into a shared cache, so a cache never crosses workspaces.
+Planned shared compile caches (sccache, ccache) and package stores (pnpm, uv, cargo) are one folder per workspace, mounted writable into its sandboxes, so agents use each other's results live. Views link to the package store instead of holding packages, which also keeps one copy in memory (D15). Every view is mounted at the same path in its sandbox, because build tools store absolute paths. An agent can put a wrong result into a shared cache, so a cache never crosses workspaces.
 
 ## Flows
 
@@ -110,22 +114,24 @@ Compile caches (sccache, ccache) and package stores (pnpm, uv, cargo) are one fo
 
 ```mermaid
 sequenceDiagram
+    application->>application: stop external writers and drain calls
     application->>daemon: checkpoint view
-    daemon->>sandboxes: freeze
-    daemon->>btrfs: read-only snapshot
+    daemon->>sandboxes: freeze attached cgroups
+    daemon->>store: snapshot or clone project and Git
     daemon->>sandboxes: thaw
+    daemon->>store: finish and sync checkpoint
     daemon->>application: checkpoint name
     daemon->>log: files changed since the checkpoint before
 ```
 
-The pause is explained in D10. When a tool has replaced a build folder with an ordinary one, the daemon deletes that from the checkpoint after the thaw (D9). Planned: a step that changed nothing makes no checkpoint.
+The pause is explained in D10. On Btrfs, when a tool has replaced a build subvolume with an ordinary one, the daemon deletes that from the checkpoint after the thaw (D9). Planned: a step that changed nothing makes no checkpoint.
 
 ### Rebase
 
 ```mermaid
 sequenceDiagram
     application->>daemon: rebase child
-    daemon->>btrfs: list the changes of both since the base
+    daemon->>store: list the changes of both since the base
     daemon->>child: freeze, checkpoint
     opt both changed the content of a file, or a git repository
         daemon->>child: thaw
@@ -176,9 +182,9 @@ Only root and the user given with `--owner` can connect to the socket, and they 
 
 Planned: rights are per workspace (D3). The daemon checks them when it opens a view: without read there is no view, and with read only the view is a read-only mount. It records the person, agent and step of every commit and merge.
 
-The daemon runs as root, because it freezes sandboxes, deletes nested subvolumes and later calls `btrfs send`. It treats every path inside a view as hostile: `openBeneath` in `src/sys.zig` opens it without following links. Only root can enter the folders of the store; a sandbox sees the one view mounted into it.
+The daemon runs as root to freeze cgroups, manage trusted attributes and call `btrfs send`. It treats every path inside a view as hostile: `openBeneath` in `src/sys.zig` opens it without following links. Only root can enter the folders of the store; a sandbox sees the one view mounted into it.
 
-An agent that creates a subvolume inside a view would lose its files from every checkpoint, because btrfs leaves nested subvolumes out. The daemon refuses the checkpoint with `NestedSubvolume` instead and names up to 10 of the folders. The same happens after a build folder is renamed. Delete the folder or move its files into an ordinary one; `discard` with `force` gives them up.
+On Btrfs an agent that creates a subvolume inside a view would lose its files from every checkpoint, because btrfs leaves nested subvolumes out. The daemon refuses the checkpoint with `NestedSubvolume` instead and names up to 10 of the folders. The same happens after a build folder is renamed. Delete the folder or move its files into an ordinary one; `discard` with `force` gives them up.
 
 A merge program reads what agents wrote. It runs as the user `nobody`, without network, and sees no other process. It can write to its copies and to `/tmp`, which is empty at the start. All else is read-only. It gets 10 seconds unless its rule says otherwise, and all programs of one round get 120.
 
@@ -200,7 +206,7 @@ Planned events: merge finished, merge conflict, checkpoint, quota near and reach
 - A rebase or merge that fails brings back the files from the checkpoint taken before it, and only then do the sandboxes go on. After a crash the next start does this. What needs space is written before the first file of the view changes, so a full disk leaves the view as it was.
 - A merge writes the parent first. When only the child fails after that, the parent keeps the changes and the child stays as it was. The answer then has `"taken_in":null`, and a rebase brings the rest.
 - When the files cannot be brought back, the sandboxes stay paused and requests for this view answer `HalfWritten`. Each of them tries again first. `discard` with `force` gives up the half written files and keeps the checkpoint.
-- `forget` works on a full disk, and so makes room.
+- On XFS the daemon reserves 1 MiB in the store lock file to retire a checkpoint with `forget` even when the disk fills.
 - A rebase or merge that would write into a repository where git is at work waits for up to 2 seconds. `GitBusy`, `GitUnfinished` and `GitFailed` leave both views as they were, and `docs/repositories.md` has the way out of each.
 - A merge program that fails, takes too long or leaves no file makes the file a conflict, with the reason in its `message`. `git` has to be in the `PATH` of the daemon, or all text ends there and repositories answer `GitFailed`.
 - When a sandbox does not freeze within 2 seconds, the checkpoint fails and every sandbox goes on. A process that waits for a dead disk does this.
@@ -208,11 +214,11 @@ Planned events: merge finished, merge conflict, checkpoint, quota near and reach
 - The next start deletes unfinished views and gives a checkpoint its number when a crash came before that. A workspace with a fault is logged and the others are served.
 - A list of changes that a crash cut off is made again when it is needed. `forget` puts the lists made from a checkpoint on disk before it deletes that checkpoint.
 - An answered request survives a crash of the daemon and a power loss, except the sandbox lists of `attach` and `detach`: the sandboxes are gone after a power loss too.
-- btrfs shares one volume between all agents, so a full volume stops all of them. Quotas limit each view.
+- Agents on one store share free space. A full volume can stop writes for all of them.
 
 ## Performance
 
-The main measure is file speed while many agents read and write. `make bench` compares the candidates; `docs/testing.md` (Benchmark) says how.
+Measure project work, branch time and checkpoint latency separately. `make compare-vm` compares both filesystems. See [Testing](testing.md#benchmark).
 
 | Measure | Proposed limit |
 | --- | --- |
@@ -220,7 +226,7 @@ The main measure is file speed while many agents read and write. `make bench` co
 | Branch of a workspace with 100,000 files | Under 1 s |
 | Checkpoint | Under 100 ms |
 
-With 8 agents in a VM, builds on snapshots took as long as on a plain copy, the median checkpoint took 2 ms after a build and 16 ms while other agents rewrote tables, and after 1,000 checkpoints of one view a checkpoint took 2.4 ms instead of 1.9 ms. Through the daemon, 8 agents that each rewrote five files per step in a workspace of 17,000 files waited 8 ms per checkpoint, and 18 ms at the 95th percentile. A branch took 23 ms, because its name has to reach the disk before the answer. In the same workspace, a rebase took 29 ms when the parent had changed 1 file, 158 ms for 100 and 980 ms for 1,000. The sandbox stood still for 27, 150 and 606 ms of that. When git had to merge 1, 100 and 1,000 of the files, it took 44, 393 and 2,940 ms and the sandbox stood still for 30, 169 and 954 ms. A merge of 1, 100 and 1,000 changed files took 48, 219 and 1,106 ms, and the parent stood still for 23, 127 and 453 ms. Two weak spots showed up: memory for files that every agent reads (D8, D15), and writes by several agents into one view (D6).
+In the earlier Btrfs run (`bench/bench.toml`, Linux 6.18 VM, 8 CPUs and 8 agents), builds on snapshots took as long as on a plain copy, the median checkpoint took 2 ms after a build and 16 ms while other agents rewrote tables, and after 1,000 checkpoints of one view a checkpoint took 2.4 ms instead of 1.9 ms. Through the daemon, 8 agents that each rewrote five files per step in a workspace of 17,000 files waited 8 ms per checkpoint, and 18 ms at the 95th percentile. A branch took 23 ms, because its name has to reach the disk before the answer. In the same workspace, a rebase took 29 ms when the parent had changed 1 file, 158 ms for 100 and 980 ms for 1,000. The sandbox stood still for 27, 150 and 606 ms of that. When git had to merge 1, 100 and 1,000 of the files, it took 44, 393 and 2,940 ms and the sandbox stood still for 30, 169 and 954 ms. A merge of 1, 100 and 1,000 changed files took 48, 219 and 1,106 ms, and the parent stood still for 23, 127 and 453 ms. Two weak spots showed up: memory for files that every agent reads (D8, D15), and writes by several agents into one view (D6).
 
 Known risk: agents that force writes to disk queue on the volume's commit. arXiv 2612.33321 measured 1.6 s for the slowest 1% with 64 sandboxes on btrfs. With 8 agents we measured 11 ms.
 

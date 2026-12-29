@@ -1,6 +1,6 @@
 # AgentFS
 
-File system layer that gives each AI agent a branch of a shared workspace, on btrfs. Read `docs/architecture.md` for system architecture, `docs/design.md` for design decisions, `docs/testing.md` for the testing standard and `docs/AGENTS.md` for the documentation standard.
+File system layer that gives each AI agent a branch of a shared workspace on Btrfs or reflink-enabled XFS. Read `docs/architecture.md` for system architecture, `docs/design.md` for design decisions, `docs/testing.md` for the testing standard and `docs/AGENTS.md` for the documentation standard.
 
 ## Modules
 

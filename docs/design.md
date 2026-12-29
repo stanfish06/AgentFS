@@ -6,15 +6,15 @@ A record that begins with "Decided" was chosen by the project owner. One that be
 
 | ID | Decision | Instead of |
 | --- | --- | --- |
-| D1 | The store is btrfs | XFS |
+| D1 | One local store uses Btrfs or reflink-enabled XFS | Requiring Btrfs on every host |
 | D2 | The prototype covers files only | Process snapshots with CRIU or a microVM |
 | D3 | Rights are per workspace | Rights per path |
 | D4 | A failed merge goes to an agent or a person | Last writer wins |
 | D5 | Only build output may be dropped | Dropping what `.gitignore` lists |
 | D6 | Agents can share one view | One branch per agent, always |
 | D7 | The daemon and the kernel layer are written in Zig | C |
-| D8 | A view is a writable btrfs snapshot | overlayfs over subvolumes |
-| D9 | Build folders are subvolumes of their own | Deleting build folders from the checkpoint |
+| D8 | A view is a native writable tree | overlayfs over subvolumes |
+| D9 | Build paths travel with a branch and stay out of history | Deleting build folders from the checkpoint |
 | D10 | A checkpoint pauses the sandbox | Snapshot between two tool calls without a pause |
 | D11 | A merge happens in a branch first | Switching the parent to the merged snapshot |
 | D12 | Git merges a .git folder | Treating it as ordinary files |
@@ -29,19 +29,28 @@ A record that begins with "Decided" was chosen by the project owner. One that be
 | D21 | One host owns a live workspace | Mount one writable tree from every host |
 | D22 | Use one file API over a Unix socket or mutual TLS | Starting a sandbox for each file operation |
 
-## D1. The store is btrfs
+## D1. One local store uses Btrfs or reflink-enabled XFS
 
-Decided.
+Decided. Replaces the Btrfs-only store.
 
-Context: Branches and checkpoints need copies that cost nothing until something changes, and compression.
+Context: Eight to sixteen agents edit, build and test. The host needs a live directory for each view and a recoverable project tree with its Git state. A disposable guest disk has a different lifetime (D2).
 
-Decision: One btrfs volume holds every workspace, branch and checkpoint.
+Decision: Detect the filesystem of `--store` at startup. Use [subvolume snapshots](https://btrfs.readthedocs.io/en/latest/btrfs-subvolume.html) on Btrfs and [per-file reflinks](https://man7.org/linux/man-pages/man2/ioctl_ficlone.2.html) on XFS. Reject XFS without reflink support. Keep the same requests, history and merge rules on both. Use a separate store and daemon per volume.
 
 Alternatives:
 
-- XFS: shares blocks between files but has no snapshots and no compression.
+- OverlayFS above XFS adds a writable layer. A checkpoint still needs a stable version of that layer and its lower tree.
+- [Thin snapshots below XFS](https://docs.kernel.org/admin-guide/device-mapper/thin-provisioning.html) capture a whole logical device. A checkpoint per view needs separate volumes and pool management. Both arrangements have benchmark candidates.
 
-Consequences: A machine with another file system needs a btrfs partition or an image file. `scripts/volume.sh` makes an image file for development.
+Consequences: Btrfs snapshots share metadata and data initially. XFS shares file extents and creates each directory entry and inode. A large tree can keep writers paused while XFS walks it. Keep build paths explicit (D9). An administrator must protect XFS checkpoint directories from edits. The daemon exports only live views.
+
+```text
+decision D1
+  at src/sys.zig "pub fn filesystem"
+  at src/store.zig "try xfs.requireReflink(fd)"
+  at src/xfs.zig "pub fn snapshotAt"
+  at bench/src/agentfs_bench/compare.py "def trials"
+```
 
 ## D2. The prototype covers files only
 
@@ -128,15 +137,15 @@ Alternatives:
 
 Consequences: Zig is before 1.0, so an upgrade can need code changes. Its standard library can also be wrong: `mount_setattr` in 0.17.1 takes three arguments where the kernel takes five. Wrappers are tested against the kernel before use.
 
-## D8. A view is a writable btrfs snapshot
+## D8. A view is a native writable tree
 
-Decided. Replaces overlayfs mounts over btrfs subvolumes in the first draft.
+Decided. Extends the Btrfs snapshot design to XFS (D1). The first draft used OverlayFS over Btrfs.
 
 Context: Each agent needs its own version of a workspace without a full copy. The first draft stacked a writable overlayfs layer per agent on a shared read-only subvolume, so that agents share the page cache of files they all read and the layer lists what changed. We ran both mechanisms through the same checks and benchmark.
 
-Decision: A view is a writable snapshot of the workspace, and a branch is a snapshot of a view. `btrfs send --no-data` between two states of the same view lists the changes, renames included. Two branches have to be compared through their common start (D17).
+Decision: Use a writable Btrfs snapshot or an XFS tree of reflinked files. Branches include current build output. Restores come from a retained checkpoint. Compare branches through their common start (D17).
 
-We chose correct behaviour over lower memory use. Ordinary programs go wrong on the overlay, and no option we tried fixes that. The memory a snapshot costs can be bought, or saved with shared dependencies.
+The following evidence compares the earlier Btrfs candidates. The inode collisions depend on Btrfs subvolume numbering.
 
 Alternatives:
 
@@ -170,23 +179,23 @@ decision D8
   at src/btrfs.zig "pub fn snapshot"
 ```
 
-## D9. Build folders are subvolumes of their own
+## D9. Build paths travel with a branch and stay out of history
 
-Decided. Replaces deleting build folders from each checkpoint in the first draft.
+Decided. Replaces mandatory Btrfs subvolumes with a path policy shared by both stores.
 
 Context: A checkpoint should not keep build output, because it would hold the disk space of every old build.
 
-Decision: Each build folder in a view is a nested subvolume. btrfs leaves nested subvolumes out of a snapshot. A branch snapshots them separately, so it starts with the parent's build. A restored state starts with empty build folders.
+Decision: A branch includes build output. A restore starts with empty build directories. Btrfs skips nested subvolumes during capture, so a branch snapshots them separately. XFS skips configured paths in the checkpoint walk. For an XFS branch, clone the entire live tree once while paused, then derive its checkpoint from the private clone after thaw. This preserves hard links across a build boundary in the new view.
 
 Alternatives:
 
 - Delete build folders from the checkpoint: the time grows with their size, and on overlayfs the old build folder of the layer below shows through, beside a newer lockfile.
 
-Consequences: The daemon has to know the build folders, so the policy of a workspace lists their paths. It creates them as subvolumes when a view opens and at each checkpoint, where the path is free or an empty folder.
+Consequences: List build paths when creating the workspace. On Btrfs the daemon creates a subvolume where the path is free or empty. XFS uses ordinary directories.
 
-A tool can delete a build folder and make an ordinary one. The daemon does not swap that one, because running programs hold it open. It takes the checkpoint with the folder and deletes it from there after the sandboxes run again, which costs time but no pause.
+On Btrfs a tool can delete a build subvolume and make an ordinary folder. The daemon does not swap that one, because running programs hold it open. It takes the checkpoint with the folder and deletes it from there after the sandboxes run again, which costs time but no pause.
 
-A rename between a build folder and the rest of the view is a copy.
+Moving across Btrfs subvolumes requires a copy. On XFS a same-mount rename can cross this boundary.
 
 ## D10. A checkpoint pauses the sandbox
 
@@ -194,14 +203,14 @@ Decided.
 
 Context: btrfs writes out one file after another before it takes a snapshot. A process that keeps writing meanwhile can leave a snapshot that holds a later write without an earlier one, and in 3 of 1,600 checks a write that had returned was missing.
 
-Decision: The daemon freezes the sandboxes of a view, takes the snapshot and thaws them. In 4,800 checks with paused writers nothing was missing or out of order.
+Decision: Stop all writers, capture the tree and thaw. In 4,800 Btrfs checks with paused writers nothing was missing or out of order. A per-file XFS clone needs a stable source until the entire walk finishes.
 
 Alternatives:
 
 - Snapshot between two tool calls without a pause: background processes keep writing.
 - `syncfs` before the snapshot: no returned write was missing, but the order between files still broke, and it writes out the data of every other agent.
 
-Consequences: The pause lasts as long as the snapshot, which grows with the data not yet on disk. The daemon uses the cgroup v2 freezer, which stops processes only between system calls. The application names the cgroup of each sandbox with `attach`; for Docker that is the cgroup of the container. Processes outside an attached cgroup are not paused.
+Consequences: The daemon freezes registered cgroup v2 writers (`attach`). The application must stop other writers first, including file services and VM clients, and wait for their requests to finish. Freezing a VMM alone leaves host-side I/O outstanding. The guest tests stop the clients and broker before capture. Live coordinated draining remains future work.
 
 ## D11. A merge happens in a branch first
 
@@ -332,7 +341,7 @@ Proposed.
 
 Context: A crash between a snapshot and a note about it elsewhere would leave the two in disagreement.
 
-Decision: A view or checkpoint exists when its subvolume has its real name. Work in progress has a name starting with `.new-` or `.old-` and is renamed in one step at the end. A plain checkpoint needs no rename, because a snapshot appears in one step. Facts such as the note, the time and the base are attributes on the view, which the snapshot copies. Their names start with `trusted.`, so only root outside a container can read or change them.
+Decision: The final directory name publishes a view or checkpoint. The daemon stages incomplete trees under `.copy-` or `.new-` and retires them under `.old-`. A plain Btrfs snapshot can appear in one step. XFS syncs a retained tree before rename and syncs the parent directory before acknowledgement. Facts such as the note, the time and the base are attributes on the view, which the snapshot copies. Their names start with `trusted.`, so only root outside a container can read or change them.
 
 Alternatives:
 
@@ -354,7 +363,7 @@ Proposed.
 
 Context: People and agents need to see what a branch changed. A diff and a merge need the same answer.
 
-Decision: The daemon keeps a log per view with one entry per checkpoint: the files added, changed, moved and deleted since the checkpoint before, the time, the note, and who did it, as the application names them. An entry stays when its checkpoint or the view is deleted. The list comes from `btrfs send` without file data, after the sandboxes run again and the request is answered. The net change between two checkpoints of a view is the sum of the lists between them. Two branches are compared through the parent's checkpoint that both started from. `diff` says what each side changed and which files both changed.
+Decision: The daemon keeps a log per view with one entry per checkpoint: the files added, changed, moved and deleted since the checkpoint before, the time, the note, and who did it, as the application names them. An entry stays when its checkpoint or the view is deleted. After answering, the daemon runs `btrfs send` without file data or scans XFS trees using saved file identities, attributes and contents. XFS records source identities under `trusted.agentfs.origin` so cloned inodes can be matched across moves. The net change between two checkpoints of a view is the sum of the lists between them. Two branches are compared through the parent's checkpoint that both started from. `diff` says what each side changed and which files both changed.
 
 Alternatives:
 
@@ -362,7 +371,7 @@ Alternatives:
 - Let btrfs compare two branches directly: it is wrong. Both branches give their new files the same inode numbers. With btrfs's own `receive`, 15 of 150 such comparisons gave a wrong result without an error and 56 failed. Against its own earlier state a view was right in all 150.
 - Compare only the first and the last checkpoint: when a file moved in one step and an editor saved it through a new file in a later one, the two ends show a deleted and a new file.
 
-Evidence: median time of a list in the test VM (Linux 6.18, 8 CPUs), after the sandboxes run again.
+Evidence: median time of a Btrfs list in the test VM (Linux 6.18, 8 CPUs), after the sandboxes run again.
 
 | Files changed | 17,000 files | 200,000 files | 1,000,000 files |
 | --- | ---: | ---: | ---: |
@@ -383,6 +392,7 @@ Consequences:
 ```text
 decision D17
   at src/changes.zig "pub fn compare"
+  at src/changes.zig "const XfsScan"
   at src/log.zig "pub fn write"
   at src/diff.zig "pub fn diff"
   at bench/tests/test_changes.py "def test_random_work"

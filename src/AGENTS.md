@@ -1,6 +1,6 @@
 # src
 
-The daemon, its command line client and the system calls below them. Read `docs/architecture.md` (Contracts, Storage, Flows, Failure handling) and records D7, D9, D10, D12, D13 and D16 to D18 in `docs/design.md`.
+The daemon, its command line client and the system calls below them. Read `docs/architecture.md` (Contracts, Storage, Flows, Failure handling) and records D1, D7, D9, D10, D16 and D17 in `docs/design.md`.
 
 ## Layout
 
@@ -26,7 +26,7 @@ The daemon, its command line client and the system calls below them. Read `docs/
 - `src/conflicts.zig`: the files that a rebase could not decide.
 - `src/diff.zig`: finds the checkpoint that two branches both go back to, and what each changed since.
 - `src/freezer.zig`: pauses sandboxes and remembers which.
-- `src/btrfs.zig`: subvolumes and snapshots.
+- `src/btrfs.zig` handles subvolumes and snapshots. `src/xfs.zig` handles reflink trees, file identity and retirement.
 - `src/mount.zig`: overlay and bind mounts, used by the benchmark.
 - `src/sys.zig`: errors, folders, attributes and clocks.
 - `src/kernel_headers.h`: headers the tests compare our structs with.
@@ -43,4 +43,4 @@ The daemon, its command line client and the system calls below them. Read `docs/
 - Wait for a folder to reach the disk with `Store.sync`, one request at a time. Older kernels have a fault when several do it at once.
 - Start other programs only through `src/runner.zig`, which takes their rights away (D13). Read what they leave as if an agent had written it, also what `src/git.zig` leaves.
 - New state goes into an attribute or a folder, never into a second record (D16).
-- A change here needs `make checks-vm`.
+- Recheck both stores with `make checks-vm` and `make checks-xfs-vm`.
