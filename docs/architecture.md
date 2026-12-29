@@ -297,3 +297,12 @@ handled Preparing at fileapi/http.go "v.mu.Lock()"
 handled Published at fileapi/files.go "errPublished"
 handled Offline at fileapi/agentfs-files@.service "Restart=on-failure"
 ```
+
+Replica checks the proposed D21 protocol independently of the local implementation. Two hosts can take three successive ownership generations and save three versions. Each transfer needs both project and Git objects before manifest verification. Transfers can finish out of order. The model assumes effective fencing, immutable objects, an atomic conditional pointer update and eventual reassignment. Failover can lose unpublished local saves. It omits deletion and the replication service remains unimplemented.
+
+```flow
+model Replica
+skipped Current "D21 proposes tracking the latest recoverable manifest."
+skipped Pending "D21 proposes asynchronous uploads with generation checks."
+skipped Fenced "D21 requires an external coordinator to revoke access before reassignment."
+```
