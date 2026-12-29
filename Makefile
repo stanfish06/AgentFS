@@ -10,7 +10,7 @@ PYTHON := $(CURDIR)/bench/.venv/bin/python
 
 .PHONY: help setup build docs models fmt lint test check volume volume-down volume-status volume-remove \
 	daemon fetch checks checks-vm checks-xfs-vm checks-viewfs storage-vm bench bench-quick bench-vm compare-vm \
-	guest-preflight checks-api
+	guest-preflight checks-api bench-api checks-guests
 
 help: ## List targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -87,6 +87,9 @@ checks-viewfs: ## Test the protocol and three local Linux FUSE mounts
 checks-api: ## Test local sockets, authenticated HTTPS and concurrent edits with the race detector
 	$(MAKE) -C fileapi check
 
+bench-api: ## Measure persistent file requests with 1, 8 and 16 local clients
+	$(MAKE) -C fileapi bench
+
 guest-preflight: ## Verify nested KVM, guest devices, runtimes and images
 	VM_PROFILE=vm-clients VM_USER=root scripts/vm.sh 'set -eu; \
 		for dev in kvm fuse vhost-vsock; do test -c /dev/$$dev || { echo "missing /dev/$$dev"; exit 1; }; done; \
@@ -131,7 +134,6 @@ compare-vm: build ## Compare Btrfs and XFS (CONFIG=compare.toml for full, ARGS=-
 	VM_TIMEOUT=3h VM_USER=root scripts/vm.sh 'cd bench && PYTHONPATH=src unshare --mount --propagation private \
 		.venv/bin/python -m agentfs_bench.compare --config $(or $(CONFIG),compare-quick.toml) $(ARGS)'
 
-.PHONY: checks-guests
 checks-guests: build ## Boot Kata and Firecracker with a shared AgentFS view
 	VM_PROFILE=vm-clients VM_USER=root VM_TIMEOUT=15m scripts/vm.sh 'set -eu; scripts/guest-image.sh; \
 		cd bench && .venv/bin/python -u guests.py'
