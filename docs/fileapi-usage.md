@@ -98,3 +98,23 @@ The listeners each admit 64 connections and share 16 active request slots. The A
 `make checks-api` exercises Unix keep-alive, competing writes over both transports, TLS client authentication and the race detector. `make checks-api-vm` kills and restarts the installed user service, checks a stale retry, then saves and restores a managed edit on both filesystems.
 
 `make bench-api` measures stat, read, create and edit over persistent local connections at 1, 8 and 16 clients. Use `make bench-api-vm` to run the same service and clients on Btrfs and XFS inside one disposable VM. Set `SAMPLES` and `BYTES` to change requests per client and file size. The paired reports under `bench/results/fileapi-pair-*/` retain every latency. Both commands verify the payloads outside the timed calls.
+
+## Local request latency
+
+A local application can reuse one connection per worker. At 16 clients, 95% of the 4 KiB reads finished within 0.6 ms on both VM disks. A one-byte conditional edit took 67.1 ms at p95 on Btrfs and 23.5 ms on XFS. Even clients writing separate files queue for one view’s writer lock. The edit rewrites the file, syncs it, renames it and syncs the parent directory.
+
+These are p50 / p95 times for `aa6cd5b` with Go 1.27.4. Each client opened one Unix connection, warmed it with stat and sent 100 requests per operation. Reads and creates use 4 KiB. Edits replace the first byte of a 4 KiB file using the previous response’s revision. Timing includes sending the request and receiving the whole response. It excludes service startup, checking the payload and starting a VM.
+
+The ext4 rows ran directly on the Ryzen 7 8845HS host with Linux 6.18.52. Compare Btrfs and XFS within their paired run on the [same VM configuration](bench-comparison.md#project-measurements). The service and its clients ran together inside that VM. These measurements cover only the local socket.
+
+| Store | Clients | Stat, µs | Read, µs | Create, ms | Edit, ms |
+| --- | --- | --- | --- | --- | --- |
+| Host ext4 | 1 | 61.2 / 103.7 | 50.2 / 83.6 | 1.199 / 1.304 | 1.305 / 1.449 |
+| Host ext4 | 8 | 68.0 / 148.6 | 74.5 / 232.3 | 8.724 / 9.329 | 9.050 / 9.538 |
+| Host ext4 | 16 | 96.1 / 342.2 | 214.4 / 525.3 | 17.168 / 17.967 | 18.227 / 19.059 |
+| VM Btrfs | 1 | 66.8 / 134.5 | 86.5 / 116.7 | 3.407 / 4.108 | 4.366 / 4.999 |
+| VM Btrfs | 8 | 99.3 / 233.8 | 118.7 / 297.4 | 30.767 / 32.290 | 33.328 / 37.370 |
+| VM Btrfs | 16 | 81.3 / 360.8 | 149.0 / 561.6 | 63.119 / 69.110 | 41.495 / 67.096 |
+| VM XFS | 1 | 68.7 / 122.7 | 84.6 / 115.8 | 1.870 / 2.490 | 1.555 / 2.145 |
+| VM XFS | 8 | 109.7 / 237.6 | 122.8 / 333.7 | 20.178 / 21.498 | 11.115 / 12.098 |
+| VM XFS | 16 | 104.9 / 323.7 | 171.1 / 553.8 | 41.687 / 44.106 | 21.901 / 23.503 |

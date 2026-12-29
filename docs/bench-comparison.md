@@ -6,7 +6,7 @@ Compare the two implementations of the daemon (D1) and the cost of placing copy-
 
 Use **Btrfs and one view per agent** for frequent branches and checkpoints. With 16 agents the p95 reply took 66 ms. The whole round including change-log processing took 87 ms at p95 in separate views and 105 ms in one shared view.
 
-Use **reflink-enabled XFS** for an existing XFS deployment when captures are infrequent and the measured pause fits the application. In 16 independent views its median Git commit was faster (28 vs 46 ms), but its p95 checkpoint reply took 1.28 s. [Warm builds](#warm-builds) on both stores stayed within 4% of private copies. Keep build output out of checkpoints on both stores.
+Use **reflink-enabled XFS** for an existing XFS deployment when captures are infrequent and the measured pause fits the application. In 16 independent views its median Git commit was faster (28 vs 46 ms), but its p95 checkpoint reply took 1.28 s. XFS also had shorter [conditional edits over the socket](fileapi-usage.md#local-request-latency) at 16 clients (24 vs 67 ms at p95). [Warm builds](#warm-builds) on both stores stayed within 4% of private copies. Keep build output out of checkpoints on both stores.
 
 When several agents share one view and want the same restore point, [coordinate one checkpoint](#one-checkpoint-for-a-shared-view) after the last commit. Give each agent the returned ID.
 
