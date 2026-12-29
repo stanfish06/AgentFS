@@ -37,6 +37,33 @@ def test_every_backend_gets_identical_trials() -> None:
     assert {t.backend for t in histories} == {"Btrfs daemon", "XFS daemon"}
 
 
+def test_coordinated_capture_counts_requests_and_round_time() -> None:
+    config = Comparison.load(PROFILE.with_name("compare-shared.toml"))
+    plan = list(trials(config, select(config, dm_thin=False, dm_only=False)))
+    assert len(plan) == 2 * 2 * 2 * config.repeats
+    assert {t.workload for t in plan} == {"project"}
+    assert {t.layout for t in plan} == {"shared", "shared-once"}
+    for trial in plan:
+        requests = 1 if trial.layout == "shared-once" else trial.agents
+        assert trial.checkpoint_requests == requests
+        summary = Summary()
+        summary.add(
+            Observation(
+                **trial.model_dump(),
+                step=0,
+                metric="burst throughput",
+                unit="ops/s",
+                value=2 * requests,
+            )
+        )
+        group = f"project, {trial.agents} agents, {trial.layout}"
+        assert summary.rows[group, "checkpoint round (ms)"][trial.backend] == [500]
+        with pytest.raises(ValueError, match="throughput"):
+            summary.add(
+                Observation(**trial.model_dump(), metric="burst throughput", unit="ops/s", value=0)
+            )
+
+
 def test_directory_controls_only_run_the_project_and_keep_independent_files(tmp_path: Path) -> None:
     config = Comparison.load(PROFILE)
     controls = select(config, dm_thin=False, dm_only=False, controls_only=True)

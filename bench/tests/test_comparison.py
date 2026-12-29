@@ -17,6 +17,7 @@ def test_profiles_cover_both_placements(profile: str) -> None:
     assert set(config.layouts) == {"independent", "shared"}
     assert {1, 4, 8, 16} <= set(config.agents)
     if profile == "compare.toml":
+        assert config.history is not None
         assert config.history.depths[0] == 0
         assert config.history.depths[-1] >= 5000
 

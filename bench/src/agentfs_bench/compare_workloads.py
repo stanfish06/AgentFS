@@ -78,6 +78,7 @@ def seed(path: Path, config: Comparison, trial: Trial) -> None:
     """All inputs are local. The history test keeps the tree small as depth grows."""
     if trial.workload != "history":
         files = config.branch_files if trial.workload == "branch" else config.project_files
+        assert files is not None
         rng = random.Random(0)
         for i in range(files):
             if i % 256 == 0:
@@ -123,13 +124,14 @@ def checkpoint_burst(
     step: int,
     depth: int | None = None,
 ) -> tuple[list[Checkpoint], list[Observation]]:
-    saved, elapsed = burst(pool, trial.agents, lambda agent: made.checkpoint(views[agent]))
-    if len({item.path for item in saved}) != trial.agents:
+    requests = trial.checkpoint_requests
+    saved, elapsed = burst(pool, requests, lambda agent: made.checkpoint(views[agent]))
+    if len({item.path for item in saved}) != requests:
         raise RuntimeError("concurrent checkpoints returned a duplicate ID")
     fields = trial.model_dump()
     fields.update(step=step, depth=depth)
     samples = [
-        Observation(**fields, metric="burst throughput", unit="ops/s", value=trial.agents / elapsed)
+        Observation(**fields, metric="burst throughput", unit="ops/s", value=requests / elapsed)
     ]
     for agent, checkpoint in enumerate(saved):
         values = {"checkpoint": checkpoint.seconds}
@@ -146,7 +148,8 @@ def project(
     made: Candidate, trial: Trial, config: Comparison, workspace: Workspace
 ) -> Iterator[Observation]:
     fields = trial.model_dump()
-    views = ["shared" if trial.layout == "shared" else f"v{i}" for i in range(trial.agents)]
+    shared = trial.layout != "independent"
+    views = ["shared" if shared else f"v{i}" for i in range(trial.agents)]
     places = {name: made.open(name) for name in dict.fromkeys(views)}
     paths = [places[name] for name in views]
     indexes = {view: threading.Lock() for view in places.values()}
@@ -201,12 +204,12 @@ def project(
     # An early state must survive later edits. Restoring must discard the executable.
     restored = made.restore(first, "restored")
     for agent in range(trial.agents):
-        expected = 1 if trial.layout == "shared" or agent == 0 else 0
+        expected = 1 if shared or agent == 0 else 0
         if (restored / f"a{agent}/value.h").read_text() != header(agent, expected):
             raise RuntimeError(f"agent {agent} was restored with the wrong version")
     if (restored / "target").exists() and any((restored / "target").iterdir()):
         raise RuntimeError("a checkpoint retained build output")
-    commits = trial.agents if trial.layout == "shared" else 1
+    commits = trial.agents if shared else 1
     if int(git(restored, "rev-list", "--count", "HEAD")) != 1 + commits:
         raise RuntimeError("restored Git history lost or gained commits")
     if git(restored, "status", "--porcelain"):
@@ -240,6 +243,7 @@ def branch(made: Candidate, trial: Trial, config: Comparison) -> Iterator[Observ
 def history(
     made: DaemonViews, trial: Trial, config: Comparison, log: Callable[[str], None]
 ) -> Iterator[Observation]:
+    assert config.history is not None
     shared = made.open("shared")
     names = ["shared"] * trial.agents
     retained = 0

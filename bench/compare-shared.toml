@@ -1,0 +1,10 @@
+# Same project and Git work, one save per writer or one for the entire round.
+backends = ["Btrfs daemon", "XFS daemon"]
+agents = [8, 16]
+layouts = ["shared", "shared-once"]
+repeats = 2
+steps = 8
+project_files = 1024
+edits = 20
+file_bytes = 4096
+reserve_mib = 1024

@@ -83,13 +83,13 @@ def trials(config: Comparison, backends: dict[str, tuple[str, type[Candidate]]])
                     )
         order = names if repeat % 2 else names[::-1]
         for name in order:
-            if backends[name][1] == PlainDirectory:
+            if config.branch_files is None or backends[name][1] == PlainDirectory:
                 continue
             yield Trial(
                 backend=name, workload="branch", agents=1, layout="independent", repeat=repeat
             )
         for name in order:
-            if backends[name][1] == DaemonViews:
+            if config.history is not None and backends[name][1] == DaemonViews:
                 yield Trial(
                     backend=name,
                     workload="history",

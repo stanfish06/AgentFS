@@ -12,7 +12,7 @@ from pydantic import Field, NonNegativeInt, PositiveInt, model_validator
 from agentfs_bench.config import Options
 
 Agents = Annotated[int, Field(ge=1, le=64)]
-Layout = Literal["independent", "shared"]
+Layout = Literal["independent", "shared", "shared-once"]
 SAMPLE_SECONDS = 0.05
 BURST_METRICS = {"checkpoint", "next request after checkpoint", "burst throughput"}
 
@@ -37,11 +37,11 @@ class Comparison(Options):
     repeats: PositiveInt
     steps: PositiveInt
     project_files: NonNegativeInt
-    branch_files: PositiveInt
+    branch_files: PositiveInt | None = None
     edits: PositiveInt
     file_bytes: int = Field(ge=64, le=1024 * 1024)
     reserve_mib: PositiveInt
-    history: HistoryRun
+    history: HistoryRun | None = None
 
     @model_validator(mode="after")
     def unique_trials(self) -> Self:
@@ -62,6 +62,10 @@ class Trial(Options):
     agents: Agents
     layout: Layout
     repeat: PositiveInt
+
+    @property
+    def checkpoint_requests(self) -> int:
+        return 1 if self.layout == "shared-once" else self.agents
 
 
 class Observation(Trial):
@@ -98,6 +102,12 @@ class Summary:
         group = f"{sample.workload}, {sample.agents} agents, {sample.layout}"
         if sample.depth is not None:
             group += f", {sample.depth} retained at start"
+        if sample.metric == "burst throughput":
+            # One observation per round, through the last change-log drain.
+            if sample.value <= 0:
+                raise ValueError("checkpoint throughput must be positive")
+            elapsed_ms = 1000 * sample.checkpoint_requests / sample.value
+            self.rows[group, "checkpoint round (ms)"][sample.backend].append(elapsed_ms)
         labels = [sample.metric]
         if sample.metric in BURST_METRICS and sample.step is not None:
             phase = "first burst" if sample.step == 0 else "later bursts"
@@ -122,6 +132,8 @@ class Summary:
             "",
             "The project runs Git status, compiles C, executes the result and commits each "
             "agent's paths. Commits queue per Git index. All writers finish before checkpointing. "
+            "Shared-once issues one checkpoint for all agents. Other layouts issue one per agent. "
+            "A checkpoint round extends through the final drain. "
             "The history run grows a single shared view without dropping checkpoints. "
             "Each repeat and history depth starts with a first burst (step 0). Later bursts "
             "cover the remaining steps. Caches can be warm even on the first burst.",
