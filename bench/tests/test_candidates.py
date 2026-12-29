@@ -9,9 +9,12 @@ import shutil
 import signal
 import struct
 import subprocess
+import time
 import zlib
-from ctypes import c_longlong
-from multiprocessing.synchronize import Event
+from collections.abc import Sequence
+from ctypes import c_bool, c_longlong
+from multiprocessing.process import BaseProcess
+from multiprocessing.synchronize import Barrier
 from pathlib import Path
 
 import pytest
@@ -20,6 +23,8 @@ from agentfs_bench.candidates import Candidate
 
 RECORD = struct.Struct("<QI")
 WRITERS = 8
+# The benchmark driver may already have a reader thread in the pytest process.
+WORKERS = mp.get_context("spawn")
 
 # What a candidate cannot do. Strict: the suite fails when a kernel changes one of these.
 KNOWN_LIMITS = {
@@ -146,14 +151,15 @@ def test_restore_has_no_stale_build_folder(candidate: Candidate) -> None:
 # --- checkpoints under writers ---
 
 
-def write_records(folder: Path, done: c_longlong, stop: Event) -> None:
+def write_records(folder: Path, done: c_longlong, stop: c_bool, start: Barrier) -> None:
     """Append numbered records to file one, then file two, then publish the number."""
     with (
         (folder / "one").open("ab", buffering=0) as one,
         (folder / "two").open("ab", buffering=0) as two,
     ):
         number = 0
-        while not stop.is_set():
+        start.wait(timeout=30)
+        while not stop.value:
             number += 1
             record = RECORD.pack(number, zlib.crc32(number.to_bytes(8)))
             one.write(record)
@@ -169,43 +175,69 @@ def last_record(path: Path) -> int:
     return len(data) // RECORD.size
 
 
-def wait_until_stopped(process: mp.Process) -> None:
+def wait_until_stopped(process: BaseProcess) -> None:
     stat = Path(f"/proc/{process.pid}/stat")
+    deadline = time.monotonic() + 10
     while stat.read_text().rsplit(")", 1)[1].split()[0] != "T":
-        pass
+        assert process.is_alive(), f"writer {process.pid} exited before its snapshot"
+        assert time.monotonic() < deadline, f"writer {process.pid} did not stop"
+        time.sleep(0.0001)
+
+
+def finish_workers(workers: Sequence[BaseProcess]) -> None:
+    deadline = time.monotonic() + 30
+    for worker in workers:
+        if worker.pid is not None:
+            worker.join(timeout=max(0, deadline - time.monotonic()))
+    for worker in workers:
+        if worker.is_alive():
+            worker.kill()
+            worker.join(timeout=5)
+    assert all(worker.exitcode == 0 for worker in workers), [w.exitcode for w in workers]
 
 
 def test_paused_checkpoint_holds_every_finished_write(candidate: Candidate) -> None:
     """The writers are paused for the snapshot. Without that, btrfs flushes one file
     while another is written, and a checkpoint can miss writes that had returned."""
     view = candidate.open("a")
-    stop = mp.Event()
+    start = WORKERS.Barrier(WRITERS)
     # Without a lock: a paused writer could hold it
-    done = [mp.Value(c_longlong, 0, lock=False) for _ in range(WRITERS)]
+    stop = WORKERS.Value(c_bool, False, lock=False)
+    done = [WORKERS.Value(c_longlong, 0, lock=False) for _ in range(WRITERS)]
     folders = [view / f"writer-{n}" for n in range(WRITERS)]
     for folder in folders:
         folder.mkdir()
     writers = [
-        mp.Process(target=write_records, args=(folder, count, stop))
+        WORKERS.Process(target=write_records, args=(folder, count, stop, start))
         for folder, count in zip(folders, done, strict=True)
     ]
-    for writer in writers:
-        writer.start()
     try:
+        for writer in writers:
+            writer.start()
+        # A paused snapshot is useful only once every process has written a record.
+        deadline = time.monotonic() + 30
+        while not all(count.value for count in done):
+            assert all(writer.is_alive() for writer in writers)
+            assert time.monotonic() < deadline, "writers did not start"
+            time.sleep(0.001)
         taken = []
         for _ in range(40):
             for writer in writers:
-                os.kill(writer.pid or 0, signal.SIGSTOP)
+                assert writer.pid is not None
+                os.kill(writer.pid, signal.SIGSTOP)
             for writer in writers:
                 wait_until_stopped(writer)
             finished = [count.value for count in done]
             taken.append((finished, candidate.checkpoint("a")))
             for writer in writers:
-                os.kill(writer.pid or 0, signal.SIGCONT)
+                assert writer.pid is not None
+                os.kill(writer.pid, signal.SIGCONT)
     finally:
-        stop.set()
+        stop.value = True
         for writer in writers:
-            writer.join()
+            if writer.pid is not None and writer.is_alive():
+                os.kill(writer.pid, signal.SIGCONT)
+        finish_workers(writers)
     for finished, checkpoint in taken:
         for number, minimum in enumerate(finished):
             saved = candidate.files(checkpoint) / f"writer-{number}"
@@ -255,12 +287,12 @@ def add_lines(folder: Path, worker: int) -> None:
 
 def test_agents_share_one_view(candidate: Candidate) -> None:
     view = candidate.open("a")
-    workers = [mp.Process(target=add_lines, args=(view, n)) for n in range(WRITERS)]
-    for worker in workers:
-        worker.start()
-    for worker in workers:
-        worker.join()
-        assert worker.exitcode == 0
+    workers = [WORKERS.Process(target=add_lines, args=(view, n)) for n in range(WRITERS)]
+    try:
+        for worker in workers:
+            worker.start()
+    finally:
+        finish_workers(workers)
     lines = (view / "shared.log").read_text().splitlines()
     assert sorted(lines) == sorted(f"{w} {s}" for w in range(WRITERS) for s in range(100))
 
