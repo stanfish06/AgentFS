@@ -31,8 +31,9 @@ flowchart LR
     remote["remote client"] -->|optional mutual TLS| files
     files --> view
     local["host tools"] -->|Unix socket| broker["viewfs"]
-    kata["Kata with QEMU"] -->|FUSE over vsock| broker
-    fc["Firecracker"] -->|vsock to Unix socket| broker
+    kata["Kata on QEMU"] -->|FUSE over vsock| broker
+    clh["Kata on Cloud Hypervisor"] -->|vsock to Unix socket| broker
+    fc["Standalone Firecracker"] -->|vsock to Unix socket| broker
     broker --> view
 ```
 

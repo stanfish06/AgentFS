@@ -6,12 +6,12 @@ The testing standard for every module. Commands are `Makefile` targets run from 
 
 ```mermaid
 flowchart LR
-    commit["git commit"] -->|"pre-commit hook"| staged["format and lint staged files"]
-    staged --> check["make check: docs, format, lint, types, unit tests"]
-    check --> flow{"touches src or a candidate?"}
+    check["make check"] --> flow{"touches src or a candidate?"}
     flow -->|"yes"| vm["make checks-vm and make checks-xfs-vm"]
-    flow -->|"no"| done["share the change"]
-    vm --> done
+    flow -->|"no"| commit["git commit"]
+    vm --> commit
+    commit -->|"pre-commit hook"| staged["check staged files"]
+    staged --> done["share the change"]
 ```
 
 ## Layers
@@ -26,7 +26,7 @@ flowchart LR
 | XFS | pytest | Same daemon operations, reflink sharing, change detection and recovery | `make checks-xfs-vm` |
 | File service | Go race detector and systemd | Private socket, mutual TLS, conditional edits and a forced restart | `make checks-api` and `make checks-api-vm` |
 | Mounts | Linux FUSE | Three local mounts, protocol limits, Git, builds and locks | `make checks-viewfs` |
-| Guests | Kata on QEMU and standalone Firecracker | Two real guests sharing one view with the host | `make checks-guests` and `make checks-guests GUEST_FS=xfs` |
+| Guests | Kata on QEMU or Cloud Hypervisor and standalone Firecracker | Two real guests sharing a view with the host and file API | `make checks-guests`, with `GUEST_FS=btrfs` or `xfs` and `KATA_VMM=qemu` or `clh` |
 | Storage comparison | VM on two disks | Daemons, raw copies, OverlayFS, plain builds and optional dm-thin | `make compare-vm ARGS=--dm-thin` |
 | Benchmark | fio, real builds, `bench/small_files.zig` | Speed, memory and disk use of the candidates | `make bench` |
 
@@ -72,7 +72,7 @@ Run `make guest-preflight` on x86-64 to check nested KVM, FUSE, vhost-vsock, con
 
 ## Benchmark
 
-Use the [comparison guide](bench-comparison.md) for the 8 and 16 agent workloads, storage placement, large trees and history depth. Run `make compare-guests` and `make compare-guests GUEST_FS=xfs` to isolate mount costs. Use `make bench-api` for local socket latency or `make bench-api-vm` for the same service on both filesystems.
+Use the [comparison guide](bench-comparison.md) for storage placement, large trees and history depth. Use the [guest matrix](viewfs-guests.md#verification) to isolate mount costs. Use `make bench-api` for local socket latency or `make bench-api-vm` for the same service on both filesystems.
 
 The older build benchmark runs on Btrfs.
 

@@ -528,7 +528,7 @@ decision D22
 
 ## D23. Share one view with VM clients over vsock
 
-Proposed for deployment. Implemented and tested with Kata on QEMU and standalone Firecracker.
+Proposed for deployment. Tested with Kata on QEMU and Cloud Hypervisor alongside standalone Firecracker.
 
 Context: The host and both guests need live project files, one Git index and compatible file locks. Each guest can discard its system disk.
 
@@ -540,7 +540,7 @@ Alternatives:
 - [Virtio-fs](https://docs.kernel.org/filesystems/virtiofs.html) uses the FUSE protocol over virtqueues. The Kata baseline runs file operations and Git status through this path. The lock probe in `make compare-guests` tests whether its locks reach the host before relying on it for shared writers.
 - NFS needs a guest network path and a client. The pinned guest kernel has `CONFIG_NFS_FS` disabled.
 
-Consequences: Keep the broker and VM identity binding under host control. Stop admitting clients before reassigning an allowed CID. A disconnected session releases advisory locks. Git lockfiles persist and need explicit recovery. Stop external writers before capture (D10).
+Consequences: Bind the broker to the QEMU guest CID or the per-VM Cloud Hypervisor or Firecracker socket. Stop admitting clients before reassigning an endpoint. A disconnected session releases advisory locks. Git lockfiles persist and need explicit recovery. Stop external writers before capture (D10).
 
 ```text
 decision D23
@@ -548,6 +548,7 @@ decision D23
   at viewfs/session.c "FUSE_POSIX_LOCKS | FUSE_FLOCK_LOCKS"
   at viewfs/mount.c "int mount_view"
   at bench/guests.py "def project"
+  at bench/guests.py "def kata"
   at bench/guest.py "def native_probe"
   at scripts/guest-image.sh "guest.ext4"
 ```
