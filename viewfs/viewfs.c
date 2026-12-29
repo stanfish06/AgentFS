@@ -85,7 +85,7 @@ static int listen_on(struct listener *entry, int len) {
   union address addr = entry->addr;
   if (addr.sa.sa_family == AF_VSOCK)
     addr.vm.svm_cid = VMADDR_CID_ANY;
-  int fd = socket(addr.sa.sa_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  int fd = socket(addr.sa.sa_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   if (fd < 0)
     return -1;
   // Never remove an existing path. Only clean up the socket we just created.
@@ -127,6 +127,9 @@ static void stop(int sig) {
 static int worker(int root, const struct stat *owner, int channel, pid_t parent) {
   signal(SIGINT, SIG_DFL);
   signal(SIGTERM, SIG_DFL);
+  // A stop sent immediately after fork may have run the listener's handler.
+  if (stopping)
+    return 0;
   // Guest-supplied UID and GID fields never grant host credentials.
   if (geteuid() == 0 &&
       (setgroups(0, NULL) || setgid(owner->st_gid) || setuid(owner->st_uid))) {
@@ -221,7 +224,7 @@ static int serve(const char *path, int n, char **endpoints) {
       socklen_t len = sizeof(peer);
       int channel = accept4(sockets[i].fd, &peer.sa, &len, SOCK_CLOEXEC);
       if (channel < 0) {
-        if (errno == EINTR || errno == ECONNABORTED)
+        if (errno == EINTR || errno == ECONNABORTED || errno == EAGAIN)
           continue;
         perror("viewfs: accept");
         goto done;

@@ -6,6 +6,7 @@ import errno
 import fcntl
 import mmap
 import os
+import resource
 import selectors
 import socket
 import stat
@@ -51,14 +52,20 @@ class Connection:
             buf.extend(chunk)
         return bytes(buf)
 
-    def call(self, op: int, node: int, data: bytes = b"", error: int = 0) -> bytes:
+    def exchange(self, op: int, node: int, data: bytes) -> tuple[int, bytes]:
         frame = self.frame(op, node, data)
         self.peer.sendall(frame[:7])
         self.peer.sendall(frame[7:])
         length, status, unique = REPLY.unpack(self.receive(REPLY.size))
-        if unique != self.seq or status != -error or not REPLY.size <= length <= 140000:
-            raise AssertionError((op, unique, status, length, error))
-        return self.receive(length - REPLY.size)
+        if unique != self.seq or not REPLY.size <= length <= 140000:
+            raise AssertionError((op, unique, status, length))
+        return -status, self.receive(length - REPLY.size)
+
+    def call(self, op: int, node: int, data: bytes = b"", error: int = 0) -> bytes:
+        status, reply = self.exchange(op, node, data)
+        if status != error:
+            raise AssertionError((op, self.seq, status, error))
+        return reply
 
     def lookup(self, name: bytes) -> int:
         return struct.unpack_from("<Q", self.call(1, 1, name + b"\0"))[0]
@@ -180,6 +187,89 @@ class Protocol(View):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(other.read_bytes(), b"owned")
 
+    def test_descriptor_pressure_has_no_side_effects(self):
+        file = self.root / "existing"
+        file.write_bytes(b"original")
+        file.chmod(0o666)
+        create = struct.pack("<IIII", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644, 0, 0)
+        for low_limit in (False, True):
+            if low_limit:
+                # Only future workers of this disposable server inherit this limit.
+                _, hard = resource.prlimit(self.server.pid, resource.RLIMIT_NOFILE)
+                resource.prlimit(self.server.pid, resource.RLIMIT_NOFILE, (32, hard))
+            client = self.connect()
+            node = client.lookup(b"existing")
+            opened = []
+            for _ in range(10000):
+                status, reply = client.exchange(14, node, struct.pack("<II", 0, 0))
+                if status == errno.EMFILE:
+                    break
+                self.assertEqual(status, 0)
+                opened.append(struct.unpack_from("<Q", reply)[0])
+            else:
+                self.fail("no handle limit")
+            self.assertGreaterEqual(len(opened), 2)
+            client.call(
+                14, node, struct.pack("<II", os.O_TRUNC | os.O_WRONLY, 0), errno.EMFILE
+            )
+            self.assertEqual(file.read_bytes(), b"original")
+            if low_limit:
+                client.call(9, 1, struct.pack("<II", 0o755, 0) + b"dir\0", errno.EMFILE)
+                self.assertFalse((self.root / "dir").exists())
+                # One descriptor can create a file, but pinning it needs another.
+                client.call(18, node, struct.pack("<QIIQ", opened.pop(), 0, 0, 0))
+            client.call(35, 1, create + b"lock\0", errno.EMFILE)
+            self.assertFalse((self.root / "lock").exists())
+            for _ in range(2):
+                client.call(18, node, struct.pack("<QIIQ", opened.pop(), 0, 0, 0))
+            client.call(35, 1, create + b"lock\0")
+            self.assertTrue((self.root / "lock").exists())
+            (self.root / "lock").unlink()
+            client.peer.close()
+
+    def test_disconnect_while_waiting_for_a_native_lock(self):
+        _, hard = resource.prlimit(self.server.pid, resource.RLIMIT_NOFILE)
+        resource.prlimit(self.server.pid, resource.RLIMIT_NOFILE, (32, hard))
+        client = self.connect()
+        with (self.root / "lock").open("w+b") as host:
+            os.fchmod(host.fileno(), 0o666)
+            node = client.lookup(b"lock")
+            reply = client.call(14, node, struct.pack("<II", os.O_RDWR, 0))
+            handle = struct.unpack_from("<Q", reply)[0]
+
+            def lock(owner: int, flags: int = 0) -> bytes:
+                return struct.pack(
+                    "<QQQQIIII", handle, owner, 0, 2**63 - 1, fcntl.F_WRLCK, 0, flags, 0
+                )
+
+            fcntl.lockf(host, fcntl.LOCK_EX)
+            # A failed nonblocking request must not retain a descriptor per owner.
+            for owner in range(100):
+                client.call(32, node, lock(owner), errno.EAGAIN)
+            client.call(32, node, lock(100, 1))  # FUSE_LK_FLOCK is independent.
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(host, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            client.peer.sendall(client.frame(33, node, lock(101)))  # FUSE_SETLKW
+            client.call(3, node)  # The worker can still process requests.
+            client.peer.close()
+            until = time.monotonic() + TIMEOUT
+            while True:
+                try:
+                    fcntl.flock(host, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= until:
+                        self.fail("disconnected waiter still holds the flock")
+                    time.sleep(0.01)
+
+    def test_guest_cannot_assign_host_root_ownership(self):
+        client = self.connect()
+        before = self.root.stat()
+        # FUSE_SETATTR with FATTR_UID | FATTR_GID.
+        client.call(4, 1, struct.pack("<I", 6) + bytes(84), errno.EPERM)
+        after = self.root.stat()
+        self.assertEqual((before.st_uid, before.st_gid), (after.st_uid, after.st_gid))
+
 
 class Mounted(View):
     def mount(self, name: str, endpoint: Path) -> tuple[Path, subprocess.Popen]:
@@ -269,6 +359,13 @@ class Mounted(View):
             self.assertEqual(sum(threads.map(compete, mounts)), 1)
         expected = [f"{mount.name} {i}" for mount in mounts for i in range(80)]
         self.assertCountEqual((self.b / "events").read_text().splitlines(), expected)
+
+    def test_directory_cookies_across_pages(self):
+        names = [f"entry-{i:04d}-" + "a" * 96 for i in range(800)]
+        for name in names:
+            (self.root / name).touch()
+        for mount in (self.a, self.b):
+            self.assertCountEqual(os.listdir(mount), names)
 
     def test_blocking_and_nonblocking_locks(self):
         (self.a / "lock").touch()

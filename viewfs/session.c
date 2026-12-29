@@ -53,7 +53,7 @@ struct handle {
   uint64_t id, nodeid;
   int fd;
   unsigned next;
-  DIR *dir;
+  bool dir;
 };
 
 struct waiter {
@@ -228,12 +228,6 @@ static int open_handle(struct session *s, struct node *node, int fd, bool dir,
                        struct fuse_open_out *out) {
   if (fd < 0)
     return -errno;
-  DIR *stream = NULL;
-  if (dir && !(stream = fdopendir(fd))) {
-    int error = errno;
-    close(fd);
-    return -error;
-  }
   unsigned index;
   if (s->free_handle) {
     index = s->free_handle;
@@ -241,15 +235,11 @@ static int open_handle(struct session *s, struct node *node, int fd, bool dir,
   } else if (s->used_handles + 1 < HANDLES)
     index = ++s->used_handles;
   else {
-    if (stream)
-      closedir(stream);
-    else
-      close(fd);
+    close(fd);
     return -EMFILE;
   }
   uint64_t id = (++s->generation << SLOT_BITS) | index;
-  s->handles[index] =
-      (struct handle){.id = id, .nodeid = node->id, .fd = fd, .dir = stream};
+  s->handles[index] = (struct handle){.id = id, .nodeid = node->id, .fd = fd, .dir = dir};
   node->opens++;
   // Leave KEEP_CACHE clear so a reopened file sees edits from the other mounts.
   *out = (struct fuse_open_out){.fh = id};
@@ -258,7 +248,7 @@ static int open_handle(struct session *s, struct node *node, int fd, bool dir,
 
 static int release(struct session *s, struct node *node, struct handle *h) {
   unsigned index = slot_index(h->id);
-  int error = (h->dir ? closedir(h->dir) : close(h->fd)) ? -errno : 0;
+  int error = close(h->fd) ? -errno : 0;
   *h = (struct handle){.next = s->free_handle};
   s->free_handle = index;
   node->opens--;
@@ -268,6 +258,33 @@ static int release(struct session *s, struct node *node, struct handle *h) {
 
 static int open_flags(uint32_t flags) {
   return flags & (O_ACCMODE | O_TRUNC | O_APPEND | O_DSYNC | O_SYNC | O_NONBLOCK);
+}
+
+// The worker is single-threaded. Check the descriptor budget and both slot
+// tables before O_TRUNC or creation can change the tree. CREATE needs a file
+// description for I/O and a separate O_PATH pin for the new node.
+static int check_capacity(struct session *s, const struct node *parent, unsigned opcode) {
+  if ((opcode == FUSE_OPEN || opcode == FUSE_OPENDIR || opcode == FUSE_CREATE) &&
+      !s->free_handle && s->used_handles + 1 >= HANDLES)
+    return -EMFILE;
+  if (opcode != FUSE_MKDIR && opcode != FUSE_MKNOD && opcode != FUSE_SYMLINK &&
+      opcode != FUSE_LINK && opcode != FUSE_CREATE)
+    return 0;
+  if (!s->free_node && s->used_nodes + 1 >= NODES)
+    return -EMFILE;
+  int pin = dup(parent->fd);
+  if (pin < 0)
+    return -errno;
+  int result = 0;
+  if (opcode == FUSE_CREATE) {
+    int handle = dup(parent->fd);
+    if (handle < 0)
+      result = -errno;
+    else
+      close(handle);
+  }
+  close(pin);
+  return result;
 }
 
 static int create_file(struct session *s, const struct node *parent, const char *name,
@@ -304,17 +321,24 @@ static int create_file(struct session *s, const struct node *parent, const char 
   return size + opened;
 }
 
-static int read_dir(const struct session *s, const struct node *node, DIR *dir,
+static int read_dir(const struct session *s, const struct node *node, int fd,
                     const struct fuse_read_in *in, unsigned char *buf) {
-  if (in->offset > LONG_MAX || in->size > MAX_IO)
-    return -EINVAL;
-  seekdir(dir, (long)in->offset);
+  // A single buffer per active READDIR bounds memory even if a client opens
+  // thousands of directories. The next request supplies the last emitted cookie.
+  _Alignas(struct dirent64) unsigned char entries[16384];
+  if (lseek(fd, in->offset, SEEK_SET) < 0)
+    return -errno;
   size_t offset = 0;
+  ssize_t end = 0, pos = 0;
   while (offset < in->size) {
-    errno = 0;
-    struct dirent *entry = readdir(dir);
-    if (!entry)
-      return errno && !offset ? -errno : (int)offset;
+    if (pos == end) {
+      end = getdents64(fd, entries, sizeof(entries));
+      if (end <= 0)
+        return end < 0 && !offset ? -errno : (int)offset;
+      pos = 0;
+    }
+    const struct dirent64 *entry = (const struct dirent64 *)(entries + pos);
+    pos += entry->d_reclen;
     size_t length = strlen(entry->d_name);
     size_t bytes = FUSE_DIRENT_ALIGN(FUSE_NAME_OFFSET + length);
     if (bytes > in->size - offset)
@@ -361,6 +385,11 @@ static int setattr(struct session *s, struct node *node, const struct fuse_setat
   if (((valid & FATTR_UID) && in->uid != geteuid()) ||
       ((valid & FATTR_GID) && in->gid != getegid()))
     return -EPERM;
+  if ((valid & (FATTR_UID | FATTR_GID)) &&
+      fchownat(node->fd, "", valid & FATTR_UID ? in->uid : (uid_t)-1,
+               valid & FATTR_GID ? in->gid : (gid_t)-1,
+               AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW))
+    return -errno;
   if (valid & FATTR_SIZE) {
     struct handle *handle = NULL;
     if ((valid & FATTR_FH) && !(handle = get_handle(s, node, in->fh)))
@@ -453,7 +482,8 @@ static int lock_file(struct session *s, struct node *node, const struct fuse_lk_
         .end = lock.l_len ? (uint64_t)lock.l_start + lock.l_len - 1 : INT64_MAX};
     return sizeof(*out);
   }
-  if (!owner) {
+  bool fresh = !owner;
+  if (fresh) {
     if (s->owners >= HANDLES)
       return -ENOLCK;
     int fd = reopen(node->fd, O_RDWR);
@@ -470,8 +500,12 @@ static int lock_file(struct session *s, struct node *node, const struct fuse_lk_
     node->owners = owner;
     s->owners++;
   }
-  if (fcntl(owner->fd, F_OFD_SETLK, &lock))
-    return -errno;
+  if (fcntl(owner->fd, F_OFD_SETLK, &lock)) {
+    int error = errno;
+    if (fresh)
+      unlock_owner(s, node, in->owner);
+    return -error;
+  }
   if (type == F_UNLCK && !lock.l_start && !lock.l_len)
     unlock_owner(s, node, in->owner);
   return 0;
@@ -677,6 +711,9 @@ static int dispatch(struct session *s) {
   struct node *node = get_node(s, h->nodeid);
   if (!node)
     return -ESTALE;
+  int capacity = check_capacity(s, node, h->opcode);
+  if (capacity)
+    return capacity;
   switch (h->opcode) {
   case FUSE_LOOKUP:
     if (!component(data, size))
@@ -788,12 +825,12 @@ static int dispatch(struct session *s) {
   case FUSE_READDIR: {
     PARSE(read);
     struct handle *f = get_handle(s, node, in->fh);
-    if (!f || (f->dir != NULL) != (h->opcode == FUSE_READDIR))
+    if (!f || f->dir != (h->opcode == FUSE_READDIR))
       return -EBADF;
     if (in->size > MAX_IO || in->offset > INT64_MAX)
       return -EINVAL;
     if (f->dir)
-      return read_dir(s, node, f->dir, in, out);
+      return read_dir(s, node, f->fd, in, out);
     ssize_t result = pread(f->fd, out, in->size, in->offset);
     return result < 0 ? -errno : (int)result;
   }
@@ -919,7 +956,9 @@ int serve_session(int root, int channel) {
     return 1;
   for (;;) {
     struct pollfd fd = {.fd = channel, .events = POLLIN};
-    int available = poll(&fd, 1, s->waiting ? 10 : -1);
+    int available = poll(&fd, 1, !s->initialized ? 30000 : s->waiting ? 10 : -1);
+    if (!available && !s->initialized)
+      return 0;
     if (available < 0 && errno != EINTR)
       return 1;
     if (available > 0) {
