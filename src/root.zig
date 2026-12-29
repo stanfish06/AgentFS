@@ -1,4 +1,4 @@
-//! AgentFS: btrfs calls, the store of workspaces built on them, and its daemon.
+//! AgentFS: Linux filesystem calls, the store of workspaces built on them, and its daemon.
 
 pub const btrfs = @import("btrfs.zig");
 pub const changes = @import("changes.zig");
@@ -25,6 +25,7 @@ pub const sys = @import("sys.zig");
 pub const toml = @import("toml.zig");
 pub const tree = @import("tree.zig");
 pub const write = @import("write.zig");
+pub const xfs = @import("xfs.zig");
 pub const yaml = @import("yaml.zig");
 
 test {
@@ -53,5 +54,6 @@ test {
     _ = toml;
     _ = tree;
     _ = write;
+    _ = xfs;
     _ = yaml;
 }

@@ -9,7 +9,7 @@ pub const Error = error{
     AlreadyExists,
     Busy,
     InvalidArgument,
-    /// The path is not on btrfs, or the kernel lacks the call
+    /// The filesystem or kernel lacks the requested operation
     Unsupported,
     /// Source and destination are on different file systems
     CrossDevice,
@@ -24,6 +24,30 @@ pub const Error = error{
     Gone,
     Unexpected,
 };
+
+pub const Filesystem = enum(usize) { btrfs = 0x9123683e, xfs = 0x58465342 };
+
+/// struct statfs for the two 64-bit Linux targets. Only the magic is needed.
+const StatFs = extern struct { magic: usize, rest: [14]usize };
+
+pub fn filesystem(fd: linux.fd_t) Error!Filesystem {
+    var details: StatFs = undefined;
+    _ = try check(linux.syscall2(.fstatfs, @intCast(fd), @intFromPtr(&details)));
+    return switch (details.magic) {
+        @backingInt(Filesystem.btrfs) => .btrfs,
+        @backingInt(Filesystem.xfs) => .xfs,
+        else => error.Unsupported,
+    };
+}
+
+test "filesystem detection and reflink match the Linux ABI" {
+    const c = @import("kernel_headers");
+    try std.testing.expectEqual(@sizeOf(c.struct_statfs), @sizeOf(StatFs));
+    try std.testing.expectEqual(@offsetOf(c.struct_statfs, "f_type"), @offsetOf(StatFs, "magic"));
+    try std.testing.expectEqual(@as(usize, c.BTRFS_SUPER_MAGIC), @backingInt(Filesystem.btrfs));
+    try std.testing.expectEqual(@as(usize, c.XFS_SUPER_MAGIC), @backingInt(Filesystem.xfs));
+    try std.testing.expectEqual(@as(u32, c.FICLONE), ficlone);
+}
 
 /// Turn a raw system call result into a value or an error.
 pub fn check(rc: usize) Error!usize {
@@ -96,6 +120,7 @@ pub fn openBeneath(root: linux.fd_t, path: [:0]const u8) Error!linux.fd_t {
 
 pub const Stat = struct {
     inode: u64,
+    mount_id: u64,
     uid: linux.uid_t,
     gid: linux.gid_t,
     /// Type and permissions
@@ -122,10 +147,12 @@ pub fn stat(parent: linux.fd_t, name: [:0]const u8) Error!Stat {
         .SIZE = true,
         .NLINK = true,
         .MTIME = true,
+        .MNT_ID = true,
     };
     _ = try check(linux.statx(parent, name, flags, mask, &out));
     return .{
         .inode = out.ino,
+        .mount_id = out.mnt_id,
         .uid = out.uid,
         .gid = out.gid,
         .mode = out.mode,
@@ -174,16 +201,16 @@ pub fn setAttribute(fd: linux.fd_t, name: [:0]const u8, value: []const u8) Error
 
 /// Path of a file in an open folder, for calls that take no folder. The file itself can be
 /// of any type, and a link is not followed by the calls that start with "l".
-const ProcPath = struct {
+pub const ProcPath = struct {
     buffer: [linux.NAME_MAX + 32]u8 = undefined,
 
-    fn init(self: *ProcPath, folder: linux.fd_t, name: [:0]const u8) Error![:0]const u8 {
+    pub fn init(self: *ProcPath, folder: linux.fd_t, name: [:0]const u8) Error![:0]const u8 {
         return std.fmt.bufPrintSentinel(&self.buffer, "/proc/self/fd/{d}/{s}", .{ folder, name }, 0) catch error.NameTooLong;
     }
 };
 
-/// Names of the extended attributes of a file, without those only root can see.
-pub fn listAttributes(arena: std.mem.Allocator, folder: linux.fd_t, name: [:0]const u8) (Error || std.mem.Allocator.Error)![]const [:0]const u8 {
+/// Only a snapshot copies the daemon's trusted attributes. A merge must leave them alone.
+fn listAttributes(arena: std.mem.Allocator, folder: linux.fd_t, name: [:0]const u8, trusted: bool) (Error || std.mem.Allocator.Error)![]const [:0]const u8 {
     var path: ProcPath = .{};
     // XATTR_LIST_MAX
     const buffer = try arena.alloc(u8, 64 * 1024);
@@ -193,7 +220,7 @@ pub fn listAttributes(arena: std.mem.Allocator, folder: linux.fd_t, name: [:0]co
     while (at < filled) {
         const attribute = std.mem.span(@as([*:0]const u8, @ptrCast(buffer[at..].ptr)));
         at += attribute.len + 1;
-        if (!std.mem.startsWith(u8, attribute, "trusted.")) try names.append(arena, attribute);
+        if (trusted or !std.mem.startsWith(u8, attribute, "trusted.")) try names.append(arena, attribute);
     }
     return names.items;
 }
@@ -215,8 +242,8 @@ pub fn sameAttributes(gpa: std.mem.Allocator, folder_a: linux.fd_t, a: [:0]const
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    const names = try listAttributes(arena, folder_a, a);
-    if (names.len != (try listAttributes(arena, folder_b, b)).len) return false;
+    const names = try listAttributes(arena, folder_a, a, false);
+    if (names.len != (try listAttributes(arena, folder_b, b, false)).len) return false;
     for (names) |name| {
         const value = try attributeOf(arena, folder_a, a, name) orelse return false;
         const other = try attributeOf(arena, folder_b, b, name) orelse return false;
@@ -244,7 +271,7 @@ pub fn sameContent(gpa: std.mem.Allocator, folder_a: linux.fd_t, a: [:0]const u8
             return std.mem.eql(u8, targets[0][0..one], targets[1][0..two]);
         },
         linux.S.IFREG => {},
-        else => return true,
+        else => return x.device == y.device,
     }
     if (x.size != y.size) return false;
     const one = try openFile(folder_a, a);
@@ -262,12 +289,16 @@ pub fn sameContent(gpa: std.mem.Allocator, folder_a: linux.fd_t, a: [:0]const u8
     }
 }
 
-const ficlone: u32 = 0x40049409;
+pub const ficlone: u32 = 0x40049409;
 
 /// Make `b` the same as `a`, without its attributes. A file shares its data on disk with
 /// the original, and a folder stays empty.
 pub fn copy(gpa: std.mem.Allocator, folder_a: linux.fd_t, a: [:0]const u8, folder_b: linux.fd_t, b: [:0]const u8) (Error || std.mem.Allocator.Error)!void {
-    const found = try stat(folder_a, a);
+    return copyEntry(gpa, folder_a, a, folder_b, b, try stat(folder_a, a), .allow_copy);
+}
+
+/// A snapshot must fail if clone support is missing. A merge may copy the bytes instead.
+pub fn copyEntry(gpa: std.mem.Allocator, folder_a: linux.fd_t, a: [:0]const u8, folder_b: linux.fd_t, b: [:0]const u8, found: Stat, mode: enum { reflink, allow_copy }) (Error || std.mem.Allocator.Error)!void {
     switch (found.mode & linux.S.IFMT) {
         linux.S.IFDIR => return makeDir(folder_b, b),
         linux.S.IFLNK => {
@@ -290,7 +321,7 @@ pub fn copy(gpa: std.mem.Allocator, folder_a: linux.fd_t, a: [:0]const u8, folde
     defer close(to);
     _ = check(linux.ioctl(to, ficlone, @intCast(from))) catch |err| switch (err) {
         // btrfs shares no data between a file with checksums and one without (chattr +C)
-        error.InvalidArgument, error.Unsupported, error.CrossDevice => return copyData(gpa, from, to),
+        error.InvalidArgument, error.Unsupported, error.CrossDevice => return if (mode == .reflink) err else copyData(gpa, from, to),
         else => return err,
     };
 }
@@ -307,7 +338,10 @@ fn copyData(gpa: std.mem.Allocator, from: linux.fd_t, to: linux.fd_t) (Error || 
 
 /// Give `b` the owner, permissions and extended attributes of `a`.
 pub fn copyAttributes(gpa: std.mem.Allocator, folder_a: linux.fd_t, a: [:0]const u8, folder_b: linux.fd_t, b: [:0]const u8) (Error || std.mem.Allocator.Error)!void {
-    const from = try stat(folder_a, a);
+    return copyEntryAttributes(gpa, folder_a, a, folder_b, b, try stat(folder_a, a), false);
+}
+
+pub fn copyEntryAttributes(gpa: std.mem.Allocator, folder_a: linux.fd_t, a: [:0]const u8, folder_b: linux.fd_t, b: [:0]const u8, from: Stat, trusted: bool) (Error || std.mem.Allocator.Error)!void {
     _ = try check(linux.fchownat(folder_b, b, from.uid, from.gid, linux.AT.SYMLINK_NOFOLLOW));
     // A new owner clears some permissions, so they come second. A link has none.
     if (from.mode & linux.S.IFMT != linux.S.IFLNK) {
@@ -318,8 +352,8 @@ pub fn copyAttributes(gpa: std.mem.Allocator, folder_a: linux.fd_t, a: [:0]const
     const arena = scratch.allocator();
     var path: ProcPath = .{};
     const target = try path.init(folder_b, b);
-    const names = try listAttributes(arena, folder_a, a);
-    for (try listAttributes(arena, folder_b, b)) |old| {
+    const names = try listAttributes(arena, folder_a, a, trusted);
+    for (try listAttributes(arena, folder_b, b, trusted)) |old| {
         for (names) |name| {
             if (std.mem.eql(u8, name, old)) break;
         } else _ = try check(linux.lremovexattr(target, old));
