@@ -193,7 +193,8 @@ fn call(init: std.process.Init, args: Arguments, socket: [:0]const u8) !u8 {
         answer.items.len += count;
     }
     var buffer: [4096]u8 = undefined;
-    var stdout: std.Io.File.Writer = .init(.stdout(), init.io, &buffer);
+    // A shell can share one redirected log between several commands.
+    var stdout: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &buffer);
     try stdout.interface.writeAll(answer.items);
     try stdout.interface.flush();
     return if (std.mem.startsWith(u8, answer.items, "{\"ok\":true")) 0 else 1;

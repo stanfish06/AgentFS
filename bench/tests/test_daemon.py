@@ -444,6 +444,18 @@ def test_command_line(daemon: Daemon) -> None:
     assert run("views", "w", "--uid", "1").returncode == 2
 
 
+def test_command_line_preserves_shared_log_offset(daemon: Daemon, tmp_path: Path) -> None:
+    daemon.call("create")
+    command = [AGENTFS, "--socket", daemon.socket, "workspaces"]
+    reply = subprocess.check_output(command, timeout=10)
+    log = tmp_path / "session.log"
+    with log.open("wb", buffering=0) as output:
+        output.write(b"before\n")
+        subprocess.run(command, stdout=output, check=True, timeout=10)
+        output.write(b"after\n")
+    assert log.read_bytes() == b"before\n" + reply + b"after\n"
+
+
 def test_one_daemon_per_store(daemon: Daemon) -> None:
     command = [AGENTFS, "serve", "--store", daemon.store, "--socket", "/run/agentfs-second.sock"]
     second = subprocess.run(command, capture_output=True, text=True, timeout=10, check=False)
