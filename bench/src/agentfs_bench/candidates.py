@@ -316,6 +316,17 @@ CANDIDATES: dict[str, type[Candidate]] = {
 }
 
 
+class PlainDirectory(PlainCopy):
+    """Build control with private file data in ordinary directories on each filesystem."""
+
+    name = "plain-directory"
+
+    def open(self, view: str) -> Path:
+        dest = self._view(view)
+        subprocess.run(["cp", "-a", "--reflink=never", "--", self._base, dest], check=True)
+        return dest
+
+
 class XfsReflinks(PlainCopy):
     """Copy the tree with the same strict XFS clone implementation used by the daemon."""
 

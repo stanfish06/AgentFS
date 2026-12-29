@@ -85,11 +85,12 @@ def distribution(values: list[float]) -> str:
 
 
 class Summary:
-    def __init__(self) -> None:
+    def __init__(self, build_controls: dict[str, str] | None = None) -> None:
         self.rows: dict[tuple[str, str], dict[str, list[float]]] = defaultdict(
             lambda: defaultdict(list)
         )
         self.backends: list[str] = []
+        self.build_controls = build_controls or {}
 
     def add(self, sample: Observation) -> None:
         if sample.backend not in self.backends:
@@ -125,6 +126,11 @@ class Summary:
             "Each repeat and history depth starts with a first burst (step 0). Later bursts "
             "cover the remaining steps. Caches can be warm even on the first burst.",
             "",
+            "Plain directory controls use separate file copies on the same filesystem. "
+            "They run the same edits and Git commands and time only builds and executable tests. "
+            "Build overhead is the percentage change in mean build time from that filesystem's "
+            "control at the same agent count and layout. Negative values mean faster builds.",
+            "",
             "Daemon checkpoint time ends at the reply. The next request on that connection "
             "includes the wait for the change log to drain. Burst throughput includes that wait. "
             "Native snapshot and reflink times come from bench-driver. "
@@ -156,6 +162,18 @@ class Summary:
                 ]
             cells = [distribution(row[key]) if key in row else "" for key in self.backends]
             lines.append(f"| {metric} | {' | '.join(cells)} |")
+            if metric == "build (ms)" and self.build_controls:
+                overhead: list[str] = []
+                for backend in self.backends:
+                    baseline = row.get(self.build_controls.get(backend, ""), [])
+                    samples = row.get(backend, [])
+                    # Partial runs can have an extra repeat for just one side of a pair.
+                    if baseline and len(samples) == len(baseline) and fmean(baseline) > 0:
+                        delta = 100 * (fmean(samples) / fmean(baseline) - 1)
+                        overhead.append(f"{delta:+.2f}")
+                    else:
+                        overhead.append("")
+                lines.append(f"| mean build overhead (%) | {' | '.join(overhead)} |")
         pending = path.with_suffix(".new")
         pending.write_text("\n".join(lines) + "\n")
         pending.replace(path)

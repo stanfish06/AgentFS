@@ -81,3 +81,30 @@ def test_burst_rows_restart_each_repeat_without_duplicating_all_samples(tmp_path
     assert "| checkpoint (ms) | 6.000 / 5.000 / 11.000 / 11.000 (6) |" in text
     assert "| checkpoint, first burst (ms) | 10.000 / 9.000 / 11.000 / 11.000 (2) |" in text
     assert "| checkpoint, later bursts (ms) | 4.000 / 3.000 / 7.000 / 7.000 (4) |" in text
+
+
+def test_build_overhead_pairs_the_same_filesystem_and_completed_repeats(tmp_path: Path) -> None:
+    report = Summary({"xfs": "xfs control", "btrfs": "btrfs control"})
+    sample = Observation(
+        backend="xfs",
+        workload="project",
+        agents=8,
+        layout="independent",
+        repeat=1,
+        metric="build",
+        unit="ms",
+        value=110,
+    )
+    for name, duration in [
+        ("xfs", 110),
+        ("btrfs", 180),
+        ("xfs control", 100),
+        ("btrfs control", 200),
+    ]:
+        report.add(sample.model_copy(update={"backend": name, "value": duration}))
+    path = tmp_path / "report.md"
+    report.write(path, "test VM", complete=True)
+    assert "| mean build overhead (%) | +10.00 | -10.00 |  |  |" in path.read_text()
+    report.add(sample.model_copy(update={"repeat": 2}))
+    report.write(path, "test VM", complete=False)
+    assert "| mean build overhead (%) |  | -10.00 |  |  |" in path.read_text()

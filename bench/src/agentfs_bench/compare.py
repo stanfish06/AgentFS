@@ -22,6 +22,7 @@ from agentfs_bench.__main__ import Log
 from agentfs_bench.candidates import (
     Candidate,
     DaemonViews,
+    PlainDirectory,
     Snapshots,
     XfsOverlay,
     XfsReflinks,
@@ -30,9 +31,12 @@ from agentfs_bench.candidates import (
 from agentfs_bench.comparison import SAMPLE_SECONDS, Comparison, Observation, Summary, Trial
 from agentfs_bench.sources import BENCH, Workspace
 
+CONTROLS = {"btrfs": "Btrfs plain directory", "xfs": "XFS plain directory"}
 BACKENDS: dict[str, tuple[str, type[Candidate]]] = {
     "Btrfs daemon": ("btrfs", DaemonViews),
+    CONTROLS["btrfs"]: ("btrfs", PlainDirectory),
     "XFS daemon": ("xfs", DaemonViews),
+    CONTROLS["xfs"]: ("xfs", PlainDirectory),
     "Btrfs snapshot": ("btrfs", Snapshots),
     "XFS reflink": ("xfs", XfsReflinks),
     "XFS overlay": ("xfs", XfsOverlay),
@@ -45,7 +49,7 @@ RUNNER = "system.slice/agentfs-run.service"
 
 
 def select(
-    config: Comparison, *, dm_thin: bool, dm_only: bool
+    config: Comparison, *, dm_thin: bool, dm_only: bool, controls_only: bool = False
 ) -> dict[str, tuple[str, type[Candidate]]]:
     names = (
         list(config.backends) if config.backends else [n for n in BACKENDS if n != "XFS dm-thin"]
@@ -55,6 +59,8 @@ def select(
         raise ValueError(f"unknown backends {sorted(unknown)}, choose from {list(BACKENDS)}")
     if dm_only:
         names = ["XFS dm-thin"]
+    if controls_only:
+        names = list(CONTROLS.values())
     if dm_thin and "XFS dm-thin" not in names:
         names.append("XFS dm-thin")
     return {name: BACKENDS[name] for name in names}
@@ -77,6 +83,8 @@ def trials(config: Comparison, backends: dict[str, tuple[str, type[Candidate]]])
                     )
         order = names if repeat % 2 else names[::-1]
         for name in order:
+            if backends[name][1] == PlainDirectory:
+                continue
             yield Trial(
                 backend=name, workload="branch", agents=1, layout="independent", repeat=repeat
             )
@@ -206,6 +214,9 @@ def measure(
     before_setup: int,
     log: Callable[[str], None],
 ) -> Iterator[Observation]:
+    if isinstance(made, PlainDirectory):
+        yield from work.project(made, trial, config, workspace)
+        return
     made.flush()
     loaded = allocated(made.root)
     initial = memory(group)
@@ -277,7 +288,12 @@ def run(
     out: Path,
 ) -> None:
     log = Log(out / "run.log")
-    summary = Summary()
+    controls = {
+        name: CONTROLS[kind]
+        for name, (kind, backend) in backends.items()
+        if backend != PlainDirectory and CONTROLS[kind] in backends
+    }
+    summary = Summary(controls)
     host = f"Linux {platform.release()}, {platform.machine()}, {os.cpu_count()} CPUs."
     log(f"{host} Results in {out}")
     complete = False
@@ -293,6 +309,7 @@ def run(
             "sample_seconds": SAMPLE_SECONDS,
             "mounts": devices,
             "backends": list(backends),
+            "build_controls": controls,
         }
         if "btrfs" in devices:
             options = devices["btrfs"]["options"].split(",")
@@ -327,7 +344,7 @@ def run(
                     subprocess.run(["sync", "-f", root], check=True)
                     before_setup = allocated(root)
                     source = volume / "source"
-                    if kind == "btrfs":
+                    if kind == "btrfs" and backend != PlainDirectory:
                         driver.create(source)
                     else:
                         source.mkdir()
@@ -342,7 +359,7 @@ def run(
                         made.close()
                 summary.write(out / "report.md", host, complete=False)
         complete = True
-        log("All trials passed their restore checks")
+        log("All trials passed their checks")
     except BaseException as error:
         log(f"stopped: {error!r}")
         raise
@@ -362,9 +379,14 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dm-thin", action="store_true", help="include XFS on a fresh dm-thin pool")
     mode.add_argument("--dm-thin-only", action="store_true", help="run only the dm-thin arm")
+    mode.add_argument(
+        "--controls-only", action="store_true", help="run only plain directory builds and tests"
+    )
     args = parser.parse_args()
     config = Comparison.load(args.config)
-    backends = select(config, dm_thin=args.dm_thin, dm_only=args.dm_thin_only)
+    backends = select(
+        config, dm_thin=args.dm_thin, dm_only=args.dm_thin_only, controls_only=args.controls_only
+    )
     if args.plan:
         for trial in trials(config, backends):
             print(trial.model_dump_json())

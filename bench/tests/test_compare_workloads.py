@@ -6,8 +6,10 @@ from pathlib import Path
 
 import pytest
 
+from agentfs_bench.candidates import PlainDirectory
 from agentfs_bench.compare import (
     BACKENDS,
+    CONTROLS,
     MIB,
     memory,
     peak_memory,
@@ -33,6 +35,29 @@ def test_every_backend_gets_identical_trials() -> None:
         assert len(projects) == len(config.agents) * len(config.layouts) * config.repeats
     histories = [t for t in plan if t.workload == "history"]
     assert {t.backend for t in histories} == {"Btrfs daemon", "XFS daemon"}
+
+
+def test_directory_controls_only_run_the_project_and_keep_independent_files(tmp_path: Path) -> None:
+    config = Comparison.load(PROFILE)
+    controls = select(config, dm_thin=False, dm_only=False, controls_only=True)
+    assert set(controls) == set(CONTROLS.values())
+    plan = list(trials(config, controls))
+    assert len(plan) == len(controls) * len(config.agents) * len(config.layouts) * config.repeats
+    assert all(t.workload == "project" for t in plan)
+    source = tmp_path / "base"
+    source.mkdir()
+    seed(source, config, plan[0])
+    made = PlainDirectory(tmp_path)
+    try:
+        made.load(source)
+        left, right = made.open("left"), made.open("right")
+        edit(left, 0, 1, config)
+        status(left, 0)
+        for clean in [right, source]:
+            assert not git(clean, "status", "--porcelain=v1")
+            assert not (left / "main.c").samefile(clean / "main.c")
+    finally:
+        made.close()
 
 
 def test_concurrent_edits_keep_the_same_git_base_for_every_backend(tmp_path: Path) -> None:

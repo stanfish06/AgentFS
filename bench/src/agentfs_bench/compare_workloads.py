@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from agentfs_bench.candidates import Candidate, Checkpoint, DaemonViews
+from agentfs_bench.candidates import Candidate, Checkpoint, DaemonViews, PlainDirectory
 from agentfs_bench.comparison import Comparison, Observation, Trial
 from agentfs_bench.sources import Workspace
 from agentfs_bench.workloads import timed
@@ -149,6 +149,10 @@ def project(
     places = {name: made.open(name) for name in dict.fromkeys(views)}
     paths = [places[name] for name in views]
     indexes = {view: threading.Lock() for view in places.values()}
+    control = isinstance(made, PlainDirectory)
+    if control:
+        # Settle fixture copies before compiling. Each view has its own Git index and target.
+        made.flush()
 
     def build(agent: int) -> None:
         command = ["cc", "-O2", "-include", f"a{agent}/value.h", "main.c", "-o", f"target/t{agent}"]
@@ -171,6 +175,10 @@ def project(
                 ),
             }
             for metric, task in tasks.items():
+                if control and metric not in {"build", "test"}:
+                    # Keep the same edits and Git state between builds on both paths.
+                    burst(pool, trial.agents, task)
+                    continue
                 times, _ = burst(pool, trial.agents, lambda a, task=task: timed(lambda: task(a)))
                 for agent, seconds in enumerate(times):
                     yield Observation(
@@ -181,10 +189,13 @@ def project(
                         unit="ms",
                         value=seconds * 1000,
                     )
-            saved, samples = checkpoint_burst(pool, made, views, trial, step)
-            yield from samples
-            first = first or saved[0]
+            if not control:
+                saved, samples = checkpoint_burst(pool, made, views, trial, step)
+                yield from samples
+                first = first or saved[0]
 
+    if control:
+        return
     assert first is not None
     # An early state must survive later edits. Restoring must discard the executable.
     restored = made.restore(first, "restored")
