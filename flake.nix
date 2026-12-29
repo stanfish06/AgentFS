@@ -91,6 +91,7 @@
               clang-tools
               curl
               git
+              go
               lefthook
               nixfmt
               ruff

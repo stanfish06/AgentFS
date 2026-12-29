@@ -40,6 +40,7 @@ Sandboxes get a mounted folder and no other access to the store or the daemon.
 | `src/` | Zig | The daemon, its command line client and the system calls below them |
 | `bench/` | Python and Zig | The comparison of mechanisms, the checks behind D8 to D10 and the tests of the daemon |
 | `viewfs/` | C and Linux FUSE | Mount helper and file service for one view |
+| `fileapi/` | Go | View-scoped file operations over Unix sockets and optional HTTPS |
 
 ## Contracts
 

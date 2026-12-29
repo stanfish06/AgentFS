@@ -15,6 +15,10 @@
     {
       "path": "viewfs",
       "stack": "C and Linux FUSE"
+    },
+    {
+      "path": "fileapi",
+      "stack": "Go"
     }
   ]
 }
