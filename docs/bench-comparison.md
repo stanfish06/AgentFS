@@ -25,7 +25,9 @@ The first comparison exercises every concurrency level with a small tree. The se
 
 The shared profile runs only the two daemons at 8 and 16 agents. Each writer still commits its own edits. The `shared` layout then sends one checkpoint per agent. In `shared-once`, a coordinator sends one request after every writer stops. Compare the time for the entire checkpoint round and account for the different numbers of saved versions.
 
-Each run gets a new directory under `bench/results/`. A trial enters `results.jsonl` only after verification and cleanup. Check for a completed `report.md` and a successful process exit. `run.log` has heartbeats and progress. `system.json` records the guest, mount options and backend order. The VM discards its disks when it exits.
+Each run gets a new directory under `bench/results/`. A trial enters `results.jsonl` only after verification and cleanup. Check for a completed `report.md` and a successful process exit. `system.json` records the guest, mount options and backend order.
+
+Match UTC trial times in `run.log` to `host-load.csv` in the `.vm/runs/` directory printed at launch. Each 30-second heartbeat records the CPU count and the host’s one-, five- and fifteen-minute load averages. These include the VM itself. Check plain-directory times across repeats before attributing a change to the filesystem.
 
 ## Workloads
 

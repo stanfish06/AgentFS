@@ -27,8 +27,14 @@ USE_TMPDIR=1 TMPDIR="$AGENTFS_JOB" timeout --kill-after=10 "$VM_TIMEOUT" ./resul
 vm=$!
 trap 'kill "$vm" 2>/dev/null || true' INT TERM EXIT
 (
+  # Match changes in host load to the guest's UTC trial log.
+  printf 'utc,cpus,load1,load5,load15\n' >&3
+  cpus=$(nproc)
   while kill -0 "$vm" 2>/dev/null; do
-    printf 'vm %s %s ' "$vm" "$(date -u +%T)"
+    now=$(date -u +%FT%TZ)
+    read -r one five fifteen _ </proc/loadavg
+    printf '%s,%s,%s,%s,%s\n' "$now" "$cpus" "$one" "$five" "$fifteen" >&3
+    printf 'vm %s %s ' "$vm" "${now:11:8}"
     if [[ -s output.log ]]; then
       tail -c 240 output.log | tr '\r' '\n' | tail -n 1
     else
@@ -37,7 +43,7 @@ trap 'kill "$vm" 2>/dev/null || true' INT TERM EXIT
     echo
     sleep 30
   done
-) >&2 &
+) >&2 3>host-load.csv &
 heartbeat=$!
 code=0
 wait "$vm" || code=$?
