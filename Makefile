@@ -111,7 +111,7 @@ guest-preflight: ## Verify nested KVM, guest devices, runtimes and images
 	VM_PROFILE=vm-clients VM_USER=root scripts/vm.sh 'set -eu; \
 		for dev in kvm fuse vhost-vsock; do test -c /dev/$$dev || { echo "missing /dev/$$dev"; exit 1; }; done; \
 		test -s "$$AGENTFS_GUEST_CLOSURE"; test -s "$$KATA_ASSETS/vmlinux.container"; \
-		test -s "$$KATA_CONFIG"; ctr --version; kata-runtime --version; firecracker --version; \
+		test -s "$$KATA_CONFIG"; ctr --version; kata-runtime --version; "$$KATA_CLH" --version; firecracker --version; \
 		kata-runtime check'
 
 checks-vm: build ## Run the correctness checks in the test VM, as a user and as root
@@ -153,12 +153,14 @@ compare-vm: build ## Compare Btrfs and XFS (CONFIG=compare.toml for full, ARGS=-
 		.venv/bin/python -m agentfs_bench.compare --config $(or $(CONFIG),compare-quick.toml) $(ARGS)'
 
 GUEST_FS ?= btrfs
+KATA_VMM ?= qemu
 compare-guests: build ## Compare native, virtio-fs and guest FUSE requests (GUEST_FS=xfs, SAMPLES=100)
-checks-guests: build ## Share a Btrfs or XFS view between Kata and Firecracker (GUEST_FS=xfs)
+checks-guests: build ## Share a view between Kata and Firecracker (GUEST_FS=btrfs|xfs, KATA_VMM=qemu|clh)
 compare-guests checks-guests:
 	@case "$(GUEST_FS)" in btrfs|xfs) ;; *) echo "GUEST_FS must be btrfs or xfs"; exit 2;; esac
+	@case "$(KATA_VMM)" in qemu|clh) ;; *) echo "KATA_VMM must be qemu or clh"; exit 2;; esac
 	@if [[ "$@" == compare-guests ]]; then \
 		[[ "$(SAMPLES)" =~ ^([1-9][0-9]{0,2}|1000)$$ ]] || { echo "set SAMPLES to 1..1000"; exit 2; }; fi
 	VM_PROFILE=vm-clients VM_USER=root VM_TIMEOUT=15m scripts/vm.sh 'set -eu; scripts/guest-image.sh; \
-		cd bench && AGENTFS_VOLUME=$(if $(filter xfs,$(GUEST_FS)),/xfs,/store) \
+		cd bench && KATA_VMM=$(KATA_VMM) AGENTFS_VOLUME=$(if $(filter xfs,$(GUEST_FS)),/xfs,/store) \
 		GUEST_SAMPLES=$(if $(filter compare-guests,$@),$(SAMPLES),0) .venv/bin/python -u guests.py'

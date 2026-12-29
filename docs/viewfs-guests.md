@@ -20,9 +20,10 @@ zig-out/bin/viewfs serve "$view" "unix:$run/view.sock" \
 | --- | --- |
 | Host | Run `zig-out/bin/viewfs mount /mnt/project unix:/run/agentfs/demo/view.sock` in a separate process. The mountpoint must exist. |
 | Kata with QEMU | A kernel vsock connection comes from the CID assigned by the runtime. Multiple allowed CIDs can share the same broker port. |
+| Kata with Cloud Hypervisor | Read the vsock path assigned to this sandbox by [Kata](https://github.com/kata-containers/kata-containers/blob/3.32.0/src/runtime/virtcontainers/clh.go#L1651-L1656). For a path ending in `clh.sock`, pass `unix:/full/path/to/clh.sock_4520` to the broker. [Cloud Hypervisor](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/main/docs/vsock.md) appends the destination port for guest connections. |
 | Standalone Firecracker | Set the VMM’s `vsock.uds_path` to `/run/agentfs/demo/fc.sock`. The [Firecracker vsock bridge](https://github.com/firecracker-microvm/firecracker/blob/main/docs/vsock.md) connects to the host socket with suffix `_4520`. Use a separate base path per VMM. |
 
-Inside either guest run `/bin/viewfs mount /workspace vsock:2:4520` as the trusted mount helper. Keep it running while the agent works. The guest kernel needs FUSE and virtio-vsock. The helper needs `/dev/fuse` and permission to mount. Run project commands as the view owner after the mount appears. The test uses UID 1000. A guest never needs access to the backing disk or the daemon socket.
+In each guest run `/bin/viewfs mount /workspace vsock:2:4520` as the trusted mount helper. Keep it running while the agent works. The guest kernel needs FUSE and virtio-vsock. The helper needs `/dev/fuse` and permission to mount. Run project commands as the view owner after the mount appears. The test uses UID 1000. A guest never needs access to the backing disk or the daemon socket.
 
 Protect the Unix sockets and control which runtime gets each allowed CID. Stop the listener before reusing an identity for another workspace. A broker can accept up to 64 simultaneous sessions. Each worker uses host credentials fixed by the view, irrespective of the UID in a request. The wire format is the little-endian Linux FUSE ABI with 128 KiB data requests.
 
@@ -40,14 +41,16 @@ Run inside `nix develop` after `make setup` on an x86-64 host with nested KVM en
 ```bash
 make guest-preflight
 make checks-viewfs
-make checks-guests
-make checks-guests GUEST_FS=xfs
-make compare-guests
-make compare-guests GUEST_FS=xfs
+for vmm in qemu clh; do
+  for fs in btrfs xfs; do
+    make checks-guests KATA_VMM="$vmm" GUEST_FS="$fs"
+    make compare-guests KATA_VMM="$vmm" GUEST_FS="$fs"
+  done
+done
 ```
 
-`make checks-viewfs` uses three local FUSE mounts. The guest targets build a temporary OCI root and read-only ext4 system image from the pinned Nix tools. An outer VM starts containerd, Kata with QEMU and standalone Firecracker. Check `.vm/runs/` for per-process logs.
+`make checks-viewfs` uses three local FUSE mounts. The guest targets build a temporary OCI root and read-only ext4 system image from the pinned Nix tools. An outer VM starts containerd, Kata and standalone Firecracker. The default is QEMU on Btrfs. Set `KATA_VMM=clh` for Cloud Hypervisor or `GUEST_FS=xfs` for an XFS workspace. Check `.vm/runs/` for per-process logs.
 
-The integration test writes through the Unix API before guest boot. A host process and two guest processes race for one filename. They test rename, reopen, POSIX locks, `flock` and the Git index. The VMs make two commits and run a build and test. The host kills Firecracker while it holds locks and boots a replacement. After all clients stop, the daemon captures and restores the project. Git must pass `fsck` and the configured `target` directory must be empty.
+The integration test writes through the Unix API before guest boot. A host process and two guest processes race for one filename. They test rename, reopen, POSIX locks, `flock` and the Git index. Both VMs read a live API edit. Kata commits it and Firecracker commits another edit. The API must reject a stale retry. The guests build and test, then the host kills Firecracker while it holds locks and boots a replacement. After all clients stop, the daemon captures and restores the project. Both commits must survive, Git must pass `fsck` and `target` must be empty.
 
 `make compare-guests` checks the native Kata mount against host locks separately. A result of `acquired` means both sides held an exclusive lock at the same time. It then measures host access, the host broker mount, native Kata virtio-fs and both guest broker mounts. Set `SAMPLES` from 1 to 1,000. Raw latencies and the native lock probe are in `bench/results/*-guests.json`.

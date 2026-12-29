@@ -145,6 +145,7 @@
                       AGENTFS_GUEST_PATH = pkgs.lib.makeBinPath guestTools;
                       KATA_ASSETS = "${pkgs.kata-runtime.kata-images}/share/kata-containers";
                       KATA_CONFIG = "${pkgs.kata-runtime}/share/defaults/kata-containers/configuration-qemu.toml";
+                      KATA_CLH = "${pkgs.cloud-hypervisor}/bin/cloud-hypervisor";
                     };
                 })
                 { nixpkgs.pkgs = pkgs; }

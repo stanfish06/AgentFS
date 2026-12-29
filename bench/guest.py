@@ -16,7 +16,7 @@ UID = 1000
 
 
 def connect() -> subprocess.Popen[bytes]:
-    # The broker authorizes the actual CID assigned by Kata after QEMU starts.
+    # The broker binds the sandbox's endpoint after the runtime assigns it.
     deadline = time.monotonic() + 45
     while time.monotonic() < deadline:
         relay = subprocess.Popen(["/bin/viewfs", "mount", str(ROOT), f"vsock:2:{PORT}"])
@@ -76,7 +76,7 @@ def exclusive(folder: Path, name: str) -> None:
         result = "won"
     except FileExistsError:
         result = "lost"
-    (folder / f"{name}.result").write_text(result)
+    publish(folder / f"{name}.result", result.encode())
 
 
 def assert_locked(path: Path) -> None:
@@ -268,6 +268,8 @@ def probe(name: str) -> None:
             assert_locked(ROOT / "guard")
             exclusive(ROOT, name)
         wait_for("project")
+        # The host API published this edit while both guests were mounted.
+        assert (ROOT / "source.py").read_bytes() == b"print(2)\n"
         if name == "kata":
             kata_work()
         else:

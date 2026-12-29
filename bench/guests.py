@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+import tomllib
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
@@ -23,12 +24,14 @@ HOST = RUN / "host"
 FILES = RUN / "user/files.sock"
 CONTAINERD = RUN / "containerd.sock"
 HYBRID = RUN / "fc.sock"
+KATA_VMM = os.environ.get("KATA_VMM", "qemu")
 
 
 class Guests(ExitStack):
     def __init__(self) -> None:
         super().__init__()
         self.children: dict[str, subprocess.Popen[bytes]] = {}
+        self.virtiofsd = ""
 
     def spawn(self, name: str, *command: Path | str) -> subprocess.Popen[bytes]:
         print(f"starting {name}")
@@ -60,10 +63,22 @@ class Guests(ExitStack):
                 raise TimeoutError(description)
             time.sleep(0.05)
 
-    def kata(self, baseline: Path) -> int:
+    def kata(self, baseline: Path) -> str:
+        if KATA_VMM not in ("qemu", "clh"):
+            raise ValueError("expected qemu or clh")
         config = RUN / "configuration.toml"
-        text = Path(os.environ["KATA_CONFIG"]).read_text()
-        config.write_text(text.replace('virtio_fs_cache = "auto"', 'virtio_fs_cache = "never"'))
+        source = Path(os.environ["KATA_CONFIG"]).with_name(f"configuration-{KATA_VMM}.toml")
+        text = source.read_text()
+        text, count = re.subn(r"(?m)^virtio_fs_cache\s*=.*$", 'virtio_fs_cache = "never"', text)
+        if count != 1:
+            raise RuntimeError("expected one Kata virtio_fs_cache setting")
+        hypervisor = tomllib.loads(text)["hypervisor"][KATA_VMM]
+        virtiofsd = hypervisor["virtio_fs_daemon"]
+        if KATA_VMM == "clh":
+            # The packaged configuration names a sibling of kata-runtime.
+            # Nix packages Cloud Hypervisor separately. Update the allowed path too.
+            text = text.replace(hypervisor["path"], os.environ["KATA_CLH"])
+        config.write_text(text)
         os.environ["KATA_CONF_FILE"] = str(config)
         self.spawn(
             "containerd",
@@ -98,23 +113,40 @@ class Guests(ExitStack):
             "/init",
             "kata",
         )
-        # Read the CID allocated to the sole inner QEMU in this private machine.
-        cids: set[int] = set()
+        # This test machine contains exactly one Kata sandbox. QEMU uses a kernel CID.
+        # Cloud Hypervisor listens on Kata's clh.sock and connects out via its port suffix.
+        endpoints: set[str] = set()
 
         def discover() -> bool:
+            if KATA_VMM == "clh":
+                for line in Path("/proc/net/unix").read_text().splitlines():
+                    if line.endswith("/clh.sock"):
+                        base = Path(line.split()[-1])
+                        if base.is_socket():
+                            endpoints.add(f"unix:{base}_{PORT}")
             for path in Path("/proc").glob("[0-9]*/cmdline"):
                 try:
                     args = path.read_bytes()
                 except (FileNotFoundError, ProcessLookupError):
                     continue
-                if b"qemu-system" in args.split(b"\0", 1)[0]:
-                    cids.update(int(v) for v in re.findall(rb"guest-cid=(\d+)", args))
-            return bool(cids)
+                binary = args.split(b"\0", 1)[0]
+                if KATA_VMM == "qemu" and b"qemu-system" in binary:
+                    for cid in re.findall(rb"guest-cid=(\d+)", args):
+                        endpoints.add(f"vsock:{int(cid)}:{PORT}")
+                if binary == os.fsencode(virtiofsd) and not self.virtiofsd:
+                    # Check the running server. Editing a config does not ensure Kata used it.
+                    caches = re.findall(rb"[\0,](?:--)?cache[=\0]([^\0,]+)", args)
+                    if caches != [b"never"]:
+                        raise RuntimeError(f"unexpected virtiofsd cache policy: {caches!r}")
+                    self.virtiofsd = subprocess.check_output(
+                        [virtiofsd, "--version"], text=True, timeout=5
+                    ).strip()
+            return bool(endpoints and self.virtiofsd)
 
-        self.wait("Kata guest CID", discover)
-        (cid,) = cids
-        print(f"Kata CID {cid}")
-        return cid
+        self.wait(f"Kata {KATA_VMM} endpoint and virtiofsd", discover)
+        (endpoint,) = endpoints
+        print(f"Kata {KATA_VMM} {endpoint}, {self.virtiofsd}, cache=never")
+        return endpoint
 
     def firecracker(self) -> None:
         config = RUN / "fc.json"
@@ -162,7 +194,7 @@ class Guests(ExitStack):
         )
         self.wait("application socket", FILES.is_socket)
 
-    def mount(self, view: Path, cid: int) -> None:
+    def mount(self, view: Path, kata_endpoint: str) -> None:
         endpoint = RUN / "view.sock"
         self.spawn(
             "broker",
@@ -171,7 +203,7 @@ class Guests(ExitStack):
             view,
             f"unix:{endpoint}",
             f"unix:{HYBRID}_{PORT}",
-            f"vsock:{cid}:{PORT}",
+            kata_endpoint,
         )
         self.wait("file broker", endpoint.is_socket)
         self.spawn("host", BIN / "viewfs", "mount", HOST, f"unix:{endpoint}")
@@ -216,6 +248,13 @@ def project(clients: Guests) -> None:
     assert winners == [(HOST / "winner").read_text()]
     print("Old descriptor, reopen, exclusive create and both host locks passed")
 
+    # Pass an API edit to both guests. Keep its revision for a late retry.
+    base = json.loads(files("stat", "source.py"))["revision"]
+    edited = files(
+        "edit", "source.py", "--revision", base, "--offset", "6", "--delete", "1", data=b"2"
+    )
+    revision = json.loads(edited)["revision"]
+    assert revision != base and (HOST / "source.py").read_bytes() == b"print(2)\n"
     (HOST / "project").touch()
     clients.wait("Git index owner", (HOST / "index-held").exists)
     lock = HOST / ".git/index.lock"
@@ -227,6 +266,14 @@ def project(clients: Guests) -> None:
         raise AssertionError("host acquired Kata's Git index lock")
     (HOST / "host-busy").touch()
     clients.wait("cross-VM Git commits, build and test", (HOST / "kata-blocked").exists)
+    try:
+        files("replace", "source.py", "--revision", revision, data=b"late write")
+    except subprocess.CalledProcessError as err:
+        assert b"412 Precondition Failed" in err.stderr and b"stale_revision" in err.stderr
+    else:
+        raise AssertionError("stale API writer replaced Firecracker's edit")
+    assert files("read", "source.py") == b"print(6 * 7)\n"
+    print("Both VMs saw the live socket edit and the API rejected the stale write")
     assert files("read", "target/result") == b"42\n"
     assert_locked(HOST / "guard")
     print("Kata and Firecracker committed, ran git fsck, built and tested")
@@ -264,6 +311,8 @@ def restore(daemon: Daemon) -> None:
     subprocess.run([*git, "fsck", "--full"], cwd=root, check=True, timeout=15)
     count = subprocess.check_output([*git, "rev-list", "--count", "HEAD"], cwd=root)
     assert count.strip() == b"2"
+    first = subprocess.check_output([*git, "show", "HEAD^:source.py"], cwd=root, timeout=15)
+    assert first == b"print(2)\n"
     print("Restored project with both Git commits and empty build directory")
 
 
@@ -324,10 +373,13 @@ def compare(clients: Guests, baseline: Path, samples: int) -> None:
         "kernel": os.uname().release,
         "bytes": 4096,
         "tracked": 64,
+        "kata_vmm": KATA_VMM,
+        "virtiofsd": clients.virtiofsd,
+        "virtio_fs_cache": "never",
         "kata_virtiofs_against_host_locks": locks,
         "samples_ns": trials,
     }
-    path = Path("results") / f"{time.strftime('%Y%m%d-%H%M%S')}-{filesystem}-guests.json"
+    path = Path("results") / f"{time.strftime('%Y%m%d-%H%M%S')}-{KATA_VMM}-{filesystem}-guests.json"
     path.parent.mkdir(exist_ok=True)
     with path.open("x") as output:
         json.dump(report, output, indent=2)
@@ -368,8 +420,7 @@ def main() -> None:
         )
         if samples:
             files("create", "samples", data=str(samples).encode())
-        cid = clients.kata(baseline)
-        clients.mount(view, cid)
+        clients.mount(view, clients.kata(baseline))
         clients.firecracker()
         if samples:
             compare(clients, baseline, samples)
