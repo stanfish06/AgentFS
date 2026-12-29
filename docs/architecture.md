@@ -266,3 +266,16 @@ handled Sealed at src/store.zig "pub fn finishCheckpoint"
 handled Durable at src/store.zig "pub fn sync"
 handled Recovering at src/freezer.zig "pub fn recover"
 ```
+
+Integrate explores a parent, child and common base with three possible contents for a file that has no automatic merge rule. Git may be busy. A conflict leaves the child’s version for resolution. The model tracks published versions, including an interruption after the parent is durable and before the child advances. Recovery rolls back the unfinished view. Tests exercise real file formats, Git and partial writes.
+
+```flow
+model Integrate
+handled Clean at src/rebase.zig "pub fn merge"
+handled GitBusy at src/rebase.zig "error.GitBusy"
+handled Unresolved at src/conflicts.zig "pub fn resolve"
+handled Rebasing at src/rebase.zig "pub fn rebase"
+handled Merging at src/rebase.zig "fn mergeInto"
+handled ParentSaved at src/edit.zig "pub fn finish"
+handled Repair at src/store.zig "pub fn mend"
+```
