@@ -10,7 +10,7 @@ PYTHON := $(CURDIR)/bench/.venv/bin/python
 
 .PHONY: help setup build docs models fmt lint test check volume volume-down volume-status volume-remove \
 	daemon fetch checks checks-vm checks-xfs-vm checks-viewfs storage-vm bench bench-quick bench-vm compare-vm \
-	guest-preflight checks-api bench-api checks-guests
+	guest-preflight checks-api checks-api-vm bench-api checks-guests
 
 help: ## List targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -86,6 +86,9 @@ checks-viewfs: ## Test the protocol and three local Linux FUSE mounts
 
 checks-api: ## Test local sockets, authenticated HTTPS and concurrent edits with the race detector
 	$(MAKE) -C fileapi check
+
+checks-api-vm: build ## Restart the local systemd service inside the disposable test VM
+	VM_USER=root scripts/vm.sh 'scripts/check-api-service.sh'
 
 bench-api: ## Measure persistent file requests with 1, 8 and 16 local clients
 	$(MAKE) -C fileapi bench
