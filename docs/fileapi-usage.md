@@ -4,7 +4,7 @@ An application can keep a connection to one workspace directory and work with fi
 
 ## Local service
 
-Run `make build` inside `nix develop`. This example creates an ordinary test directory owned by the current user. For a managed workspace, have the host expose just its live view at that path before starting the service. A directory created for this example has no AgentFS history of its own.
+Run `make build` inside `nix develop`. This example creates an ordinary directory owned by the current user. For checkpoints, follow the [managed view](#managed-view) example after installing the binary and service.
 
 ```bash
 view="$HOME/.local/share/agentfs/views/demo"
@@ -31,6 +31,31 @@ The `localhost` in the URL fills the HTTP host field. All bytes travel over the 
 
 To run in the foreground, use `zig-out/bin/agentfs-files serve --root "$view" --socket "$socket"`. Both paths must be absolute. Create the parent of `$socket` outside the view with mode 0700. Run as the unprivileged view owner. A second service cannot lock the same directory.
 
+## Managed view
+
+After [creating the demo workspace](development.md#try-the-daemon), use a separate instance for its main view. Run these commands in the shell with `$volume` and `AGENTFS_SOCKET` set. Keep the store private. The application only needs the file socket.
+
+```bash
+unit=agentfs-files@managed.service
+drop="$HOME/.config/systemd/user/$unit.d"
+view="$HOME/.local/share/agentfs/views/managed"
+mkdir -p "$drop" "$view"
+install -m 644 fileapi/managed.conf "$drop/"
+systemctl --user daemon-reload
+sudo mount --bind "$volume/mnt/store/workspaces/demo/views/main" "$view"
+systemctl --user start "$unit"
+export AGENTFS_FILES_SOCKET="$XDG_RUNTIME_DIR/agentfs-files-managed/files.sock"
+printf 'one' | "$HOME/.local/bin/agentfs-files" create note
+```
+
+The [mount condition](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#ConditionPathIsMountPoint=) skips startup when the bind mount is missing. Start the unit once the correct view is mounted. Stop it before unmounting or changing views. Once every other writer has stopped, the host can save the project.
+
+```bash
+systemctl --user stop "$unit"
+sudo umount "$view"
+agentfs checkpoint demo main "file service edit"
+```
+
 ## Requests
 
 Use a relative `path` query parameter, URL-encoded. The path `.` selects the root for `list` and `stat`. The API rejects parent traversal, symlink traversal and crossing into a different mount. Use regular files and directories.
@@ -52,7 +77,7 @@ Writes accept at most 4 MiB. The resulting file after a splice must also fit. Th
 
 ## Remote clients
 
-Only add TCP when an application needs remote access. Run a separate instance configuration with the same required local socket and all four network options. Use a dedicated client CA for this view. Every accepted client certificate gets the same file access. Keep keys and the socket outside the view.
+Only add TCP when an application needs remote access. Stop the socket-only process first. Start one process with the required private socket and all four network options. Both listeners see the same revisions and use the same writer lock. Use a dedicated client CA for this view. Every accepted client certificate gets the same file access. Keep keys and the socket outside the view.
 
 ```bash
 zig-out/bin/agentfs-files serve --root "$view" --socket "$socket" \
@@ -70,4 +95,6 @@ The listeners each admit 64 connections and share 16 active request slots. The A
 
 ## Verification
 
-`make checks-api` exercises Unix keep-alive, competing writes, TLS client authentication and the race detector. `make checks-api-vm` kills and restarts the installed user service in a throwaway guest. `make bench-api` measures stat, read, create and edit over persistent local connections at 1, 8 and 16 clients. Use `make bench-api-vm` to run the same service and clients on Btrfs and XFS inside one disposable VM. Set `SAMPLES` and `BYTES` to change requests per client and file size. The paired reports under `bench/results/fileapi-pair-*/` retain every latency. Both commands verify the payloads outside the timed calls.
+`make checks-api` exercises Unix keep-alive, competing writes over both transports, TLS client authentication and the race detector. `make checks-api-vm` kills and restarts the installed user service, checks a stale retry, then saves and restores a managed edit on both filesystems.
+
+`make bench-api` measures stat, read, create and edit over persistent local connections at 1, 8 and 16 clients. Use `make bench-api-vm` to run the same service and clients on Btrfs and XFS inside one disposable VM. Set `SAMPLES` and `BYTES` to change requests per client and file size. The paired reports under `bench/results/fileapi-pair-*/` retain every latency. Both commands verify the payloads outside the timed calls.

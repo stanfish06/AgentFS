@@ -9,6 +9,7 @@ Read `docs/fileapi-usage.md` (Local service, Requests, Remote clients).
 - `fileapi/main.go` runs the CLI. `fileapi/server.go` handles listeners, budgets and TLS.
 - `fileapi/http.go` validates requests. `fileapi/files.go` reads and publishes files through the Linux calls in `fileapi/paths_linux.go`.
 - `fileapi/http_test.go` and `fileapi/server_test.go` exercise the API and transports.
+- `fileapi/agentfs-files@.service` starts a socket-only service. The optional `fileapi/managed.conf` requires a mounted view.
 
 ## Rules
 
