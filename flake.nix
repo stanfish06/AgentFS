@@ -105,20 +105,57 @@
         };
       });
 
-      # Test disks belong to the disposable guest, never the host.
-      packages = forAll (pkgs: {
-        vm =
-          (nixpkgs.lib.nixosSystem {
-            modules = [
-              "${nixpkgs}/nixos/modules/virtualisation/qemu-vm.nix"
-              (import ./nix/vm.nix {
-                tools = benchTools pkgs ++ [ pkgs.lvm2 ];
-                env = benchEnv pkgs;
-              })
-              { nixpkgs.pkgs = pkgs; }
-            ];
-          }).config.system.build.vm;
-      });
+      # Only the multi-client test needs nested KVM and guest runtimes.
+      packages = forAll (
+        pkgs:
+        let
+          guestTools = with pkgs; [
+            bash
+            coreutils
+            gitMinimal
+            gnumake
+            python313
+            util-linux
+          ];
+          guestFiles = pkgs.closureInfo { rootPaths = guestTools; };
+          mkVm =
+            clients:
+            (nixpkgs.lib.nixosSystem {
+              modules = [
+                "${nixpkgs}/nixos/modules/virtualisation/qemu-vm.nix"
+                (import ./nix/vm.nix {
+                  inherit clients;
+                  tools =
+                    benchTools pkgs
+                    ++ [ pkgs.lvm2 ]
+                    ++ pkgs.lib.optionals clients (
+                      with pkgs;
+                      [
+                        containerd
+                        e2fsprogs
+                        firecracker
+                        kata-runtime
+                        iproute2
+                      ]
+                    );
+                  env =
+                    benchEnv pkgs
+                    // pkgs.lib.optionalAttrs clients {
+                      AGENTFS_GUEST_CLOSURE = "${guestFiles}/store-paths";
+                      AGENTFS_GUEST_PATH = pkgs.lib.makeBinPath guestTools;
+                      KATA_ASSETS = "${pkgs.kata-runtime.kata-images}/share/kata-containers";
+                      KATA_CONFIG = "${pkgs.kata-runtime}/share/defaults/kata-containers/configuration-qemu.toml";
+                    };
+                })
+                { nixpkgs.pkgs = pkgs; }
+              ];
+            }).config.system.build.vm;
+        in
+        {
+          vm = mkVm false;
+          vm-clients = mkVm true;
+        }
+      );
 
       formatter = forAll (pkgs: pkgs.nixfmt);
     };

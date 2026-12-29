@@ -1,6 +1,10 @@
 # Test VM: boots, formats its two test disks, runs one command from the
 # shared repo and powers off. scripts/vm.sh starts it.
-{ tools, env }:
+{
+  tools,
+  env,
+  clients,
+}:
 {
   config,
   lib,
@@ -19,12 +23,17 @@
     "quiet"
     "systemd.show_status=false"
   ];
+  boot.kernelModules = lib.optionals clients [
+    "fuse"
+    "vhost_vsock"
+  ];
   documentation.enable = false;
 
   virtualisation = {
     graphics = false;
     cores = 8;
-    memorySize = 8192; # MiB
+    memorySize = if clients then 12288 else 8192; # MiB
+    qemu.options = lib.optionals clients [ "-cpu host" ];
     diskImage = null; # root file system in memory, nothing kept between runs
     emptyDiskImages =
       map

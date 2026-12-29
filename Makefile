@@ -9,7 +9,8 @@ NAMESPACE := unshare --mount $(if $(filter 0,$(shell id -u)),,--user --map-root-
 PYTHON := $(CURDIR)/bench/.venv/bin/python
 
 .PHONY: help setup build docs models fmt lint test check volume volume-down volume-status volume-remove \
-	daemon fetch checks checks-vm checks-xfs-vm checks-viewfs storage-vm bench bench-quick bench-vm compare-vm
+	daemon fetch checks checks-vm checks-xfs-vm checks-viewfs storage-vm bench bench-quick bench-vm compare-vm \
+	guest-preflight
 
 help: ## List targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -78,6 +79,13 @@ checks: build ## Run the correctness checks on the mounted volume
 
 checks-viewfs: ## Test the protocol and three local Linux FUSE mounts
 	$(MAKE) -C viewfs check
+
+guest-preflight: ## Verify nested KVM, guest devices, runtimes and images
+	VM_PROFILE=vm-clients VM_USER=root scripts/vm.sh 'set -eu; \
+		for dev in kvm fuse vhost-vsock; do test -c /dev/$$dev || { echo "missing /dev/$$dev"; exit 1; }; done; \
+		test -s "$$AGENTFS_GUEST_CLOSURE"; test -s "$$KATA_ASSETS/vmlinux.container"; \
+		test -s "$$KATA_CONFIG"; ctr --version; kata-runtime --version; firecracker --version; \
+		kata-runtime check'
 
 checks-vm: build ## Run the correctness checks in the test VM, as a user and as root
 	scripts/vm.sh 'cd bench && unshare --user --map-root-user --mount .venv/bin/python -m pytest $(ARGS)'
