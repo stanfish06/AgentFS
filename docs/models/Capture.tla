@@ -60,13 +60,14 @@ Cleanup == /\ Recovering /\ phase' = "idle" /\ stopped' = {}
            /\ stage' = <<>> /\ cut' = Empty
            /\ UNCHANGED <<tree, saved, queue>>
 
+\* A queued request can start while idle, even under a stream of new writes.
 \* A started capture eventually advances or times out. Recovery must run.
 \* A client that never finishes its write can force timeout, not publication.
 Advance == /\ UNCHANGED <<backend, pending>>
-           /\ (PauseOne \/ Barrier \/ CopyFile \/ Seal \/ Publish
+           /\ (Start \/ PauseOne \/ Barrier \/ CopyFile \/ Seal \/ Publish
                \/ Reply \/ Interrupt \/ Cleanup)
 Next == Advance \/ (UNCHANGED backend /\
-         (Admit \/ FinishWrite \/ (UNCHANGED pending /\ (Request \/ Start))))
+         (Admit \/ FinishWrite \/ (UNCHANGED pending /\ Request)))
 Spec == Init /\ [][Next]_vars /\ WF_vars(Advance)
 
 Complete == /\ saved \in Content /\ queue \in 0..Depth /\ stopped \subseteq Writers
@@ -83,5 +84,6 @@ Publication ==
   /\ ((Durable /\ phase' = "idle") => saved' = cut)
   /\ ((Recovering /\ phase' = "idle") => saved' = saved /\ stopped' = {})
 SnapshotProperty == [][Publication]_vars
+QueueProgress == (Idle /\ queue > 0) ~> Draining
 CaptureCompletes == ~Idle ~> Idle
 ====
