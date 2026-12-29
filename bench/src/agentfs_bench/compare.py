@@ -122,8 +122,11 @@ def scratch(root: Path, kind: str) -> Generator[Path]:
         if f"/{parent.name}/" in Path("/proc/self/mountinfo").read_text():
             raise RuntimeError(f"leaving {parent} in place because a mount remains")
         if kind == "btrfs":
-            subprocess.run(["btrfs", "-q", "subvolume", "delete", "-R", folder], check=True)
-            # Removing the names is immediate. Wait for space reclamation before the next trial.
+            # Commit the whole batch now so cleanup need not wait for a periodic transaction.
+            subprocess.run(
+                ["btrfs", "-q", "subvolume", "delete", "--commit-after", "-R", folder], check=True
+            )
+            # Even after commit, space reclamation runs in the background.
             subprocess.run(["btrfs", "subvolume", "sync", root], check=True, capture_output=True)
         else:
             shutil.rmtree(folder)

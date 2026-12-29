@@ -20,8 +20,9 @@ printf '%s\n' "$1" >./command
 printf '%s\n' "${VM_USER:-dev}" >user
 nix build "$REPO#$VM_PROFILE" --out-link "$AGENTFS_JOB/result"
 
-# The VM writes logs even for jobs whose clients buffer their own output.
-timeout --kill-after=10 "$VM_TIMEOUT" ./result/bin/run-agentfs-vm \
+# Keep both disposable images in the new job directory. Without USE_TMPDIR
+# the NixOS launcher changes to a second temporary directory before creating them.
+USE_TMPDIR=1 TMPDIR="$AGENTFS_JOB" timeout --kill-after=10 "$VM_TIMEOUT" ./result/bin/run-agentfs-vm \
   </dev/null >console.log 2>&1 &
 vm=$!
 trap 'kill "$vm" 2>/dev/null || true' INT TERM EXIT
