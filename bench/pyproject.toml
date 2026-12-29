@@ -1,7 +1,7 @@
 [project]
 name = "agentfs-bench"
 version = "0.0.0"
-description = "Compares ways to branch and checkpoint a workspace on btrfs"
+description = "Compares ways to branch and checkpoint a workspace on Btrfs and XFS"
 requires-python = ">=3.13"
 dependencies = ["openpyxl", "pyarrow", "pydantic"]
 

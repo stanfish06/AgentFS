@@ -1,9 +1,14 @@
 # bench
 
-Compares ways to branch and checkpoint a workspace on btrfs, checks the behaviour the design rests on, and tests the daemon. Read `docs/testing.md` (Benchmark, Environment, Rules) and records D8 to D10 in `docs/design.md`.
+Compares ways to branch and checkpoint a workspace on Btrfs and XFS, checks the behaviour the design rests on, and tests the daemon. Read `docs/testing.md` (Benchmark, Environment, Rules) and records D8 to D10 in `docs/design.md`.
+
+Read `docs/bench-comparison.md` (Running, Workloads, Interpreting the report).
 
 ## Layout
 
+- `bench/compare.toml` and `bench/compare-quick.toml` configure the cross-filesystem trials. `bench/src/agentfs_bench/compare.py` schedules them, `bench/src/agentfs_bench/compare_workloads.py` verifies each workload, and `bench/src/agentfs_bench/comparison.py` writes the report.
+- `bench/guests.py` launches both runtimes. `bench/guest.py` runs in each guest.
+- `bench/tests/test_xfs.py` checks strict clones, metadata, races and recovery.
 - `bench/bench.toml`, `bench/quick.toml`: the options of a run.
 - `bench/driver.zig`, `bench/small_files.zig`: the program that makes the timed kernel calls and the small file load.
 - `bench/src/agentfs_bench/candidates.py`: the mechanisms behind one interface.
@@ -24,4 +29,4 @@ Compares ways to branch and checkpoint a workspace on btrfs, checks the behaviou
 - Time a kernel operation inside `bench/driver.zig`, not around the start of a process.
 - Every candidate runs the same workload code. A difference belongs in `candidates.py`.
 - Build a project only through `Workspace.run`, which shows each view at the same path. Build output is not reusable at another path.
-- A change to a candidate needs `make checks-vm` (D8, D9, D10).
+- A candidate change needs `make checks-vm`. Exercise XFS changes with `make checks-xfs-vm` and cross-filesystem workloads with `make compare-vm` (D8, D9, D10).
