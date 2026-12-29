@@ -19,6 +19,7 @@ flowchart LR
 | Layer | Tool | Covers | Command |
 | --- | --- | --- | --- |
 | Docs | agentdoc | Links, cited sections, decision IDs, route budget | `make docs` |
+| State models | agentdoc and TLC | Each invariant and temporal property, then every reachable state against the handler predicates in the architecture | `make models` |
 | Lint | zig fmt, ruff, ty, shellcheck, shfmt, nixfmt | Format, lint and types | `make lint` |
 | Unit | zig test | Struct layouts and request numbers against the kernel headers, path handling, adding up and merging lists of changes | `make test` |
 | Checks | pytest on real btrfs | The behaviour D8 to D10 rest on, and the daemon with real sandboxes | `make checks-vm` or `make checks` |

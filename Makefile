@@ -8,7 +8,7 @@ export AGENTFS_VOLUME ?= $(CURDIR)/.volume/mnt
 NAMESPACE := unshare --mount $(if $(filter 0,$(shell id -u)),,--user --map-root-user)
 PYTHON := $(CURDIR)/bench/.venv/bin/python
 
-.PHONY: help setup build docs fmt lint test check volume volume-down volume-status volume-remove \
+.PHONY: help setup build docs models fmt lint test check volume volume-down volume-status volume-remove \
 	daemon fetch checks checks-vm bench bench-quick bench-vm
 
 help: ## List targets
@@ -23,6 +23,14 @@ build: ## Build the Zig code
 
 docs: ## Check doc structure, links and decision references
 	agentdoc check --walk
+
+models: ## Check every TLA+ model and its code links, fail on unchecked pairs
+	@agentdoc check --json | python3 -c 'import json, pathlib, sys; \
+	  r = json.load(sys.stdin); print(json.dumps(r, indent=2)); \
+	  paths = pathlib.Path("docs/models"); \
+	  pairs = {str(p) for p in paths.glob("*.tla")}; \
+	  passed = {m["file"] for m in r.get("models", []) if m["status"] == "passed" and m["states"] > 0}; \
+	  sys.exit(0 if pairs and pairs == passed == {str(p.with_suffix(".tla")) for p in paths.glob("*.cfg")} and not r["errors"] else 1)'
 
 fmt: ## Format every file
 	zig fmt build.zig src bench/*.zig

@@ -230,3 +230,14 @@ Known risk: agents that force writes to disk queue on the volume's commit. arXiv
 4. Do agents see earlier states as a read-only folder or only through tools?
 5. Do views and file locks work the same in Kata microVMs over virtio-fs?
 6. What do agents do to files in real runs? Nobody has published such recordings (arXiv 2612.31379).
+
+## State models
+
+The Workspace model follows a main view and one reusable child name. It explores every edit of a file, Git and build output with two checkpoint IDs, including restore, discard and forget. A branch keeps the build, a restore starts without it, and a live base cannot be forgotten. Here discard releases a base reference. The child’s own checkpoint history is outside this model.
+
+```flow
+model Workspace
+handled New at src/store.zig "pub fn create"
+handled RootOnly at src/store.zig "pub fn checkpoint"
+handled WithChild at src/store.zig "pub fn restore"
+```
