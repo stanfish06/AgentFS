@@ -31,8 +31,9 @@ def space_check(volume: Path, config: Comparison) -> None:
 
 
 def git(view: Path, *args: str) -> str:
-    # Shared readers must not contend over Git's optional index refresh.
-    command = ["git", "--no-optional-locks", *args]
+    # Readers share an index. A detached repack could still remove loose
+    # objects during the next checkpoint after every commit has returned.
+    command = ["git", "--no-optional-locks", "-c", "maintenance.auto=false", *args]
     env = os.environ | {
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,

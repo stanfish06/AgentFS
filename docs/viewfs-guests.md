@@ -33,6 +33,7 @@ Protect the Unix sockets and control which runtime gets each allowed CID. Stop t
 - Coordinate same-file updates. Exclusive create and advisory locks work across the tested broker mounts. A final rename can overwrite another editor’s save. Direct writers do not acquire the [file service’s revision lock](fileapi-usage.md#requests).
 - End the mount session when a VM dies. The kernel drops its advisory locks. A Git lockfile is a directory entry. Check that its writer really stopped and inspect the repository before removing a stale lock. A new VM opens a new session.
 - Before checkpoint, branch, rebase or merge, stop all writers outside registered host cgroups and wait for outstanding I/O. Do the same before moving or retiring exported paths. Only attached host cgroups participate in the daemon’s freezer (D10). Restore into a fresh view and remount there.
+- Include background jobs in this pause. Git can continue repacking after the last commit returns. Run Git with [`-c maintenance.autoDetach=false`](https://git-scm.com/docs/git-config) to keep automatic maintenance in the foreground. Drain separately scheduled jobs too. A repack can remove objects during an XFS checkpoint walk.
 
 ## Verification
 

@@ -92,6 +92,21 @@ def test_concurrent_edits_keep_the_same_git_base_for_every_backend(tmp_path: Pat
         assert names == [f"agent {agent} step 7", "base"]
 
 
+def test_commits_leave_no_background_git_writer(tmp_path: Path) -> None:
+    config = Comparison.load(PROFILE)
+    trial = Trial(backend="XFS daemon", workload="project", agents=1, layout="shared", repeat=1)
+    seed(tmp_path, config, trial)
+    # Trigger packing at every commit. Run it in the foreground so the check
+    # would catch a new pack without racing a detached Git process.
+    git(tmp_path, "config", "maintenance.gc.enabled", "false")
+    git(tmp_path, "config", "maintenance.loose-objects.enabled", "true")
+    git(tmp_path, "config", "maintenance.loose-objects.auto", "-1")
+    git(tmp_path, "config", "maintenance.autoDetach", "false")
+    edit(tmp_path, 0, 1, config)
+    commit(tmp_path, 0, 1, threading.Lock())
+    assert not list((tmp_path / ".git/objects/pack").glob("*.pack"))
+
+
 def test_optional_block_backend_can_run_on_its_own() -> None:
     options = Comparison.load(PROFILE)
     default = select(options, dm_thin=False, dm_only=False)
