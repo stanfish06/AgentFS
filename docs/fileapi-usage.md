@@ -70,4 +70,4 @@ The listeners each admit 64 connections and share 16 active request slots. The A
 
 ## Verification
 
-`make checks-api` exercises Unix keep-alive, competing writes, TLS client authentication and the race detector. `make checks-api-vm` kills and restarts the installed user service in a throwaway guest. `make bench-api` measures stat, read, create and edit over persistent local connections at 1, 8 and 16 clients. Set `SAMPLES` and `BYTES` to change requests per client and file size. The JSON report in `bench/results/` retains each latency.
+`make checks-api` exercises Unix keep-alive, competing writes, TLS client authentication and the race detector. `make checks-api-vm` kills and restarts the installed user service in a throwaway guest. `make bench-api` measures stat, read, create and edit over persistent local connections at 1, 8 and 16 clients. Use `make bench-api-vm` to run the same service and clients on Btrfs and XFS inside one disposable VM. Set `SAMPLES` and `BYTES` to change requests per client and file size. The paired reports under `bench/results/fileapi-pair-*/` retain every latency. Both commands verify the payloads outside the timed calls.

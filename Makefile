@@ -10,7 +10,7 @@ PYTHON := $(CURDIR)/bench/.venv/bin/python
 
 .PHONY: help setup build docs models fmt lint test check volume volume-down volume-status volume-remove \
 	daemon fetch checks checks-vm checks-xfs-vm checks-viewfs storage-vm bench bench-quick bench-vm compare-vm \
-	guest-preflight checks-api checks-api-vm bench-api checks-guests compare-guests
+	guest-preflight checks-api checks-api-vm bench-api bench-api-vm checks-guests compare-guests
 
 help: ## List targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -90,8 +90,20 @@ checks-api: ## Test local sockets, authenticated HTTPS and concurrent edits with
 checks-api-vm: build ## Restart the local systemd service inside the disposable test VM
 	VM_USER=root scripts/vm.sh 'scripts/check-api-service.sh'
 
+SAMPLES ?= 100
+BYTES ?= 4096
 bench-api: ## Measure persistent file requests with 1, 8 and 16 local clients
 	$(MAKE) -C fileapi bench
+
+bench-api-vm: ## Measure Unix socket file requests on both disposable VM disks
+	@[[ "$(SAMPLES)" =~ ^[1-9][0-9]*$$ && "$(BYTES)" =~ ^[1-9][0-9]*$$ ]] || exit 2
+	$(MAKE) -C fileapi bench-build
+	scripts/vm.sh 'set -eu; mkdir -p bench/results; \
+		out=$$(mktemp -d bench/results/fileapi-pair-XXXXXXXX); echo "Results in $$out"; \
+		for disk in /store /xfs; do fs=$$(stat -f -c %T "$$disk"); echo "$$fs"; \
+		zig-out/bin/agentfs-files-bench -binary zig-out/bin/agentfs-files \
+			-results "$$disk" -samples $(SAMPLES) -bytes $(BYTES); \
+		cp "$$disk"/fileapi-*/report.json "$$out/$$fs.json"; done'
 
 guest-preflight: ## Verify nested KVM, guest devices, runtimes and images
 	VM_PROFILE=vm-clients VM_USER=root scripts/vm.sh 'set -eu; \
@@ -138,7 +150,6 @@ compare-vm: build ## Compare Btrfs and XFS (CONFIG=compare.toml for full, ARGS=-
 		.venv/bin/python -m agentfs_bench.compare --config $(or $(CONFIG),compare-quick.toml) $(ARGS)'
 
 GUEST_FS ?= btrfs
-SAMPLES ?= 100
 compare-guests: build ## Compare native, virtio-fs and guest FUSE requests (GUEST_FS=xfs, SAMPLES=100)
 checks-guests: build ## Share a Btrfs or XFS view between Kata and Firecracker (GUEST_FS=xfs)
 compare-guests checks-guests:
