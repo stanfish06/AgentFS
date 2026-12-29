@@ -3,7 +3,9 @@ SHELL := bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DEFAULT_GOAL := help
 
-export AGENTFS_VOLUME ?= $(CURDIR)/.volume/mnt
+export STORE_FS ?= btrfs
+export VOLUME_DIR ?= $(CURDIR)/.volume$(if $(filter xfs,$(STORE_FS)),/xfs)
+export AGENTFS_VOLUME ?= $(VOLUME_DIR)/mnt
 # Mounts need root or a user namespace of their own
 NAMESPACE := unshare --mount $(if $(filter 0,$(shell id -u)),,--user --map-root-user)
 PYTHON := $(CURDIR)/bench/.venv/bin/python
@@ -59,7 +61,7 @@ test: build ## Run unit and wire protocol tests
 
 check: docs lint test ## Docs, format, lint, types and unit tests
 
-volume: ## Create and mount the btrfs volume (asks for your sudo password)
+volume: ## Create and mount a development image (Btrfs by default, STORE_FS=xfs for XFS)
 	scripts/volume.sh up
 
 volume-down: ## Unmount the volume and keep its image
@@ -71,11 +73,11 @@ volume-status: ## Show the volume and the size of its image
 volume-remove: ## Delete the volume image, after a prompt
 	scripts/volume.sh remove
 
-daemon: build ## Run the daemon on the mounted volume (asks for your sudo password)
-	@mountpoint -q $(AGENTFS_VOLUME) || { echo "no volume at $(AGENTFS_VOLUME); run 'make volume'"; exit 1; }
-	mkdir -p $(AGENTFS_VOLUME)/store
-	sudo $(CURDIR)/zig-out/bin/agentfs serve --store $(AGENTFS_VOLUME)/store \
-		--socket $(CURDIR)/.volume/agentfs.sock --owner $(shell id -u)
+daemon: build ## Run the daemon on the mounted volume (STORE_FS=xfs for the XFS image)
+	@mountpoint -q "$(AGENTFS_VOLUME)" || { echo "no volume at $(AGENTFS_VOLUME); run 'make volume STORE_FS=$(STORE_FS)'"; exit 1; }
+	mkdir -p "$(VOLUME_DIR)" "$(AGENTFS_VOLUME)/store"
+	sudo "$(CURDIR)/zig-out/bin/agentfs" serve --store "$(AGENTFS_VOLUME)/store" \
+		--socket "$(VOLUME_DIR)/agentfs.sock" --owner $(shell id -u)
 
 checks: build ## Run the correctness checks on the mounted volume
 	@mountpoint -q $(AGENTFS_VOLUME) || { echo "no volume at $(AGENTFS_VOLUME); run 'make volume'"; exit 1; }
@@ -120,11 +122,12 @@ checks-xfs-vm: build ## Run the daemon and XFS checks in the test VM
 	VM_USER=root scripts/vm.sh 'cd bench && AGENTFS_VOLUME=/xfs unshare --mount \
 		.venv/bin/python -m pytest --ignore=tests/test_candidates.py $(ARGS)'
 
-storage-vm: ## Verify the disposable Btrfs and reflink-enabled XFS test volumes
+storage-vm: ## Verify both VM disks and the Btrfs and XFS development images
 	scripts/vm.sh 'set -eu; for fs in /store /xfs; do \
 		findmnt -n -o TARGET,SOURCE,FSTYPE,OPTIONS "$$fs"; \
 		echo old > "$$fs/original"; cp --reflink=always "$$fs/original" "$$fs/clone"; \
-		echo new > "$$fs/clone"; test "$$(cat "$$fs/original")" = old; done'
+		echo new > "$$fs/clone"; test "$$(cat "$$fs/original")" = old; done; \
+		scripts/check-images.sh'
 
 fetch: ## Download the projects the build workload uses
 	scripts/fetch.sh
