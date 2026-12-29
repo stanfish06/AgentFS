@@ -28,8 +28,10 @@ def test_preloaded_history_never_decreases() -> None:
 
 
 def test_quantiles_do_not_extrapolate() -> None:
-    assert distribution([0.0, 1.0, 2.0]) == "1.000 / 2.000 / 2.000 (3)"
-    assert distribution(list(map(float, range(100, 0, -1)))) == "50.000 / 95.000 / 99.000 (100)"
+    assert distribution([0.0, 1.0, 8.0]) == "3.000 / 1.000 / 8.000 / 8.000 (3)"
+    assert distribution(list(map(float, range(100, 0, -1)))) == (
+        "50.500 / 50.000 / 95.000 / 99.000 (100)"
+    )
 
 
 def test_report_separates_retentions_and_marks_partial_runs(tmp_path: Path) -> None:
@@ -54,3 +56,28 @@ def test_report_separates_retentions_and_marks_partial_runs(tmp_path: Path) -> N
     assert "Incomplete run" in text
     assert "| checkpoint (ms) | 100.000 | 200.000 |" in text
     assert "5000 retained" in text and "| checkpoint (ms) | 300.000 |  |" in text
+
+
+def test_burst_rows_restart_each_repeat_without_duplicating_all_samples(tmp_path: Path) -> None:
+    report = Summary()
+    for repeat, observations in enumerate([[9, 1, 3], [11, 5, 7]], 1):
+        for step, duration in enumerate(observations):
+            report.add(
+                Observation(
+                    backend="XFS daemon",
+                    workload="project",
+                    agents=1,
+                    layout="shared",
+                    repeat=repeat,
+                    metric="checkpoint",
+                    unit="ms",
+                    value=duration,
+                    step=step,
+                )
+            )
+    path = tmp_path / "report.md"
+    report.write(path, "test VM", complete=True)
+    text = path.read_text()
+    assert "| checkpoint (ms) | 6.000 / 5.000 / 11.000 / 11.000 (6) |" in text
+    assert "| checkpoint, first burst (ms) | 10.000 / 9.000 / 11.000 / 11.000 (2) |" in text
+    assert "| checkpoint, later bursts (ms) | 4.000 / 3.000 / 7.000 / 7.000 (4) |" in text

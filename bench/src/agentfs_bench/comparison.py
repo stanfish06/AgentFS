@@ -4,6 +4,7 @@ import math
 import tomllib
 from collections import defaultdict
 from pathlib import Path
+from statistics import fmean
 from typing import Annotated, Literal, Self
 
 from pydantic import Field, NonNegativeInt, PositiveInt, model_validator
@@ -12,6 +13,8 @@ from agentfs_bench.config import Options
 
 Agents = Annotated[int, Field(ge=1, le=64)]
 Layout = Literal["independent", "shared"]
+SAMPLE_SECONDS = 0.05
+BURST_METRICS = {"checkpoint", "next request after checkpoint", "burst throughput"}
 
 
 class HistoryRun(Options):
@@ -77,7 +80,8 @@ def distribution(values: list[float]) -> str:
     if len(ordered) == 1:
         return f"{ordered[0]:.3f}"
     ranks = [ordered[math.ceil(len(ordered) * p / 100) - 1] for p in (50, 95, 99)]
-    return " / ".join(f"{number:.3f}" for number in ranks) + f" ({len(ordered)})"
+    values = [fmean(ordered), *ranks]
+    return " / ".join(f"{number:.3f}" for number in values) + f" ({len(ordered)})"
 
 
 class Summary:
@@ -93,8 +97,13 @@ class Summary:
         group = f"{sample.workload}, {sample.agents} agents, {sample.layout}"
         if sample.depth is not None:
             group += f", {sample.depth} retained at start"
-        key = group, f"{sample.metric} ({sample.unit})"
-        self.rows[key][sample.backend].append(sample.value)
+        labels = [sample.metric]
+        if sample.metric in BURST_METRICS and sample.step is not None:
+            phase = "first burst" if sample.step == 0 else "later bursts"
+            labels.append(f"{sample.metric}, {phase}")
+        for label in labels:
+            key = group, f"{label} ({sample.unit})"
+            self.rows[key][sample.backend].append(sample.value)
 
     def write(self, path: Path, host: str, *, complete: bool) -> None:
         lines = [
@@ -106,22 +115,33 @@ class Summary:
             "",
             host,
             "",
-            "Cells show p50 / p95 / p99 (sample count), or the only observation. "
+            "Cells show arithmetic mean / p50 / p95 / p99 (sample count), or the only observation. "
             "Ranks use the next whole sample. For fewer than 100 samples p99 is the maximum. "
             "A blank cell means this case did not run for that backend.",
             "",
             "The project runs Git status, compiles C, executes the result and commits each "
             "agent's paths. Commits queue per Git index. All writers finish before checkpointing. "
-            "The history run grows a single shared view without dropping checkpoints.",
+            "The history run grows a single shared view without dropping checkpoints. "
+            "Each repeat and history depth starts with a first burst (step 0). Later bursts "
+            "cover the remaining steps. Caches can be warm even on the first burst.",
             "",
             "Daemon checkpoint time ends at the reply. The next request on that connection "
-            "also waits for the change log. Native checkpoint time comes from bench-driver. "
+            "includes the wait for the change log to drain. Burst throughput includes that wait. "
+            "Native snapshot and reflink times come from bench-driver. "
             "A dm-thin measurement includes device-mapper tools on loop devices backed by XFS. "
             "Branch, restore and burst times include client overhead.",
             "",
-            "Disk usage is the difference in filesystem allocation after flushing. CPU time and "
-            "sampled memory cover the benchmark cgroup, including child processes and file cache. "
-            "Compare within this run. See config.toml, system.json and results.jsonl.",
+            "Disk figures use the outer guest filesystem after flushing. Setup covers the "
+            "fixture and backend initialization. Trial growth includes live views, builds, "
+            "checkpoints and the restored view. Total growth adds setup and trial growth. "
+            "Space uses MiB. Host write traffic is unmeasured.",
+            "",
+            "A fresh cgroup counts each trial's new memory charges, including child processes. "
+            f"Samples every {SAMPLE_SECONDS * 1000:g} ms can miss brief peaks. Growth is "
+            "peak minus start. Anonymous and file-backed memory can peak at different times. "
+            "Shared cache pages can remain charged elsewhere. CPU and wall seconds cover "
+            "the workload through restore verification, excluding setup, final flush and cleanup. "
+            "See config.toml, system.json and results.jsonl.",
         ]
         current = ""
         for (group, metric), row in self.rows.items():

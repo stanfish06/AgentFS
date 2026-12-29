@@ -27,7 +27,7 @@ from agentfs_bench.candidates import (
     XfsReflinks,
     XfsThin,
 )
-from agentfs_bench.comparison import Comparison, Observation, Summary, Trial
+from agentfs_bench.comparison import SAMPLE_SECONDS, Comparison, Observation, Summary, Trial
 from agentfs_bench.sources import BENCH, Workspace
 
 BACKENDS: dict[str, tuple[str, type[Candidate]]] = {
@@ -38,9 +38,10 @@ BACKENDS: dict[str, tuple[str, type[Candidate]]] = {
     "XFS overlay": ("xfs", XfsOverlay),
     "XFS dm-thin": ("xfs", XfsThin),
 }
-SAMPLE_SECONDS = 0.05
 HEARTBEAT_SECONDS = 15
 MIB = 1024 * 1024
+CGROUPS = Path("/sys/fs/cgroup")
+RUNNER = "system.slice/agentfs-run.service"
 
 
 def select(
@@ -104,7 +105,25 @@ def mount_info(root: Path, expected: str) -> dict[str, str]:
     mount = json.loads(info)["filesystems"][0]
     if mount["fstype"] != expected or mount["propagation"] != "private":
         raise RuntimeError(f"expected a private {expected} mount at {root}, found {mount}")
+    device = Path(f"/dev/disk/by-id/virtio-agentfs-{expected}")
+    if not device.is_block_device() or not device.samefile(mount["source"]):
+        raise RuntimeError(f"expected the test VM's {device} at {root}, found {mount}")
     return mount
+
+
+@contextmanager
+def trial_group() -> Generator[Path]:
+    """Charge fixture creation and every child to a new cgroup in the disposable guest."""
+    if Path("/proc/self/cgroup").read_text().strip() != f"0::/{RUNNER}":
+        raise RuntimeError("trial accounting requires the AgentFS test VM service")
+    group = Path(tempfile.mkdtemp(prefix="agentfs-compare-", dir=CGROUPS))
+    pid = str(os.getpid())
+    try:
+        (group / "cgroup.procs").write_text(pid)
+        yield group
+    finally:
+        (CGROUPS / RUNNER / "cgroup.procs").write_text(pid)
+        group.rmdir()
 
 
 @contextmanager
@@ -133,9 +152,8 @@ def scratch(root: Path, kind: str) -> Generator[Path]:
         parent.rmdir()
 
 
-def used(made: Candidate) -> int:
-    made.flush()
-    info = os.statvfs(made.root)
+def allocated(root: Path) -> int:
+    info = os.statvfs(root)
     return (info.f_blocks - info.f_bfree) * info.f_frsize
 
 
@@ -144,11 +162,39 @@ def cpu_time(group: Path) -> float:
     return int(stats[stats.index("usage_usec") + 1]) / 1_000_000
 
 
-def peak_memory(current: Path, stop: threading.Event) -> int:
-    peak = int(current.read_text())
-    while not stop.wait(SAMPLE_SECONDS):
-        peak = max(peak, int(current.read_text()))
-    return max(peak, int(current.read_text()))
+def memory(group: Path) -> dict[str, int]:
+    stats = dict(line.split() for line in (group / "memory.stat").read_text().splitlines())
+    return {
+        "trial memory": int((group / "memory.current").read_text()),
+        "anonymous memory": int(stats["anon"]),
+        "file-backed memory": int(stats["file"]),
+    }
+
+
+def peak_memory(group: Path, initial: dict[str, int], stop: threading.Event) -> dict[str, int]:
+    peak = initial.copy()
+    while True:
+        done = stop.wait(SAMPLE_SECONDS)
+        for kind, size in memory(group).items():
+            peak[kind] = max(peak[kind], size)
+        if done:
+            return peak
+
+
+def space_metrics(
+    before: int, loaded: int, finished: int, initial: dict[str, int], peak: dict[str, int]
+) -> dict[str, float]:
+    sizes = {
+        "disk before setup": before,
+        "setup allocated": loaded - before,
+        "trial allocated": finished - loaded,
+        "total allocated": finished - before,
+    }
+    for kind, start in initial.items():
+        sizes[f"{kind} at start"] = start
+        sizes[f"{kind} peak"] = peak[kind]
+        sizes[f"{kind} growth"] = peak[kind] - start
+    return {metric: size / MIB for metric, size in sizes.items()}
 
 
 def measure(
@@ -157,16 +203,17 @@ def measure(
     made: Candidate,
     workspace: Workspace,
     group: Path,
+    before_setup: int,
     log: Callable[[str], None],
 ) -> Iterator[Observation]:
-    disk = used(made)
-    current = group / "memory.current"
-    initial = int(current.read_text())
+    made.flush()
+    loaded = allocated(made.root)
+    initial = memory(group)
     cpu = cpu_time(group)
     start = time.perf_counter()
     stop = threading.Event()
     with ThreadPoolExecutor(1) as sampler:
-        peak = sampler.submit(peak_memory, current, stop)
+        peak = sampler.submit(peak_memory, group, initial, stop)
         try:
             match trial.workload:
                 case "project":
@@ -181,14 +228,14 @@ def measure(
             stop.set()
     wall_seconds = time.perf_counter() - start
     cpu_seconds = cpu_time(group) - cpu
-    disk_delta = used(made) - disk
+    made.flush()
+    sizes = space_metrics(before_setup, loaded, allocated(made.root), initial, peak.result())
     measurements: list[tuple[str, Literal["s", "MiB"], float]] = [
         ("trial wall", "s", wall_seconds),
         ("trial CPU", "s", cpu_seconds),
-        ("trial allocated", "MiB", disk_delta / MIB),
-        ("trial memory at start", "MiB", initial / MIB),
-        ("trial memory peak", "MiB", max(initial, peak.result()) / MIB),
     ]
+    for metric, size in sizes.items():
+        measurements.append((metric, "MiB", size))
     for metric, unit, value in measurements:
         yield Observation(**trial.model_dump(), metric=metric, unit=unit, value=value)
 
@@ -239,15 +286,20 @@ def run(
             raise RuntimeError(
                 "run in the test VM as root with unshare --mount --propagation private"
             )
-        membership = Path("/proc/self/cgroup").read_text().strip().split("::")[1]
-        group = Path("/sys/fs/cgroup") / membership.lstrip("/")
+        devices = {kind: mount_info(root, kind) for kind, root in mounts.items()}
         system = {
             "host": host,
-            "cgroup": str(group),
+            "cgroup": "one fresh cgroup per trial under /sys/fs/cgroup",
             "sample_seconds": SAMPLE_SECONDS,
-            "mounts": {kind: mount_info(root, kind) for kind, root in mounts.items()},
+            "mounts": devices,
             "backends": list(backends),
         }
+        if "btrfs" in devices:
+            options = devices["btrfs"]["options"].split(",")
+            compression = next(
+                (o.split("=", 1)[1] for o in options if o.startswith("compress=")), "off"
+            )
+            host += f" Btrfs compression is {compression}."
         (out / "system.json").write_text(json.dumps(system, indent=2) + "\n")
         for root in mounts.values():
             work.space_check(root, config)
@@ -269,8 +321,11 @@ def run(
                 with (
                     heartbeat(log, label),
                     verified_batch(raw, summary) as batch,
+                    trial_group() as group,
                     scratch(root, kind) as volume,
                 ):
+                    subprocess.run(["sync", "-f", root], check=True)
+                    before_setup = allocated(root)
                     source = volume / "source"
                     if kind == "btrfs":
                         driver.create(source)
@@ -280,7 +335,9 @@ def run(
                     made = backend(volume, ["target"] if trial.workload == "project" else [])
                     try:
                         made.load(source)
-                        batch.extend(measure(trial, config, made, workspace, group, log))
+                        batch.extend(
+                            measure(trial, config, made, workspace, group, before_setup, log)
+                        )
                     finally:
                         made.close()
                 summary.write(out / "report.md", host, complete=False)

@@ -6,7 +6,16 @@ from pathlib import Path
 
 import pytest
 
-from agentfs_bench.compare import BACKENDS, select, trials, verified_batch
+from agentfs_bench.compare import (
+    BACKENDS,
+    MIB,
+    memory,
+    peak_memory,
+    select,
+    space_metrics,
+    trials,
+    verified_batch,
+)
 from agentfs_bench.compare_workloads import burst, commit, edit, git, seed, status
 from agentfs_bench.comparison import Comparison, Observation, Summary, Trial
 
@@ -68,6 +77,30 @@ def test_optional_block_backend_can_run_on_its_own() -> None:
     assert only == select(options, dm_thin=False, dm_only=True)
     assert {t.workload for t in trials(profile, only)} == {"project", "branch"}
     assert {t.backend for t in trials(profile, only)} == {"XFS dm-thin"}
+
+
+def test_memory_components_keep_independent_peaks_through_last_sample(tmp_path: Path) -> None:
+    current = tmp_path / "memory.current"
+    stat = tmp_path / "memory.stat"
+    current.write_text(str(10 * MIB))
+    stat.write_text(f"anon {3 * MIB}\nfile {6 * MIB}\nkernel {MIB}\n")
+    initial = memory(tmp_path)
+    current.write_text(str(12 * MIB))
+    stat.write_text(f"anon {10 * MIB}\nfile {MIB}\nkernel {MIB}\n")
+    done = threading.Event()
+    done.set()
+    peak = peak_memory(tmp_path, initial, done)
+    sizes = space_metrics(100 * MIB, 115 * MIB, 120 * MIB, initial, peak)
+    assert sizes["trial memory at start"] == 10
+    assert sizes["trial memory peak"] == 12
+    assert sizes["trial memory growth"] == 2
+    assert sizes["anonymous memory growth"] == 7
+    assert sizes["file-backed memory growth"] == 0
+    assert sizes["file-backed memory peak"] == 6
+    assert sizes["disk before setup"] == 100
+    assert sizes["setup allocated"] == 15
+    assert sizes["trial allocated"] == 5
+    assert sizes["total allocated"] == 20
 
 
 def test_failed_trial_never_enters_the_raw_file_or_report(tmp_path: Path) -> None:
