@@ -279,3 +279,15 @@ handled Merging at src/rebase.zig "fn mergeInto"
 handled ParentSaved at src/edit.zig "pub fn finish"
 handled Repair at src/store.zig "pub fn mend"
 ```
+
+FileAPI checks socket-only and dual-listener service modes, two clients with independently cached revisions, two paths and up to three fresh versions. Dropped replies and service restarts allow stale retries. Create includes mkdir, write includes replace and edit. The model assumes the transport has authenticated the client, fresh replacement tokens and a single service lock. Direct editors, file contents, TLS itself and power loss fall outside this model.
+
+```flow
+model FileAPI
+handled Ready at fileapi/http.go "func (v *view) handler"
+handled Forbidden at fileapi/server.go "tls.RequireAndVerifyClientCert"
+handled Conflict at fileapi/files.go "func (t *target) expected"
+handled Preparing at fileapi/http.go "v.mu.Lock()"
+handled Published at fileapi/files.go "errPublished"
+handled Offline at fileapi/agentfs-files@.service "Restart=on-failure"
+```
