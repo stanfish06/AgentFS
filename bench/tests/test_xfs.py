@@ -116,6 +116,24 @@ def test_build_folder_moved_into_source_is_kept(daemon: Daemon) -> None:
     assert list((daemon.view("old") / "target").iterdir()) == []
 
 
+def test_branch_keeps_links_across_build_boundaries(daemon: Daemon) -> None:
+    daemon.call("create", build=["target", "dist"])
+    main = daemon.view()
+    (main / "source").write_text("base")
+    for path in ("target/link", "dist/link"):
+        (main / path).hardlink_to(main / "source")
+    child = daemon.branch("child")
+    saved = daemon.saved("main@1")
+    assert not (saved / "target").exists() and not (saved / "dist").exists()
+    assert (child / "target/link").samefile(child / "source")
+    assert (child / "dist/link").samefile(child / "source")
+    (child / "target/link").write_text("changed")
+    assert (child / "source").read_text() == "changed"
+    assert (main / "source").read_text() == (saved / "source").read_text() == "base"
+    daemon.call("checkpoint", view="child")
+    assert summary(daemon, "child@1") == {"source": "changed"}
+
+
 def test_checkpoint_is_private_to_daemon(daemon: Daemon, sandbox: Callable[[str], Sandbox]) -> None:
     daemon.call("create", uid=AGENT, gid=AGENT)
     file = daemon.view() / "file"

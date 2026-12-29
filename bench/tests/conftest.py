@@ -2,7 +2,7 @@
 
 import os
 import secrets
-import shutil
+import subprocess
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -25,7 +25,9 @@ def volume() -> Iterator[Path]:
     root = Path(os.environ["AGENTFS_VOLUME"]) / f"checks-{secrets.token_hex(6)}"
     root.mkdir()
     yield root
-    shutil.rmtree(root)
+    # The Git depth case exceeds the process's open-file limit if cleanup
+    # holds a descriptor at every level. GNU rm walks with bounded handles.
+    subprocess.run(["rm", "-r", "--one-file-system", "--", root], check=True)
 
 
 @pytest.fixture

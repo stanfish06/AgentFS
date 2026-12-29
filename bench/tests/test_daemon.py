@@ -815,8 +815,12 @@ def test_killed_daemon(daemon: Daemon, sandbox: Callable[[str], Sandbox]) -> Non
                 daemon.call("discard", view=agent.unsure)
 
     for agent in agents:
-        for tree in (*agent.saved.values(), *agent.views.values()):
+        for tree in agent.views.values():
             tree.setdefault("target/", b"")
+        if not XFS:
+            # A Btrfs subvolume leaves an empty stub in every saved tree.
+            for tree in agent.saved.values():
+                tree.setdefault("target/", b"")
         agent.verify()
     for name, before, after in shared:
         writer.check(daemon.saved(name), before, after)

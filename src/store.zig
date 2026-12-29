@@ -1144,7 +1144,15 @@ pub const Capture = struct {
     }
 
     pub fn takeSnapshots(self: *Capture) Error!void {
-        if (self.ws.filesystem == .btrfs) try self.checkSubvolumes();
+        if (self.ws.filesystem == .btrfs) {
+            try self.checkSubvolumes();
+        } else if (self.child) |child| {
+            // One walk of the live XFS view keeps hard links across source
+            // and build folders. Derive the checkpoint after the writers thaw.
+            try self.ws.snapshot(self.live, self.ws.views, child, .view);
+            self.made_child = true;
+            return;
+        }
         try self.ws.snapshot(self.live, self.history, self.name(), .checkpoint);
         self.made_checkpoint = true;
 
@@ -1160,8 +1168,7 @@ pub const Capture = struct {
         const inside = try sys.openDirAt(self.ws.views, child);
         defer sys.close(inside);
         for (self.ws.build) |path| {
-            const kind = try buildFolderKind(self.live, path);
-            if (kind == .subvolume or (self.ws.filesystem == .xfs and kind == .ordinary)) try copyBuildFolder(self.live, inside, path);
+            if (try buildFolderKind(self.live, path) == .subvolume) try copyBuildFolder(self.live, inside, path);
         }
     }
 
@@ -1173,6 +1180,13 @@ pub const Capture = struct {
     /// Give the checkpoint its real name. The sandboxes run again by now.
     pub fn finishCheckpoint(self: *Capture) Error!void {
         if (!self.is_hidden) return;
+        if (!self.made_checkpoint) {
+            std.debug.assert(self.ws.filesystem == .xfs and self.made_child);
+            const inside = try sys.openDirAt(self.ws.views, self.child.?);
+            defer sys.close(inside);
+            try self.ws.snapshot(inside, self.history, self.name(), .checkpoint);
+            self.made_checkpoint = true;
+        }
         try Store.finishSnapshot(self.arena, self.ws, self.history, self.id.number);
         self.is_hidden = false;
     }
@@ -1446,7 +1460,6 @@ fn copyBuildFolder(from: linux.fd_t, to: linux.fd_t, path: [:0]const u8) Error!v
     defer sys.close(source);
     const holder = try openHolder(to, path) orelse return error.NotFound;
     defer sys.close(holder);
-    if (try sys.filesystem(to) == .xfs) return xfs.snapshotAt(source, holder, nameOf(path), &.{}, .temporary);
     // btrfs leaves an empty folder where the nested subvolume was
     try sys.removeDir(holder, nameOf(path));
     try btrfs.snapshotAt(source, holder, nameOf(path), .writable);
