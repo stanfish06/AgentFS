@@ -47,11 +47,12 @@ func credentials(certPath, keyPath, caPath string, server bool) (*tls.Config, er
 }
 
 func outside(root, name string) error {
-	full, err := filepath.Abs(name)
+	// Resolve links before cleaning any '..' components, as open does.
+	resolved, err := filepath.EvalSymlinks(name)
 	if err != nil {
 		return err
 	}
-	resolved, err := filepath.EvalSymlinks(full)
+	resolved, err = filepath.Abs(resolved)
 	if err != nil {
 		return err
 	}
@@ -62,7 +63,29 @@ func outside(root, name string) error {
 	return nil
 }
 
-func privateSocket(name string) (*net.UnixListener, error) {
+type ownedSocket struct {
+	*net.UnixListener
+	name  string
+	bound os.FileInfo
+}
+
+// The server and the caller can both close a listener. Clean up only once
+// and only while the private directory still names this socket.
+func (s *ownedSocket) Close() error {
+	if err := s.UnixListener.Close(); err != nil {
+		return err
+	}
+	current, err := os.Lstat(s.name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err == nil && os.SameFile(s.bound, current) {
+		return os.Remove(s.name)
+	}
+	return err
+}
+
+func privateSocket(name string) (net.Listener, error) {
 	dir, err := os.Stat(filepath.Dir(name))
 	if err != nil {
 		return nil, err
@@ -74,11 +97,18 @@ func privateSocket(name string) (*net.UnixListener, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = os.Chmod(name, 0600); err != nil {
+	l.SetUnlinkOnClose(false)
+	info, err := os.Lstat(name)
+	if err != nil {
 		l.Close()
 		return nil, err
 	}
-	return l, nil
+	socket := &ownedSocket{l, name, info}
+	if err = os.Chmod(name, 0600); err != nil {
+		socket.Close()
+		return nil, err
+	}
+	return socket, nil
 }
 
 // Admission precedes TLS handshakes and allocating HTTP workers, including
@@ -120,6 +150,9 @@ func serve(ctx context.Context, opts serverOptions, ready io.Writer) error {
 	}
 	if !filepath.IsAbs(opts.root) || !filepath.IsAbs(opts.socket) {
 		return errors.New("--root and --socket require absolute paths")
+	}
+	if filepath.Clean(opts.socket) != opts.socket {
+		return errors.New("use a clean absolute socket path")
 	}
 	root, err := filepath.EvalSymlinks(opts.root)
 	if err != nil {

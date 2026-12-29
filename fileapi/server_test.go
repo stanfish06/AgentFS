@@ -132,6 +132,56 @@ func TestUnix(t *testing.T) {
 	}
 }
 
+func TestShutdownLeavesReplacementAlone(t *testing.T) {
+	opts := serviceOptions(t)
+	l, err := privateSocket(opts.socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err := os.Rename(opts.socket, opts.socket+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(opts.socket, []byte("replacement"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(opts.socket); err != nil || string(data) != "replacement" {
+		t.Fatalf("shutdown removed another file: %v", err)
+	}
+}
+
+func TestUnixInterruptedBody(t *testing.T) {
+	opts := serviceOptions(t)
+	runService(t, opts)
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: opts.socket, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err = conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	const truncated = "POST /v1/create?path=partial HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20\r\nConnection: close\r\n\r\nabc"
+	if _, err = io.WriteString(conn, truncated); err != nil {
+		t.Fatal(err)
+	}
+	if err = conn.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.Copy(io.Discard, conn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(filepath.Join(opts.root, "partial")); !os.IsNotExist(err) {
+		t.Fatal("incomplete request published a file")
+	}
+	if err = client(t.Context(), []string{"--socket", opts.socket, "create", "partial"}, strings.NewReader("complete"), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRefuseUnsafeEndpoints(t *testing.T) {
 	opts := serviceOptions(t)
 	opts.listen = "127.0.0.1:0"
@@ -141,6 +191,17 @@ func TestRefuseUnsafeEndpoints(t *testing.T) {
 		t.Fatal("allowed unauthenticated listener")
 	}
 	opts.listen = ""
+	parent := filepath.Dir(opts.socket)
+	if err := os.Mkdir(filepath.Join(opts.root, "inner"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(opts.root, "inner"), filepath.Join(parent, "link")); err != nil {
+		t.Fatal(err)
+	}
+	opts.socket = parent + "/link/../f.sock"
+	if err := serve(stop, opts, io.Discard); err == nil {
+		t.Fatal("socket reached view through symlink and parent traversal")
+	}
 	opts.socket = filepath.Join(opts.root, "files.sock")
 	if err := serve(stop, opts, io.Discard); err == nil {
 		t.Fatal("created socket in view")

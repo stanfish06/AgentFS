@@ -248,6 +248,10 @@ func (v *view) handler() http.Handler {
 			v.mu.Unlock()
 		}
 		if err != nil {
+			if r.Header.Get("If-None-Match") == "*" && errors.Is(err, fs.ErrExist) {
+				reject(w, http.StatusPreconditionFailed, "already_exists")
+				return
+			}
 			fail(w, err)
 			return
 		}

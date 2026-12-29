@@ -143,6 +143,19 @@ func TestRaces(t *testing.T) {
 	wantCode(t, invoke(api, "replace", "output", nil, previous), 412)
 }
 
+func TestCreatePrecondition(t *testing.T) {
+	api, _ := newAPI(t)
+	for _, op := range []string{"create", "mkdir"} {
+		for _, status := range []int{201, 412} {
+			req := httptest.NewRequest("POST", "/v1/"+op+"?path="+op, nil)
+			req.Header.Set("If-None-Match", "*")
+			w := httptest.NewRecorder()
+			api.ServeHTTP(w, req)
+			wantCode(t, w, status)
+		}
+	}
+}
+
 func TestViewBoundary(t *testing.T) {
 	api, root := newAPI(t)
 	outside := t.TempDir()
