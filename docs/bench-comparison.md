@@ -4,9 +4,9 @@ Compare the two implementations of the daemon (D1) and the cost of placing copy-
 
 ## Recommendation
 
-Use **Btrfs and one view per agent** for frequent branching and checkpoints on this workload. Eight and sixteen independent agents stayed below 100 ms at the 95th percentile for a checkpoint reply. With sixteen writers issuing separate checkpoints for one shared view, even Btrfs exceeded that target.
+Use **Btrfs and one view per agent** for frequent branches and checkpoints. With 16 agents the p95 reply took 66 ms. The whole round including change-log processing took 87 ms at p95 in separate views and 105 ms in one shared view.
 
-Use **reflink-enabled XFS** for an existing XFS deployment when captures are infrequent and the measured pause fits the application. In sixteen independent views, XFS finished Git commits and small builds faster. Its checkpoint walk and change scan cost more than those savings over a full round. Keep build output out of checkpoints on both stores.
+Use **reflink-enabled XFS** for an existing XFS deployment when captures are infrequent and the measured pause fits the application. In 16 independent views its median Git commit was faster (28 vs 46 ms), but its p95 checkpoint reply took 1.28 s. The build times were close. Keep build output out of checkpoints on both stores.
 
 When several agents share one view and want the same restore point, [coordinate one checkpoint](#one-checkpoint-for-a-shared-view) after the last commit. Give each agent the returned ID.
 
@@ -51,35 +51,39 @@ A project restore must return the early file versions, the expected Git commit c
 
 One KVM guest used Linux 6.18.68, eight virtual CPUs and 8 GiB of memory. The two 24 GiB disposable disks shared one host NVMe drive on a Ryzen 7 8845HS. The host used ext4. The guest used Btrfs with zstd:1 and XFS with reflinks and no compression. This compares the configured stacks, including their caches, on one machine.
 
-The full profile at `6783be1` rotated the backend order. All 144 trials completed with 42,548 observations. Each row pools two repeats of eight steps. Times are milliseconds. **Reply** and **Next** have 128 observations at eight agents and 256 at sixteen. **Round** measures all requests together through the last drain. It has 16 observations, so its p95 is the slowest round. The [performance targets](architecture.md#performance) apply here to p95 reply time and mean build overhead.
+The full profile at `46b96ac` rotated the backend order. All 144 trials completed with 42,548 observations. The host’s one-minute load average ranged from 0.98 to 6.49 over 64 samples on 16 logical CPUs.
+
+Each row pools two repeats of eight steps. Times are milliseconds. **Reply** and **Next** have 128 observations at eight agents and 256 at sixteen. **Round** measures all requests together through the last drain. It has 16 observations, so its p95 is the slowest round. The [performance targets](architecture.md#performance) apply here to p95 reply time and mean build overhead.
 
 | Agents | Views | Store | Reply p50 / p95 / p99 | Next p50 / p95 | Round p50 / p95 | Build overhead |
 | --- | --- | --- | --- | --- | --- | --- |
-| 8 | independent | Btrfs | 34.6 / 63.3 / 72.2 | 15.4 / 25.8 | 58.9 / 95.7 | +20.6% |
-| 8 | independent | XFS | 807.1 / 1,297.5 / 1,340.4 | 627.1 / 1,112.5 | 1,520.1 / 2,048.5 | +15.7% |
-| 8 | shared | Btrfs | 36.0 / 63.6 / 73.4 | 46.1 / 66.2 | 83.0 / 123.8 | -1.9% |
-| 8 | shared | XFS | 1,994.3 / 3,734.8 / 4,258.0 | 1,006.6 / 1,940.8 | 5,070.4 / 6,449.7 | +20.3% |
-| 16 | independent | Btrfs | 55.8 / 84.4 / 89.9 | 20.2 / 45.9 | 89.7 / 128.3 | +21.4% |
-| 16 | independent | XFS | 2,377.6 / 3,441.7 / 3,923.0 | 734.4 / 1,563.0 | 3,455.7 / 4,460.2 | +3.6% |
-| 16 | shared | Btrfs | 60.4 / 126.9 / 163.3 | 77.4 / 130.1 | 158.0 / 209.1 | -0.8% |
-| 16 | shared | XFS | 5,084.8 / 10,763.9 / 12,601.7 | 2,637.3 / 6,710.2 | 13,296.5 / 19,582.4 | -6.8% |
+| 8 | independent | Btrfs | 22.7 / 29.2 / 30.3 | 9.2 / 18.7 | 34.6 / 43.7 | +1.7% |
+| 8 | independent | XFS | 401.3 / 489.5 / 497.4 | 261.5 / 296.6 | 675.5 / 795.3 | -4.0% |
+| 8 | shared | Btrfs | 28.0 / 43.2 / 50.6 | 32.4 / 41.0 | 62.7 / 84.4 | -0.4% |
+| 8 | shared | XFS | 1,216.4 / 2,365.6 / 2,619.5 | 325.9 / 464.2 | 2,591.2 / 3,201.3 | -1.7% |
+| 16 | independent | Btrfs | 50.1 / 65.9 / 69.8 | 13.6 / 24.8 | 72.3 / 86.6 | -1.6% |
+| 16 | independent | XFS | 1,137.1 / 1,282.0 / 1,342.0 | 346.4 / 408.4 | 1,562.2 / 1,718.1 | +0.8% |
+| 16 | shared | Btrfs | 48.0 / 71.7 / 77.2 | 49.4 / 66.7 | 99.9 / 104.9 | +0.4% |
+| 16 | shared | XFS | 3,043.5 / 6,384.0 / 7,351.0 | 505.9 / 978.4 | 6,343.9 / 9,021.4 | -0.2% |
 
-The small C build missed the 10% overhead target in four of these eight cases. For example, in sixteen independent views the mean changed from 267.5 to 324.9 ms on Btrfs and from 271.0 to 280.6 ms on XFS. These builds include starting a mount namespace and compiler. The control runs file edits and Git commands without taking checkpoints.
+All eight mean build comparisons stayed within the 10% overhead target. In 16 independent views the C build averaged 133.0 ms on plain Btrfs and 130.9 ms in a branch. On XFS it averaged 130.4 and 131.5 ms. This includes starting a mount namespace and compiler. With only two repeats, small differences can change sign.
+
+Check the controls before comparing runs. In a separate run at `db29d20` the 16-agent plain Btrfs mean went from 328 to 132 ms between repeats. The XFS control went from 340 to 131 ms. We excluded that run from these tables. In the reported run both 16-agent controls stayed between 130 and 137 ms for independent views.
 
 ## One checkpoint for a shared view
 
-The shared profile at `4603acf` ran 16 trials with 9,712 observations. Each agent committed its changes to the shared index before the application requested any checkpoints. The application either sent one request per agent or sent a single request for the group. Both restored the first round with every commit present.
+The shared profile at `46b96ac` ran 16 trials with 9,712 observations. The host’s one-minute load average ranged from 1.80 to 2.94. Each agent committed its changes to the shared index before the application requested any checkpoints. The application either sent one request per agent or sent a single request for the group. Both restored the first round with every commit present.
 
 These are times in milliseconds from the first request through the last change-log drain. Each cell covers 16 rounds, so p95 is the slowest round.
 
 | Agents | Store | Per agent p50 / p95 | One per round p50 / p95 | Ratio of medians |
 | --- | --- | --- | --- | --- |
-| 8 | Btrfs | 87.2 / 125.9 | 86.6 / 122.5 | 1.0x |
-| 8 | XFS | 5,209.6 / 6,425.0 | 1,054.2 / 1,270.5 | 4.9x |
-| 16 | Btrfs | 153.5 / 202.3 | 125.4 / 160.4 | 1.2x |
-| 16 | XFS | 12,788.6 / 18,297.7 | 1,337.3 / 1,777.8 | 9.6x |
+| 8 | Btrfs | 64.9 / 81.5 | 57.3 / 62.2 | 1.1x |
+| 8 | XFS | 2,734.8 / 3,307.4 | 574.1 / 680.1 | 4.8x |
+| 16 | Btrfs | 101.7 / 107.6 | 90.0 / 98.0 | 1.1x |
+| 16 | XFS | 6,796.2 / 9,226.7 | 744.7 / 987.3 | 9.1x |
 
-The daemon gives each request its own ID. At 16 agents, asking once avoided 15 XFS tree walks. Use separate requests when writers need distinct restore points. In either case, [drain every writer](viewfs-guests.md#shared-access), including any background Git jobs.
+The daemon gives each request its own ID. At 16 agents, asking once avoided 15 XFS tree walks and cut median round time from 6.80 s to 745 ms. Use separate requests when writers need distinct restore points. In either case, [drain every writer](viewfs-guests.md#shared-access), including any background Git jobs.
 
 ## Git and resource use
 
@@ -87,14 +91,14 @@ Commit latency includes waiting for the Git index. The other columns average the
 
 | Agents | Views | Store | Commit p50 / p95, ms | Wall, s | CPU, s | Peak MiB | File MiB | Disk MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 8 | independent | Btrfs | 43.0 / 71.1 | 4.0 | 10.8 | 158.8 | 89.6 | 125.2 |
-| 8 | independent | XFS | 32.2 / 70.8 | 24.2 | 59.0 | 1,462.4 | 1,134.1 | 222.2 |
-| 8 | shared | Btrfs | 114.3 / 215.5 | 5.2 | 10.8 | 110.5 | 56.1 | 72.2 |
-| 8 | shared | XFS | 110.3 / 203.4 | 46.2 | 58.9 | 1,659.4 | 1,313.0 | 223.6 |
-| 16 | independent | Btrfs | 103.7 / 152.5 | 6.8 | 22.6 | 294.6 | 155.1 | 226.3 |
-| 16 | independent | XFS | 60.4 / 114.5 | 51.6 | 136.0 | 3,229.4 | 2,510.4 | 461.7 |
-| 16 | shared | Btrfs | 256.7 / 448.1 | 9.3 | 21.9 | 171.6 | 74.1 | 103.9 |
-| 16 | shared | XFS | 236.2 / 439.7 | 119.6 | 157.1 | 4,481.3 | 3,570.4 | 504.7 |
+| 8 | independent | Btrfs | 17.5 / 33.7 | 1.7 | 6.7 | 151.5 | 89.6 | 122.6 |
+| 8 | independent | XFS | 17.2 / 35.4 | 11.8 | 37.7 | 1,461.7 | 1,134.1 | 222.2 |
+| 8 | shared | Btrfs | 65.8 / 106.9 | 2.6 | 6.4 | 112.4 | 56.5 | 72.2 |
+| 8 | shared | XFS | 62.0 / 100.4 | 23.5 | 34.9 | 1,659.2 | 1,312.9 | 223.6 |
+| 16 | independent | Btrfs | 45.7 / 76.3 | 3.1 | 13.7 | 288.0 | 155.1 | 220.6 |
+| 16 | independent | XFS | 27.8 / 63.2 | 25.9 | 87.3 | 3,228.5 | 2,510.3 | 461.7 |
+| 16 | shared | Btrfs | 155.3 / 262.5 | 4.9 | 13.8 | 155.7 | 74.7 | 103.7 |
+| 16 | shared | XFS | 145.9 / 249.8 | 58.1 | 90.4 | 4,480.7 | 3,570.9 | 504.7 |
 
 ## Copy-on-write placement
 
@@ -102,10 +106,10 @@ Checkpoint p50 / p95 in milliseconds for the storage candidates. Each agent asks
 
 | Candidate | 8 separate | 8 shared | 16 separate | 16 shared |
 | --- | --- | --- | --- | --- |
-| Btrfs snapshot | 34.9 / 53.6 | 30.0 / 43.4 | 56.8 / 123.1 | 43.7 / 95.2 |
-| XFS reflink | 835.0 / 1,328.7 | 1,049.3 / 1,818.2 | 1,920.4 / 2,814.1 | 2,809.0 / 4,113.2 |
-| XFS overlay | 60.7 / 128.3 | 345.6 / 630.6 | 115.9 / 295.9 | 1,260.4 / 2,525.7 |
-| XFS dm-thin | 206.6 / 372.2 | 331.6 / 603.5 | 283.4 / 430.7 | 641.4 / 1,150.9 |
+| Btrfs snapshot | 30.3 / 43.8 | 25.8 / 35.2 | 50.9 / 86.4 | 36.8 / 58.7 |
+| XFS reflink | 347.3 / 397.7 | 487.1 / 597.3 | 834.5 / 952.7 | 1,300.1 / 1,685.5 |
+| XFS overlay | 38.8 / 49.4 | 154.0 / 240.4 | 68.5 / 104.5 | 551.2 / 945.0 |
+| XFS dm-thin | 129.9 / 169.3 | 224.5 / 439.7 | 195.8 / 230.3 | 444.0 / 811.9 |
 
 ## Large trees
 
@@ -113,12 +117,12 @@ Each cell gives repeat one / repeat two in milliseconds for 100,000 files. The B
 
 | Backend | Branch, ms | Checkpoint, ms | Restore, ms |
 | --- | --- | --- | --- |
-| Btrfs daemon | 17.0 / 11.6 | 5.2 / 3.2 | 12.9 / 7.2 |
-| XFS daemon | 24,206.9 / 24,801.9 | 12,349.9 / 12,535.1 | 12,066.6 / 12,459.9 |
-| Btrfs snapshot | 7.3 / 9.2 | 3.3 / 2.7 | 9.5 / 7.9 |
-| XFS reflink | 9,926.2 / 9,819.1 | 9,931.2 / 9,848.9 | 9,950.0 / 10,322.2 |
-| XFS overlay | 21.1 / 24.2 | 3.0 / 3.4 | 17.7 / 12.2 |
-| XFS dm-thin | 120.4 / 132.6 | 63.6 / 85.1 | 68.0 / 71.7 |
+| Btrfs daemon | 10.3 / 6.8 | 2.4 / 2.1 | 6.4 / 6.0 |
+| XFS daemon | 14,834.3 / 14,731.1 | 7,393.1 / 7,385.4 | 7,426.9 / 7,468.6 |
+| Btrfs snapshot | 5.0 / 5.4 | 2.0 / 2.0 | 4.7 / 4.2 |
+| XFS reflink | 6,016.8 / 6,052.7 | 5,987.3 / 5,925.5 | 6,024.8 / 6,109.0 |
+| XFS overlay | 5.0 / 4.5 | 1.5 / 1.6 | 4.9 / 5.6 |
+| XFS dm-thin | 83.3 / 90.9 | 54.8 / 49.0 | 40.8 / 39.5 |
 
 The overlay starts with a fixed lower tree and just one modified file in the upper layer. Its advantage shrinks as more entries change. The dm-thin times include pool commands and exclude provisioning the initial volume. These results support testing layered storage for large, rarely changed inputs. Only the two daemon rows implement the full workspace contract.
 
@@ -128,9 +132,9 @@ Each timed window starts at the given depth and adds 32 checkpoints. The p50 / p
 
 | Already retained | Btrfs p50 / p95 | XFS p50 / p95 |
 | --- | --- | --- |
-| 0 | 15.2 / 41.3 | 128.1 / 215.8 |
-| 1,200 | 19.2 / 42.7 | 138.8 / 239.1 |
-| 4,800 | 28.1 / 55.4 | 150.8 / 267.0 |
-| 5,000 | 17.0 / 34.2 | 124.2 / 227.5 |
+| 0 | 9.4 / 16.6 | 75.4 / 127.9 |
+| 1,200 | 11.8 / 20.7 | 80.9 / 133.3 |
+| 4,800 | 15.5 / 34.8 | 82.4 / 144.1 |
+| 5,000 | 14.3 / 37.1 | 80.7 / 141.1 |
 
-Neither series increased steadily. This case uses 160 files and no Git history. Use the project workload to size a real view and repeat the depth test with representative file counts before choosing a retention policy.
+Btrfs p95 rose from 16.6 to 37.1 ms across these windows. XFS p95 ranged from 127.9 to 144.1 ms. This case uses 160 files and no Git history. Repeat the depth test with representative file counts before choosing a retention policy.
