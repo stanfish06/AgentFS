@@ -41,7 +41,7 @@ Decision: Detect the filesystem of `--store` at startup. Use [subvolume snapshot
 Alternatives:
 
 - OverlayFS above XFS adds a writable layer. A checkpoint still needs a stable version of that layer and its lower tree.
-- [Thin snapshots below XFS](https://docs.kernel.org/admin-guide/device-mapper/thin-provisioning.html) capture a whole logical device. A checkpoint per view needs separate volumes and pool management. Both arrangements have benchmark candidates.
+- [Thin snapshots below XFS](https://docs.kernel.org/admin-guide/device-mapper/thin-provisioning.html) capture a whole logical device. Each view needs a volume and pool management. See the [comparison](bench-comparison.md#recommendation).
 
 Consequences: Btrfs snapshots share metadata and data initially. XFS shares file extents and creates each directory entry and inode. A large tree can keep writers paused while XFS walks it. Keep build paths explicit (D9). An administrator must protect XFS checkpoint directories from edits. The daemon exports only live views.
 
@@ -522,6 +522,7 @@ decision D22
   at fileapi/files.go "func (v *view) mutate"
   at fileapi/paths_linux.go "func openBelow"
   at fileapi/agentfs-files@.service "RestrictAddressFamilies=AF_UNIX"
+  at fileapi/managed.conf "ConditionPathIsMountPoint="
   at fileapi/server_test.go "func TestUnix("
 ```
 

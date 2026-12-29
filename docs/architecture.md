@@ -225,13 +225,15 @@ Planned events: merge finished, merge conflict, checkpoint, quota near and reach
 
 ## Performance
 
-Measure project work, branch time and checkpoint latency separately. `make compare-vm` compares both filesystems. See [Testing](testing.md#benchmark).
+Measure project work, branch time and checkpoint latency separately. See the [comparison](bench-comparison.md#recommendation) and [test commands](testing.md#benchmark).
 
 | Measure | Proposed limit |
 | --- | --- |
 | Build in a view, against a plain folder | At most 10% slower |
 | Branch of a workspace with 100,000 files | Under 1 s |
 | Checkpoint | Under 100 ms |
+
+At sixteen agents in separate views, the [measured p95](bench-comparison.md#project-measurements) for checkpoint replies was 84 ms on Btrfs and 3,442 ms on XFS. The two [100,000-file branches](bench-comparison.md#large-trees) took 12 to 17 ms on Btrfs and 24 to 25 s on XFS. In this case XFS had the lower build overhead. A shared Git index and several simultaneous saves of the same view change the result.
 
 In the earlier Btrfs run (`bench/bench.toml`, Linux 6.18 VM, 8 CPUs and 8 agents), builds on snapshots took as long as on a plain copy, the median checkpoint took 2 ms after a build and 16 ms while other agents rewrote tables, and after 1,000 checkpoints of one view a checkpoint took 2.4 ms instead of 1.9 ms. Through the daemon, 8 agents that each rewrote five files per step in a workspace of 17,000 files waited 8 ms per checkpoint, and 18 ms at the 95th percentile. A branch took 23 ms, because its name has to reach the disk before the answer. In the same workspace, a rebase took 29 ms when the parent had changed 1 file, 158 ms for 100 and 980 ms for 1,000. The sandbox stood still for 27, 150 and 606 ms of that. When git had to merge 1, 100 and 1,000 of the files, it took 44, 393 and 2,940 ms and the sandbox stood still for 30, 169 and 954 ms. A merge of 1, 100 and 1,000 changed files took 48, 219 and 1,106 ms, and the parent stood still for 23, 127 and 453 ms. Two weak spots showed up: memory for files that every agent reads (D8, D15), and writes by several agents into one view (D6).
 
@@ -241,7 +243,7 @@ Known risk: agents that force writes to disk queue on the volume's commit. arXiv
 
 1. How do sandboxes keep one agent from clearing or editing the package store that all of them use (D15)?
 2. How do put-aside files come back: unpacked by the daemon when asked, or on first access through fanotify pre-content events (kernel 6.14)?
-3. How many old checkpoints can a workspace keep? 8 agents that changed 20 files per step waited 40 ms for a checkpoint with none kept, 80 ms with 1,200 of the same workspace and 129 ms with 4,800. Those of another workspace made no difference, and deleting the old ones undid it.
+3. How does retention scale with the number of files and Git objects? An earlier Btrfs workload slowed from 40 ms to 129 ms at 4,800 checkpoints. The [small-tree comparison](bench-comparison.md#retained-history) recovered the first checkpoint after 5,032 on both stores and showed no steady increase.
 4. Do agents see earlier states as a read-only folder or only through tools?
 5. How should the broker and file API drain in-flight writes for a live checkpoint without stopping the VMs?
 6. What do agents do to files in real runs? Nobody has published such recordings (arXiv 2612.31379).
