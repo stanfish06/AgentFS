@@ -2,6 +2,8 @@
 
 Use the [file service](fileapi-usage.md) for application requests between builds. Mount a view when software needs paths, descriptors and locks (D23). The host owns the project tree. The guest needs a kernel, a disposable root and the `viewfs` helper.
 
+For shared writers that use advisory locks, use the broker on both guests. Native Kata virtio-fs was faster for reads, but its locks [did not exclude the host in this configuration](#mount-measurements).
+
 ## Endpoints
 
 Build with `make build`. Run one foreground broker per view. Its first argument is the live directory reported by `agentfs views`, owned by a non-root user. Start as that owner or let root open the directory and drop privileges per connection. Place the sockets in a private host directory outside the view. Keep the privileged management socket separate.
@@ -55,3 +57,34 @@ done
 The integration test writes through the Unix API before guest boot. A host process and two guest processes race for one filename. They test rename, reopen, POSIX locks, `flock` and the Git index. Both VMs read a live API edit. Kata commits it and Firecracker commits another edit. The API must reject a stale retry. The guests build and test, then the host kills Firecracker while it holds locks and boots a replacement. After all clients stop, the daemon captures and restores the project. Both commits must survive, Git must pass `fsck` and `target` must be empty.
 
 `make compare-guests` checks the native Kata mount against host locks separately. A result of `acquired` means both sides held an exclusive lock at the same time. It then measures host access, the host broker mount, native Kata virtio-fs and both guest broker mounts. Set `SAMPLES` from 1 to 1,000. Raw latencies and the native lock probe are in `bench/results/*-guests.json`.
+
+## Mount measurements
+
+Across all four runs, Kata’s native virtio-fs mount observed rename, an old open descriptor and exclusive creation correctly. The guest also acquired both `lockf` and `flock` while the host held exclusive locks of the same types on that file. We used virtiofsd 1.14.0 with `cache=never`. Recheck these operations when changing the kernel, daemon or mount options. The separate `make checks-guests` test checks that the broker refuses a conflicting lock and releases locks after disconnection.
+
+At `aa6cd5b`, a Linux 6.18.68 VM with eight CPUs and 12 GiB of memory ran Kata 3.32.0 alongside Firecracker 1.18.0 on the [storage test host](bench-comparison.md#project-measurements). Each group identifies the Kata VMM in that run. CLH means Cloud Hypervisor 55.0.0. Host rows run inside the outer VM. The two guests run under nested KVM. Host direct and Kata virtio-fs use a separate directory on the same disk. The other three paths use the broker on an AgentFS view.
+
+Each path ran sequentially. Stat, open/read/close and write show p50 / p95 over 100 operations after warmup. Files are 4 KiB. Write creates a temporary file, syncs it and renames it. The [file API](fileapi-usage.md#local-request-latency) additionally syncs the directory. Git shows the median of ten `git --no-optional-locks status --porcelain -uno` calls on 64 staged files.
+
+| Store | Kata VMM | Path | Stat, µs | Read, µs | Write, ms | Git, ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| Btrfs | QEMU | Host direct | 4.6 / 6.9 | 10.2 / 17.3 | 1.601 / 1.838 | 4.37 |
+| Btrfs | QEMU | Host FUSE | 144.4 / 237.6 | 374.3 / 552.3 | 2.562 / 2.894 | 19.07 |
+| Btrfs | QEMU | Kata virtio-fs | 229.1 / 325.0 | 460.7 / 550.6 | 2.867 / 3.473 | 42.72 |
+| Btrfs | QEMU | Kata vsock | 492.4 / 598.9 | 1128.4 / 1325.4 | 4.076 / 4.812 | 104.00 |
+| Btrfs | QEMU | Firecracker vsock | 751.4 / 986.0 | 1928.7 / 2367.6 | 5.517 / 6.715 | 81.94 |
+| Btrfs | CLH | Host direct | 4.5 / 6.2 | 9.8 / 15.9 | 1.644 / 1.840 | 4.23 |
+| Btrfs | CLH | Host FUSE | 138.5 / 225.9 | 363.3 / 533.6 | 2.359 / 2.748 | 31.69 |
+| Btrfs | CLH | Kata virtio-fs | 253.1 / 317.3 | 485.6 / 582.9 | 3.063 / 3.647 | 55.47 |
+| Btrfs | CLH | Kata vsock | 522.7 / 606.3 | 1085.3 / 1257.5 | 3.973 / 4.747 | 73.62 |
+| Btrfs | CLH | Firecracker vsock | 777.6 / 1018.7 | 2013.5 / 2446.2 | 5.657 / 6.605 | 80.48 |
+| XFS | QEMU | Host direct | 5.7 / 9.8 | 13.2 / 21.7 | 1.202 / 1.719 | 4.41 |
+| XFS | QEMU | Host FUSE | 130.4 / 198.2 | 351.5 / 550.9 | 1.809 / 2.331 | 32.42 |
+| XFS | QEMU | Kata virtio-fs | 228.3 / 328.9 | 463.1 / 619.4 | 2.342 / 3.054 | 43.29 |
+| XFS | QEMU | Kata vsock | 502.2 / 664.8 | 1141.5 / 1340.3 | 3.490 / 4.345 | 97.84 |
+| XFS | QEMU | Firecracker vsock | 787.5 / 1006.7 | 2059.9 / 2398.2 | 5.061 / 6.193 | 85.07 |
+| XFS | CLH | Host direct | 6.1 / 9.3 | 14.8 / 28.2 | 1.247 / 1.701 | 4.16 |
+| XFS | CLH | Host FUSE | 133.9 / 226.2 | 352.6 / 575.6 | 1.872 / 2.340 | 31.72 |
+| XFS | CLH | Kata virtio-fs | 230.3 / 336.5 | 453.5 / 598.3 | 2.215 / 2.827 | 55.84 |
+| XFS | CLH | Kata vsock | 523.6 / 626.6 | 1102.9 / 1254.0 | 3.511 / 4.494 | 64.80 |
+| XFS | CLH | Firecracker vsock | 670.6 / 830.9 | 1685.0 / 2444.5 | 4.350 / 5.337 | 80.60 |

@@ -537,7 +537,7 @@ Decision: Keep one writable directory on the host. Export just that view through
 Alternatives:
 
 - A shared writable block device would give independent kernels their own filesystem state for the same blocks. The daemon also needs direct access to the project.
-- [Virtio-fs](https://docs.kernel.org/filesystems/virtiofs.html) uses the FUSE protocol over virtqueues. The Kata baseline runs file operations and Git status through this path. The lock probe in `make compare-guests` tests whether its locks reach the host before relying on it for shared writers.
+- [Virtio-fs](https://docs.kernel.org/filesystems/virtiofs.html) uses the FUSE protocol over virtqueues. Kata read 4 KiB faster over this path in all four [mount tests](viewfs-guests.md#mount-measurements). With virtiofsd 1.14.0 and `cache=never`, both `lockf` and `flock` let the guest take a lock that the host held exclusively. Use the broker for shared writers that need these locks.
 - NFS needs a guest network path and a client. The pinned guest kernel has `CONFIG_NFS_FS` disabled.
 
 Consequences: Bind the broker to the QEMU guest CID or the per-VM Cloud Hypervisor or Firecracker socket. Stop admitting clients before reassigning an endpoint. A disconnected session releases advisory locks. Git lockfiles persist and need explicit recovery. Stop external writers before capture (D10).
