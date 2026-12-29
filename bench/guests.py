@@ -1,15 +1,17 @@
 """Launch Kata and Firecracker inside the disposable vm-clients machine."""
 
+import fcntl
 import json
 import os
 import re
+import signal
 import subprocess
 import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
 
-from guest import PORT, UID
+from guest import PORT, UID, assert_locked, exclusive, publish
 from tests.daemon import Daemon
 
 BIN = Path("/repo/zig-out/bin")
@@ -185,6 +187,85 @@ def files(*args: str, data: bytes | None = None) -> bytes:
     ).stdout
 
 
+def try_lock() -> bool:
+    with (HOST / "guard").open("r+b") as guard:
+        try:
+            fcntl.lockf(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+
+
+def project(clients: Guests) -> None:
+    names = ("kata", "firecracker", "host")
+    for name in names[:2]:
+        clients.wait(f"{name} mount", (HOST / f"{name}.ready").exists)
+    first = files("read", "firecracker.ready")
+    assert first and first != files("read", "kata.ready")
+    with (HOST / "guard").open("r+b") as guard:
+        fcntl.lockf(guard, fcntl.LOCK_EX)
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        publish(HOST / "source.py", b"print(1)\n")
+        (HOST / "begin").touch()
+        exclusive(HOST, "host")
+        for name in names[:2]:
+            clients.wait(f"{name} lock check", (HOST / f"{name}.result").exists)
+    winners = [name for name in names if (HOST / f"{name}.result").read_text() == "won"]
+    assert winners == [(HOST / "winner").read_text()]
+    print("Old descriptor, reopen, exclusive create and both host locks passed")
+
+    (HOST / "project").touch()
+    clients.wait("Git index owner", (HOST / "index-held").exists)
+    lock = HOST / ".git/index.lock"
+    try:
+        lock.touch(exist_ok=False)
+    except FileExistsError:
+        pass
+    else:
+        raise AssertionError("host acquired Kata's Git index lock")
+    (HOST / "host-busy").touch()
+    clients.wait("cross-VM Git commits, build and test", (HOST / "kata-blocked").exists)
+    assert files("read", "target/result") == b"42\n"
+    assert_locked(HOST / "guard")
+    print("Kata and Firecracker committed, ran git fsck, built and tested")
+
+    # Kill a real VMM while it holds all three locks. The kernel releases the
+    # session locks. A stale pathname needs explicit Git recovery.
+    crashed = clients.children.pop("firecracker")
+    crashed.kill()
+    assert crashed.wait(timeout=10) == -signal.SIGKILL
+    clients.wait("lock release after VMM death", try_lock)
+    assert lock.read_bytes() == b""
+    lock.unlink()
+    (HOST / "restart").touch()
+    if HYBRID.is_socket():
+        HYBRID.unlink()
+    clients.firecracker()
+    clients.wait("fresh Firecracker boot", (HOST / "firecracker-reconnected").exists)
+    assert files("read", "firecracker-reconnected") != first
+    (HOST / "finish").touch()
+    for name in names[:2]:
+        assert clients.children[name].wait(timeout=30) == 0, name
+    assert files("read", "source.py") == b"print(6 * 7)\n"
+    print("Firecracker crash, Git lockfile cleanup and reconnect passed")
+
+
+def restore(daemon: Daemon) -> None:
+    # All writers, the API and broker have stopped before taking a checkpoint.
+    checkpoint = daemon.call("checkpoint", view="main")["checkpoint"]
+    (daemon.view() / "source.py").write_bytes(b"later")
+    daemon.call("restore", checkpoint=checkpoint, view="restored")
+    root = daemon.view("restored")
+    assert (root / "source.py").read_bytes() == b"print(6 * 7)\n"
+    assert not list((root / "target").iterdir())
+    git = ["git", "-c", f"safe.directory={root}"]
+    subprocess.run([*git, "fsck", "--full"], cwd=root, check=True, timeout=15)
+    count = subprocess.check_output([*git, "rev-list", "--count", "HEAD"], cwd=root)
+    assert count.strip() == b"2"
+    print("Restored project with both Git commits and empty build directory")
+
+
 def main() -> None:
     assert Path("/job/command").is_file() and Path("/dev/kvm").is_char_device()
     RUN.mkdir()
@@ -195,26 +276,29 @@ def main() -> None:
     base = Path(os.environ["AGENTFS_VOLUME"]) / "test-guests"
     base.mkdir()
     daemon = Daemon(base)
-    with Guests() as clients:
-        clients.callback(daemon.stop)
+    with ExitStack() as cleanup:
+        cleanup.callback(daemon.stop)
         daemon.start()
         daemon.call("create", uid=UID, gid=UID, build=["target"])
         view = daemon.view()
+        clients = cleanup.enter_context(Guests())
         clients.api(view)
         files("create", "input", data=b"before boot")
         assert files("read", "input") == b"before boot"
         print("API visible before guest boot")
+        files("create", "source.py", data=b"print(0)\n")
+        files("create", "guard", data=b"lock")
+        files(
+            "create",
+            "Makefile",
+            data=b"test:\n\tpython3 source.py >target/result\n\ttest $$(cat target/result) = 42\n",
+        )
         cid = clients.kata()
         clients.mount(view, cid)
         clients.firecracker()
-        for name in ("kata", "firecracker"):
-            clients.wait(f"{name} mount", (HOST / f"{name}.ready").exists)
-        assert files("read", "firecracker.ready") == b"ready"
-        (HOST / "finish").touch()
-        for name in ("kata", "firecracker"):
-            assert clients.children[name].wait(timeout=30) == 0, name
-        assert files("read", "kata.ready") == b"ready"
-        print("Guest and host mounts passed")
+        project(clients)
+        clients.close()
+        restore(daemon)
 
 
 if __name__ == "__main__":

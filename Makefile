@@ -134,6 +134,8 @@ compare-vm: build ## Compare Btrfs and XFS (CONFIG=compare.toml for full, ARGS=-
 	VM_TIMEOUT=3h VM_USER=root scripts/vm.sh 'cd bench && PYTHONPATH=src unshare --mount --propagation private \
 		.venv/bin/python -m agentfs_bench.compare --config $(or $(CONFIG),compare-quick.toml) $(ARGS)'
 
-checks-guests: build ## Boot Kata and Firecracker with a shared AgentFS view
+GUEST_FS ?= btrfs
+checks-guests: build ## Share a Btrfs or XFS view between Kata and Firecracker (GUEST_FS=xfs)
+	@case "$(GUEST_FS)" in btrfs|xfs) ;; *) echo "GUEST_FS must be btrfs or xfs"; exit 2;; esac
 	VM_PROFILE=vm-clients VM_USER=root VM_TIMEOUT=15m scripts/vm.sh 'set -eu; scripts/guest-image.sh; \
-		cd bench && .venv/bin/python -u guests.py'
+		cd bench && AGENTFS_VOLUME=$(if $(filter xfs,$(GUEST_FS)),/xfs,/store) .venv/bin/python -u guests.py'
