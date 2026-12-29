@@ -8,6 +8,7 @@ Read `docs/bench-comparison.md` (Running, Workloads, Interpreting the report).
 
 - `bench/compare.toml` and `bench/compare-quick.toml` configure the cross-filesystem trials. `bench/src/agentfs_bench/compare.py` schedules them, `bench/src/agentfs_bench/compare_workloads.py` verifies each workload, and `bench/src/agentfs_bench/comparison.py` writes the report.
 - `bench/guests.py` launches both runtimes. `bench/guest.py` runs in each guest.
+- `bench/src/agentfs_bench/compare_builds.py` checks warm Rust and web builds against private copies.
 - `bench/tests/test_xfs.py` checks strict clones, metadata, races and recovery.
 - `bench/bench.toml`, `bench/quick.toml`: the options of a run.
 - `bench/driver.zig`, `bench/small_files.zig`: the program that makes the timed kernel calls and the small file load.

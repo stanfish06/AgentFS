@@ -12,7 +12,7 @@ PYTHON := $(CURDIR)/bench/.venv/bin/python
 
 .PHONY: help setup build docs models fmt lint test check volume volume-down volume-status volume-remove \
 	daemon fetch checks checks-vm checks-xfs-vm checks-viewfs storage-vm bench bench-quick bench-vm compare-vm \
-	guest-preflight checks-api checks-api-vm bench-api bench-api-vm checks-guests compare-guests
+	guest-preflight checks-api checks-api-vm bench-api bench-api-vm checks-guests compare-guests compare-builds
 
 help: ## List targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -151,6 +151,10 @@ bench-vm: build fetch ## Run a small version of the benchmark in the test VM
 compare-vm: build ## Compare Btrfs and XFS (CONFIG=compare.toml for full, ARGS=--dm-thin for thin snapshots)
 	VM_TIMEOUT=3h VM_USER=root scripts/vm.sh 'cd bench && PYTHONPATH=src unshare --mount --propagation private \
 		.venv/bin/python -m agentfs_bench.compare --config $(or $(CONFIG),compare-quick.toml) $(ARGS)'
+
+compare-builds: build fetch ## Compare warm Rust and web builds on both stores against private copies
+	VM_TIMEOUT=2h VM_USER=root VM_PROFILE=vm-clients scripts/vm.sh 'cd bench && PYTHONPATH=src unshare --mount --propagation private \
+		.venv/bin/python -m agentfs_bench.compare_builds $(ARGS)'
 
 GUEST_FS ?= btrfs
 KATA_VMM ?= qemu

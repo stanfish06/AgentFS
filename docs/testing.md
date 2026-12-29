@@ -28,6 +28,7 @@ flowchart LR
 | Mounts | Linux FUSE | Three local mounts, protocol limits, Git, builds and locks | `make checks-viewfs` |
 | Guests | Kata on QEMU or Cloud Hypervisor and standalone Firecracker | Two real guests sharing a view with the host and file API | `make checks-guests`, with `GUEST_FS=btrfs` or `xfs` and `KATA_VMM=qemu` or `clh` |
 | Storage comparison | VM on two disks | Daemons, raw copies, OverlayFS, plain builds and optional dm-thin | `make compare-vm ARGS=--dm-thin` |
+| Warm builds | Cargo, TypeScript and Vite | Independent views against private copies on both filesystems | `make compare-builds` |
 | Benchmark | fio, real builds, `bench/small_files.zig` | Speed, memory and disk use of the candidates | `make bench` |
 
 ## End-to-end flows
@@ -73,6 +74,8 @@ Run `make guest-preflight` on x86-64 to check nested KVM, FUSE, vhost-vsock, con
 ## Benchmark
 
 Use the [comparison guide](bench-comparison.md) for storage placement, large trees and history depth. Use the [guest matrix](viewfs-guests.md#verification) to isolate mount costs. Use `make bench-api` for local socket latency or `make bench-api-vm` for the same service on both filesystems.
+
+`make compare-builds` fetches the fixtures and runs warm builds offline in a 12 GiB VM. It alternates private copies and daemon branches, verifies each artifact and writes paired timings under `bench/results/*-builds/`. For a short check run `make compare-builds ARGS="--agents 8 --steps 1 --repeats 1"`.
 
 The older build benchmark runs on Btrfs.
 
