@@ -28,6 +28,7 @@ class HistoryRun(Options):
 
 
 class Comparison(Options):
+    backends: list[str] | None = Field(default=None, min_length=1)
     agents: list[Agents] = Field(min_length=1)
     layouts: list[Layout] = Field(min_length=1)
     repeats: PositiveInt
@@ -41,6 +42,8 @@ class Comparison(Options):
 
     @model_validator(mode="after")
     def unique_trials(self) -> Self:
+        if self.backends and len(set(self.backends)) != len(self.backends):
+            raise ValueError("a backend may appear only once")
         if len(set(self.agents)) != len(self.agents) or len(set(self.layouts)) != len(self.layouts):
             raise ValueError("use repeats instead of duplicate agent counts or layouts")
         return self
@@ -107,7 +110,7 @@ class Summary:
             "Ranks use the next whole sample. For fewer than 100 samples p99 is the maximum. "
             "A blank cell means this case did not run for that backend.",
             "",
-            "Both daemons use the same requests. The project runs Git status, compiles C and "
+            "The project runs Git status, compiles C and "
             "executes the result. All writers finish a step before the checkpoint burst. "
             "The history run grows a single shared view without dropping checkpoints.",
             "",

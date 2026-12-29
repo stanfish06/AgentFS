@@ -17,6 +17,7 @@ from typing import ClassVar
 from pydantic import BaseModel
 
 from agentfs_bench import driver
+from agentfs_bench.thin import ThinPool
 
 
 class Checkpoint(BaseModel):
@@ -74,6 +75,10 @@ class Candidate(ABC):
 
     def _checkpoint_path(self, view: str) -> Path:
         return self.root / "checkpoints" / f"{view}-{next(self._numbers)}"
+
+    def flush(self) -> None:
+        """Settle allocation counters outside timed operations."""
+        subprocess.run(["sync", "-f", self.root], check=True)
 
     def _snapshot(self, source: Path, dest: Path, *, writable: bool) -> float:
         seconds = driver.snapshot(source, dest, writable=writable)
@@ -421,3 +426,70 @@ class DaemonViews(Candidate):
         log = self.daemon.log.read_text()
         if code or "panic" in log or "cannot" in log:
             raise RuntimeError(f"daemon returned {code}: {log}")
+
+
+class XfsThin(Candidate):
+    """XFS inside dm-thin. Build folders stay on the outer XFS volume."""
+
+    name = "xfs-thin"
+
+    def __init__(self, volume: Path, build_dirs: Sequence[str] = ()) -> None:
+        super().__init__(volume, build_dirs)
+        self.pool = ThinPool(self.root)
+        self.devices: dict[str, int] = {}
+
+    def load(self, source: Path) -> None:
+        self.pool.initialize()
+        base = self.root / "layers/base"
+        self.pool.mount(0, base)
+        shutil.copytree(source, base, dirs_exist_ok=True, symlinks=True)
+        for folder in self.build_dirs:
+            if (base / folder).exists():
+                shutil.rmtree(base / folder)
+            (base / folder).mkdir(parents=True)
+
+    def _open(self, origin: int, view: str, parent: str | None = None) -> Path:
+        dest = self.root / "views" / view
+        self.devices[view] = self.pool.snapshot(origin)
+        self.pool.mount(self.devices[view], dest)
+        # Only live branches inherit the parent's warm build output.
+        for folder in self.build_dirs:
+            build = self.root / "build" / view / folder
+            build.parent.mkdir(parents=True, exist_ok=True)
+            if parent is None:
+                build.mkdir()
+            else:
+                driver.reflink(self.root / "build" / parent / folder, build)
+            driver.bind(build, dest / folder)
+            self.pool.cleanup.callback(driver.unmount, dest / folder)
+        return dest
+
+    def open(self, view: str) -> Path:
+        return self._open(0, view)
+
+    def branch(self, parent: str, view: str) -> Path:
+        return self._open(self.devices[parent], view, parent)
+
+    def checkpoint(self, view: str) -> Checkpoint:
+        start = time.perf_counter()
+        snapshot = self.pool.snapshot(self.devices[view])
+        seconds = time.perf_counter() - start
+        path = self.root / "checkpoints" / str(snapshot)
+        return Checkpoint(path=path, view=view, seconds=seconds)
+
+    def restore(self, checkpoint: Checkpoint, view: str) -> Path:
+        return self._open(int(checkpoint.path.name), view)
+
+    def files(self, checkpoint: Checkpoint) -> Path:
+        if not checkpoint.path.exists():
+            self.pool.mount(self.pool.snapshot(int(checkpoint.path.name)), checkpoint.path)
+        return checkpoint.path
+
+    def flush(self) -> None:
+        for path in [self.root / "layers/base", *(self.root / "views").iterdir()]:
+            subprocess.run(["sync", "-f", path], check=True)
+        super().flush()
+
+    def close(self) -> None:
+        self.pool.cleanup.close()
+        super().close()

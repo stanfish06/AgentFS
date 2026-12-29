@@ -9,7 +9,7 @@ NAMESPACE := unshare --mount $(if $(filter 0,$(shell id -u)),,--user --map-root-
 PYTHON := $(CURDIR)/bench/.venv/bin/python
 
 .PHONY: help setup build docs models fmt lint test check volume volume-down volume-status volume-remove \
-	daemon fetch checks checks-vm checks-xfs-vm storage-vm bench bench-quick bench-vm
+	daemon fetch checks checks-vm checks-xfs-vm storage-vm bench bench-quick bench-vm compare-vm
 
 help: ## List targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -104,3 +104,7 @@ bench-quick: build fetch ## Run a small version of the benchmark on the mounted 
 bench-vm: build fetch ## Run a small version of the benchmark in the test VM
 	VM_TIMEOUT=60m scripts/vm.sh 'cd bench && PYTHONPATH=src unshare --user --map-root-user --mount \
 		.venv/bin/python -m agentfs_bench --config $(or $(CONFIG),quick.toml)'
+
+compare-vm: build ## Compare Btrfs and XFS (CONFIG=compare.toml for full, ARGS=--dm-thin for thin snapshots)
+	VM_TIMEOUT=3h VM_USER=root scripts/vm.sh 'cd bench && PYTHONPATH=src unshare --mount --propagation private \
+		.venv/bin/python -m agentfs_bench.compare --config $(or $(CONFIG),compare-quick.toml) $(ARGS)'

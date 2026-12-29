@@ -1,0 +1,306 @@
+"""Run the Btrfs and XFS comparison in a private mount namespace inside the test VM."""
+
+import argparse
+import json
+import os
+import platform
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Generator, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Literal
+
+from agentfs_bench import compare_workloads as work
+from agentfs_bench import driver
+from agentfs_bench.__main__ import Log
+from agentfs_bench.candidates import (
+    Candidate,
+    DaemonViews,
+    Snapshots,
+    XfsOverlay,
+    XfsReflinks,
+    XfsThin,
+)
+from agentfs_bench.comparison import Comparison, Observation, Summary, Trial
+from agentfs_bench.sources import BENCH, Workspace
+
+BACKENDS: dict[str, tuple[str, type[Candidate]]] = {
+    "Btrfs daemon": ("btrfs", DaemonViews),
+    "XFS daemon": ("xfs", DaemonViews),
+    "Btrfs snapshot": ("btrfs", Snapshots),
+    "XFS reflink": ("xfs", XfsReflinks),
+    "XFS overlay": ("xfs", XfsOverlay),
+    "XFS dm-thin": ("xfs", XfsThin),
+}
+SAMPLE_SECONDS = 0.05
+HEARTBEAT_SECONDS = 15
+MIB = 1024 * 1024
+
+
+def select(
+    config: Comparison, *, dm_thin: bool, dm_only: bool
+) -> dict[str, tuple[str, type[Candidate]]]:
+    names = (
+        list(config.backends) if config.backends else [n for n in BACKENDS if n != "XFS dm-thin"]
+    )
+    unknown = set(names) - BACKENDS.keys()
+    if unknown:
+        raise ValueError(f"unknown backends {sorted(unknown)}, choose from {list(BACKENDS)}")
+    if dm_only:
+        names = ["XFS dm-thin"]
+    if dm_thin and "XFS dm-thin" not in names:
+        names.append("XFS dm-thin")
+    return {name: BACKENDS[name] for name in names}
+
+
+def trials(config: Comparison, backends: dict[str, tuple[str, type[Candidate]]]) -> Iterator[Trial]:
+    names = list(backends)
+    for repeat in range(1, config.repeats + 1):
+        # Alternate the first backend so the same one does not always pay for a cold cache.
+        for i, agents in enumerate(config.agents):
+            for j, layout in enumerate(config.layouts):
+                shift = (i + j + repeat - 1) % len(names)
+                for name in names[shift:] + names[:shift]:
+                    yield Trial(
+                        backend=name,
+                        workload="project",
+                        agents=agents,
+                        layout=layout,
+                        repeat=repeat,
+                    )
+        order = names if repeat % 2 else names[::-1]
+        for name in order:
+            yield Trial(
+                backend=name, workload="branch", agents=1, layout="independent", repeat=repeat
+            )
+        for name in order:
+            if backends[name][1] == DaemonViews:
+                yield Trial(
+                    backend=name,
+                    workload="history",
+                    agents=config.history.agents,
+                    layout="shared",
+                    repeat=repeat,
+                )
+
+
+def mount_info(root: Path, expected: str) -> dict[str, str]:
+    info = subprocess.check_output(
+        [
+            "findmnt",
+            "--json",
+            "--mountpoint",
+            root,
+            "--output",
+            "FSTYPE,SOURCE,TARGET,OPTIONS,PROPAGATION",
+        ]
+    )
+    mount = json.loads(info)["filesystems"][0]
+    if mount["fstype"] != expected or mount["propagation"] != "private":
+        raise RuntimeError(f"expected a private {expected} mount at {root}, found {mount}")
+    return mount
+
+
+@contextmanager
+def scratch(root: Path, kind: str) -> Generator[Path]:
+    """Only clean up the fresh directory from this trial, after its mounts have gone."""
+    parent = Path(tempfile.mkdtemp(prefix="agentfs-compare-", dir=root))
+    folder = parent / "data"
+    if kind == "btrfs":
+        driver.create(folder)
+    else:
+        folder.mkdir()
+    try:
+        yield folder
+    finally:
+        if f"/{parent.name}/" in Path("/proc/self/mountinfo").read_text():
+            raise RuntimeError(f"leaving {parent} in place because a mount remains")
+        if kind == "btrfs":
+            subprocess.run(["btrfs", "-q", "subvolume", "delete", "-R", folder], check=True)
+            # Removing the names is immediate. Wait for space reclamation before the next trial.
+            subprocess.run(["btrfs", "subvolume", "sync", root], check=True, capture_output=True)
+        else:
+            shutil.rmtree(folder)
+        parent.rmdir()
+
+
+def used(made: Candidate) -> int:
+    made.flush()
+    info = os.statvfs(made.root)
+    return (info.f_blocks - info.f_bfree) * info.f_frsize
+
+
+def cpu_time(group: Path) -> float:
+    stats = (group / "cpu.stat").read_text().split()
+    return int(stats[stats.index("usage_usec") + 1]) / 1_000_000
+
+
+def peak_memory(current: Path, stop: threading.Event) -> int:
+    peak = int(current.read_text())
+    while not stop.wait(SAMPLE_SECONDS):
+        peak = max(peak, int(current.read_text()))
+    return max(peak, int(current.read_text()))
+
+
+def measure(
+    trial: Trial,
+    config: Comparison,
+    made: Candidate,
+    workspace: Workspace,
+    group: Path,
+    log: Callable[[str], None],
+) -> Iterator[Observation]:
+    disk = used(made)
+    current = group / "memory.current"
+    initial = int(current.read_text())
+    cpu = cpu_time(group)
+    start = time.perf_counter()
+    stop = threading.Event()
+    with ThreadPoolExecutor(1) as sampler:
+        peak = sampler.submit(peak_memory, current, stop)
+        try:
+            match trial.workload:
+                case "project":
+                    yield from work.project(made, trial, config, workspace)
+                case "branch":
+                    yield from work.branch(made, trial, config)
+                case "history":
+                    if not isinstance(made, DaemonViews):
+                        raise TypeError("retention needs a daemon")
+                    yield from work.history(made, trial, config, log)
+        finally:
+            stop.set()
+    wall_seconds = time.perf_counter() - start
+    cpu_seconds = cpu_time(group) - cpu
+    disk_delta = used(made) - disk
+    measurements: list[tuple[str, Literal["s", "MiB"], float]] = [
+        ("trial wall", "s", wall_seconds),
+        ("trial CPU", "s", cpu_seconds),
+        ("trial allocated", "MiB", disk_delta / MIB),
+        ("trial memory at start", "MiB", initial / MIB),
+        ("trial memory peak", "MiB", max(initial, peak.result()) / MIB),
+    ]
+    for metric, unit, value in measurements:
+        yield Observation(**trial.model_dump(), metric=metric, unit=unit, value=value)
+
+
+@contextmanager
+def heartbeat(log: Callable[[str], None], label: str) -> Generator[None]:
+    stop = threading.Event()
+    started = time.monotonic()
+
+    def report() -> None:
+        while not stop.wait(HEARTBEAT_SECONDS):
+            log(f"running {label} for {time.monotonic() - started:.0f} s")
+
+    worker = threading.Thread(target=report, daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        worker.join()
+
+
+def run(
+    config: Comparison,
+    backends: dict[str, tuple[str, type[Candidate]]],
+    mounts: dict[str, Path],
+    out: Path,
+) -> None:
+    log = Log(out / "run.log")
+    summary = Summary()
+    host = f"Linux {platform.release()}, {platform.machine()}, {os.cpu_count()} CPUs."
+    log(f"{host} Results in {out}")
+    complete = False
+    try:
+        if os.geteuid() != 0 or Path("/proc/self/ns/mnt").samefile("/proc/1/ns/mnt"):
+            raise RuntimeError(
+                "run in the test VM as root with unshare --mount --propagation private"
+            )
+        group = Path("/sys/fs/cgroup") / Path("/proc/self/cgroup").read_text().strip().split("::")[
+            1
+        ].lstrip("/")
+        system = {
+            "host": host,
+            "cgroup": str(group),
+            "sample_seconds": SAMPLE_SECONDS,
+            "mounts": {kind: mount_info(root, kind) for kind, root in mounts.items()},
+            "backends": list(backends),
+        }
+        (out / "system.json").write_text(json.dumps(system, indent=2) + "\n")
+        for root in mounts.values():
+            work.space_check(root, config)
+        plan = list(trials(config, backends))
+        with (
+            tempfile.TemporaryDirectory(dir="/run", prefix="agentfs-build-") as target,
+            (out / "results.jsonl").open("x", buffering=1) as raw,
+        ):
+            workspace = Workspace(Path(target))
+            for number, trial in enumerate(plan, 1):
+                label = (
+                    f"{number}/{len(plan)} {trial.backend}, {trial.workload}, "
+                    f"{trial.agents} agents, {trial.layout}"
+                )
+                log(label)
+                kind, backend = backends[trial.backend]
+                root = mounts[kind]
+                with heartbeat(log, label), scratch(root, kind) as volume:
+                    source = volume / "source"
+                    if kind == "btrfs":
+                        driver.create(source)
+                    else:
+                        source.mkdir()
+                    work.seed(source, config, trial)
+                    made = backend(volume, ["target"] if trial.workload == "project" else [])
+                    try:
+                        made.load(source)
+                        for value in measure(trial, config, made, workspace, group, log):
+                            raw.write(value.model_dump_json() + "\n")
+                            summary.add(value)
+                    finally:
+                        made.close()
+                summary.write(out / "report.md", host, complete=False)
+        complete = True
+        log("All trials passed their restore checks")
+    except BaseException as error:
+        log(f"stopped: {error!r}")
+        raise
+    finally:
+        summary.write(out / "report.md", host, complete=complete)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=BENCH / "compare-quick.toml")
+    parser.add_argument("--btrfs", type=Path, default=Path("/store"))
+    parser.add_argument("--xfs", type=Path, default=Path("/xfs"))
+    parser.add_argument("--out", type=Path, default=BENCH / "results")
+    parser.add_argument(
+        "--plan", action="store_true", help="print the trial matrix without mounting"
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dm-thin", action="store_true", help="include XFS on a fresh dm-thin pool")
+    mode.add_argument("--dm-thin-only", action="store_true", help="run only the dm-thin arm")
+    args = parser.parse_args()
+    config = Comparison.load(args.config)
+    backends = select(config, dm_thin=args.dm_thin, dm_only=args.dm_thin_only)
+    if args.plan:
+        for trial in trials(config, backends):
+            print(trial.model_dump_json())
+        return
+    out = args.out / f"{datetime.now():%Y-%m-%d-%H%M%S-%f}-compare"
+    out.mkdir(parents=True)
+    shutil.copyfile(args.config, out / "config.toml")
+    mounts = {kind: getattr(args, kind) for kind, _ in backends.values()}
+    run(config, backends, mounts, out)
+
+
+if __name__ == "__main__":
+    main()

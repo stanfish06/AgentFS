@@ -1,4 +1,5 @@
 # Exercise all concurrency levels and both layouts. Use compare.toml for longer runs.
+# Optional subset, e.g. backends = ["XFS dm-thin"] on the disposable VM disks.
 agents = [1, 4, 8, 16]
 layouts = ["independent", "shared"]
 repeats = 1

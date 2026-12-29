@@ -1,0 +1,61 @@
+"""Unprivileged checks for the storage workload and the trial matrix."""
+
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from agentfs_bench.compare import BACKENDS, trials
+from agentfs_bench.compare_workloads import burst, edit, git, seed, status
+from agentfs_bench.comparison import Comparison, Trial
+
+PROFILE = Path(__file__).parents[1] / "compare-quick.toml"
+
+
+def test_every_backend_gets_identical_trials() -> None:
+    config = Comparison.load(PROFILE)
+    plan = list(trials(config, BACKENDS))
+    for name in BACKENDS:
+        projects = [t for t in plan if t.backend == name and t.workload == "project"]
+        assert {(t.agents, t.layout) for t in projects} == {
+            (n, layout) for n in config.agents for layout in config.layouts
+        }
+        assert len(projects) == len(config.agents) * len(config.layouts) * config.repeats
+    histories = [t for t in plan if t.workload == "history"]
+    assert {t.backend for t in histories} == {"Btrfs daemon", "XFS daemon"}
+
+
+def test_concurrent_edits_keep_the_same_git_base_for_every_backend(tmp_path: Path) -> None:
+    config = Comparison.load(PROFILE)
+    trial = Trial(backend="fixture", workload="project", layout="shared", agents=4, repeat=1)
+    left, right = tmp_path / "left", tmp_path / "right"
+    for folder in (left, right):
+        folder.mkdir()
+        seed(folder, config, trial)
+    assert git(left, "rev-parse", "HEAD") == git(right, "rev-parse", "HEAD")
+
+    def writer(agent: int) -> int:
+        edit(left, agent, 7, config)
+        return threading.get_ident()
+
+    with ThreadPoolExecutor(trial.agents) as pool:
+        workers, elapsed = burst(pool, trial.agents, writer)
+    assert len(set(workers)) == trial.agents
+    assert elapsed > 0
+    for agent in range(trial.agents):
+        status(left, agent)
+    assert not git(right, "status", "--porcelain")
+    assert len(git(left, "diff", "--name-only").splitlines()) == config.edits * trial.agents
+
+
+def test_optional_block_backend_can_run_on_its_own() -> None:
+    from agentfs_bench.compare import select
+
+    options = Comparison.load(PROFILE)
+    default = select(options, dm_thin=False, dm_only=False)
+    assert "XFS dm-thin" not in default
+    assert set(select(options, dm_thin=True, dm_only=False)) == {*default, "XFS dm-thin"}
+    profile = options.model_copy(update={"backends": ["XFS dm-thin"]})
+    only = select(profile, dm_thin=False, dm_only=False)
+    assert only == select(options, dm_thin=False, dm_only=True)
+    assert {t.workload for t in trials(profile, only)} == {"project", "branch"}
+    assert {t.backend for t in trials(profile, only)} == {"XFS dm-thin"}
