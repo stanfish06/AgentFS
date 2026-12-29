@@ -20,18 +20,23 @@ Not covered: process memory (D2), network effects, and isolation of the sandbox 
 
 ## Deployment
 
-One Linux server, possibly without internet, runs the application, the daemon and 8 to 16 agents at once. The kernel is stock, 6.12 or newer. Sandboxes are containers first and Kata microVMs later.
+One Linux host runs the application, daemon and 8 to 16 agents. The workspace lives on the host through VM restarts. Every client of one view gets the same project and Git files. The system disks are disposable (D2). The multi-host proposal keeps one active owner per workspace (D21).
 
 ```mermaid
 flowchart LR
-    app["application"] -->|"requests on a Unix socket"| daemon["AgentFS daemon, root"]
-    daemon -->|"events: conflict, quota, checkpoint"| app
-    daemon -->|"snapshots, mounts"| store[("btrfs volume")]
-    store -->|"view as work folder"| a["sandbox of agent A"]
-    store -->|"view as work folder"| b["sandbox of agent B"]
+    app["application"] -->|private control socket| daemon["agentfs as root"]
+    daemon --> store[("Btrfs or XFS store")]
+    store -->|live view| view["one directory"]
+    app -->|Unix socket| files["agentfs-files"]
+    remote["remote client"] -->|optional mutual TLS| files
+    files --> view
+    local["host tools"] -->|Unix socket| broker["viewfs"]
+    kata["Kata with QEMU"] -->|FUSE over vsock| broker
+    fc["Firecracker"] -->|vsock to Unix socket| broker
+    broker --> view
 ```
 
-Sandboxes get a mounted folder and no other access to the store or the daemon.
+Mount only the selected view into a sandbox, conventionally at `/workspace` (D23). Local file operations need neither the broker nor a VM (D22). The application controls when to start execution and when to stop writers.
 
 ## Modules
 
@@ -46,12 +51,14 @@ Sandboxes get a mounted folder and no other access to the store or the daemon.
 
 | Boundary | Defined in |
 | --- | --- |
+| [File requests](fileapi-usage.md) | `fileapi/http.go` |
+| [Guest mounts](viewfs-guests.md) | `viewfs/viewfs.c`, `viewfs/session.c` |
 | Requests to the daemon | `src/server.zig` |
 | Folders of the store | `src/store.zig` |
 | `bench-driver` command line, used by the Python code | `bench/driver.zig` |
 | Benchmark options | `bench/src/agentfs_bench/config.py` |
 
-A request is one line of JSON on a Unix socket, and so is its answer: `{"ok":true,"result":...}` or `{"ok":false,"error":"UnknownView"}`. An error can also name the `view`, the `path` or the `folders` that it is about, and give the reason in `message`. What an `ok` answer reports is on disk. A connection is answered in order; open several to work in parallel.
+A management request is one line of JSON on a Unix socket, and so is its answer: `{"ok":true,"result":...}` or `{"ok":false,"error":"UnknownView"}`. An error can also name the `view`, the `path` or the `folders` that it is about, and give the reason in `message`. What an `ok` answer reports is on disk. A connection is answered in order; open several to work in parallel.
 
 | `op` | Fields | Does |
 | --- | --- | --- |
@@ -178,7 +185,7 @@ The answer `RebaseFirst` means that somebody has to look at the result in the ch
 
 ## Security and permissions
 
-Only root and the user given with `--owner` can connect to the socket, and they can do everything. The application decides for its agents until rights are built.
+Only root and the user given with `--owner` can use the management socket. Both have full store access. Keep that socket away from file clients. Each broker worker runs as the view owner. A vsock CID identifies a runtime assignment, so retire its listener before reuse. The application decides for its agents until rights are built.
 
 Planned: rights are per workspace (D3). The daemon checks them when it opens a view: without read there is no view, and with read only the view is a read-only mount. It records the person, agent and step of every commit and merge.
 
@@ -236,7 +243,7 @@ Known risk: agents that force writes to disk queue on the volume's commit. arXiv
 2. How do put-aside files come back: unpacked by the daemon when asked, or on first access through fanotify pre-content events (kernel 6.14)?
 3. How many old checkpoints can a workspace keep? 8 agents that changed 20 files per step waited 40 ms for a checkpoint with none kept, 80 ms with 1,200 of the same workspace and 129 ms with 4,800. Those of another workspace made no difference, and deleting the old ones undid it.
 4. Do agents see earlier states as a read-only folder or only through tools?
-5. Do views and file locks work the same in Kata microVMs over virtio-fs?
+5. How should the broker and file API drain in-flight writes for a live checkpoint without stopping the VMs?
 6. What do agents do to files in real runs? Nobody has published such recordings (arXiv 2612.31379).
 
 ## State models

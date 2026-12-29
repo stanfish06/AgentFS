@@ -28,6 +28,7 @@ A record that begins with "Decided" was chosen by the project owner. One that be
 | D20 | A branch can take files from another branch | Copying files by hand |
 | D21 | One host owns a live workspace | Mount one writable tree from every host |
 | D22 | Use one file API over a Unix socket or mutual TLS | Starting a sandbox for each file operation |
+| D23 | Share one view with VM clients over vsock | One shared writable guest disk |
 
 ## D1. One local store uses Btrfs or reflink-enabled XFS
 
@@ -522,4 +523,30 @@ decision D22
   at fileapi/paths_linux.go "func openBelow"
   at fileapi/agentfs-files@.service "RestrictAddressFamilies=AF_UNIX"
   at fileapi/server_test.go "func TestUnix("
+```
+
+## D23. Share one view with VM clients over vsock
+
+Proposed for deployment. Implemented and tested with Kata on QEMU and standalone Firecracker.
+
+Context: The host and both guests need live project files, one Git index and compatible file locks. Each guest can discard its system disk.
+
+Decision: Keep one writable directory on the host. Export just that view through `viewfs`. A guest mount helper forwards Linux FUSE messages over vsock. Host tools can use a Unix socket mount or the [file API](fileapi-usage.md). The host kernel arbitrates access to the underlying files. See [Guest mounts](viewfs-guests.md).
+
+Alternatives:
+
+- A shared writable block device would give independent kernels their own filesystem state for the same blocks. The daemon also needs direct access to the project.
+- [Virtio-fs](https://docs.kernel.org/filesystems/virtiofs.html) uses the FUSE protocol over virtqueues. The Kata baseline runs file operations and Git status through this path. The lock probe in `make compare-guests` tests whether its locks reach the host before relying on it for shared writers.
+- NFS needs a guest network path and a client. The pinned guest kernel has `CONFIG_NFS_FS` disabled.
+
+Consequences: Keep the broker and VM identity binding under host control. Stop admitting clients before reassigning an allowed CID. A disconnected session releases advisory locks. Git lockfiles persist and need explicit recovery. Stop external writers before capture (D10).
+
+```text
+decision D23
+  at viewfs/viewfs.c "static bool allowed"
+  at viewfs/session.c "FUSE_POSIX_LOCKS | FUSE_FLOCK_LOCKS"
+  at viewfs/mount.c "int mount_view"
+  at bench/guests.py "def project"
+  at bench/guest.py "def native_probe"
+  at scripts/guest-image.sh "guest.ext4"
 ```

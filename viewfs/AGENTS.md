@@ -1,6 +1,8 @@
 # viewfs
 
-Serve one AgentFS view to local tools and Linux guests. Read `docs/architecture.md` (Storage, Security and permissions) and records D5 and D6 in `docs/design.md`.
+Serve one AgentFS view to local tools and Linux guests. Read `docs/architecture.md` (Storage, Security and permissions) and records D5, D6 and D23 in `docs/design.md`.
+
+Read `docs/viewfs-guests.md` (Endpoints, Shared access, Verification).
 
 ## Layout
 
