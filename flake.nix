@@ -12,21 +12,40 @@
       ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
-      # agentdoc ships as one JavaScript file without dependencies
+      # agentdoc runs TLC from vendor/tla and checks claim fences with its Lean binary.
       agentdoc =
         pkgs:
+        let
+          arch = if pkgs.stdenv.hostPlatform.isAarch64 then "arm64" else "x64";
+          checker = "agentdoc-linux-${arch}";
+          hashes = {
+            x64 = "sha256-koxG/rY+3NXJiPseexZ7NISkSTPtKrxnYlVMg3auFeE=";
+            arm64 = "sha256-UEeAHAQbj0Z1iHURq0jBEoO3HU5YZVm+52/7G8XG17E=";
+          };
+        in
         pkgs.stdenvNoCC.mkDerivation rec {
           pname = "agentdoc";
-          version = "0.3.1";
+          version = "0.4.0";
           src = pkgs.fetchurl {
             url = "https://registry.npmjs.org/@stanfish06/agentdoc/-/agentdoc-${version}.tgz";
-            hash = "sha256-VHgX01AeLZj7JdCr10xtHDxptDaX8I2TZcnCMRC0zTg=";
+            hash = "sha256-9CjyGCtIuLoVHLkiFfN/rXYJvdKAa6aY7Oe3qggwH0E=";
           };
-          nativeBuildInputs = [ pkgs.makeWrapper ];
+          nativeChecker = pkgs.fetchurl {
+            url = "https://registry.npmjs.org/@stanfish06/${checker}/-/${checker}-${version}.tgz";
+            hash = hashes.${arch};
+          };
+          nativeBuildInputs = [
+            pkgs.makeWrapper
+            pkgs.autoPatchelfHook
+          ];
           installPhase = ''
-            mkdir -p $out/lib $out/bin
-            cp dist/cli.js package.json $out/lib/
-            makeWrapper ${pkgs.nodejs}/bin/node $out/bin/agentdoc --add-flags $out/lib/cli.js
+            mkdir -p $out/lib $out/bin $out/libexec
+            cp -r dist vendor package.json $out/lib/
+            tar -xf "$nativeChecker" --strip-components=1 -C $out/libexec package/agentdoc-check
+            makeWrapper ${pkgs.nodejs}/bin/node $out/bin/agentdoc \
+              --set AGENTDOC_LEAN_EXE $out/libexec/agentdoc-check \
+              --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.jre_headless ]} \
+              --add-flags $out/lib/dist/cli.js
           '';
         };
 
