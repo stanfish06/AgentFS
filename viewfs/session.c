@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/magic.h>
 #include <linux/openat2.h>
 #include <poll.h>
 #include <stddef.h>
@@ -16,8 +17,10 @@
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/time.h>
 #include <sys/xattr.h>
 #include <unistd.h>
@@ -66,7 +69,7 @@ union packet {
 
 struct session {
   int channel;
-  bool initialized;
+  bool initialized, btrfs;
   uint64_t generation;
   unsigned used_nodes, free_node, used_handles, free_handle, owners, waiting;
   struct waiter waiters[WAITERS];
@@ -97,10 +100,19 @@ static struct handle *get_handle(struct session *s, const struct node *node, uin
 
 static unsigned bucket(dev_t dev, ino_t ino) { return (ino ^ dev ^ (ino >> 19)) % BUCKETS; }
 
-// Keep one pinned O_PATH descriptor per inode. Hard links in one mount must
-// have the same node ID, and identical inode numbers on two subvolumes must not.
-static void attributes(struct fuse_attr *attr, const struct stat *st, uint64_t id) {
-  *attr = (struct fuse_attr){.ino = id,
+// The wire ID expires on FORGET. Tools and Git need the same st_ino on every
+// lookup. Linux gives each live Btrfs subvolume a distinct nonzero 20-bit
+// anonymous device minor. Reserve namespace zero for the exported subvolume.
+static uint64_t visible_ino(const struct session *s, dev_t dev, ino_t ino) {
+  if (!s->btrfs)
+    return ino;
+  if ((ino >> 44) || major(dev) || !minor(dev) || (minor(dev) >> 20))
+    return 0;
+  return dev == s->nodes[FUSE_ROOT_ID].dev ? ino : ((uint64_t)minor(dev) << 44) | ino;
+}
+
+static void attributes(struct fuse_attr *attr, const struct stat *st, uint64_t ino) {
+  *attr = (struct fuse_attr){.ino = ino,
                              .size = st->st_size,
                              .blocks = st->st_blocks,
                              .atime = st->st_atim.tv_sec,
@@ -116,7 +128,8 @@ static void attributes(struct fuse_attr *attr, const struct stat *st, uint64_t i
                              .blksize = st->st_blksize};
 }
 
-// The supplied descriptor is consumed on every path.
+// Pin each (device, inode) once, including all hard links. The supplied
+// descriptor is consumed on every path.
 static int remember(struct session *s, int fd, struct fuse_entry_out *out) {
   if (fd < 0)
     return -errno;
@@ -125,6 +138,10 @@ static int remember(struct session *s, int fd, struct fuse_entry_out *out) {
     int error = errno;
     close(fd);
     return -error;
+  }
+  if (!visible_ino(s, st.st_dev, st.st_ino)) {
+    close(fd);
+    return -EOVERFLOW;
   }
   unsigned *head = &s->buckets[bucket(st.st_dev, st.st_ino)];
   unsigned i = *head;
@@ -151,7 +168,7 @@ static int remember(struct session *s, int fd, struct fuse_entry_out *out) {
   node->lookups++;
   // Zero name and attribute lifetimes force revalidation against the shared tree.
   *out = (struct fuse_entry_out){.nodeid = node->id, .generation = node->id};
-  attributes(&out->attr, &st, node->id);
+  attributes(&out->attr, &st, visible_ino(s, st.st_dev, st.st_ino));
   return sizeof(*out);
 }
 
@@ -287,7 +304,8 @@ static int create_file(struct session *s, const struct node *parent, const char 
   return size + opened;
 }
 
-static int read_dir(DIR *dir, const struct fuse_read_in *in, unsigned char *buf) {
+static int read_dir(const struct session *s, const struct node *node, DIR *dir,
+                    const struct fuse_read_in *in, unsigned char *buf) {
   if (in->offset > LONG_MAX || in->size > MAX_IO)
     return -EINVAL;
   seekdir(dir, (long)in->offset);
@@ -303,7 +321,21 @@ static int read_dir(DIR *dir, const struct fuse_read_in *in, unsigned char *buf)
       break;
     struct fuse_dirent *d = (struct fuse_dirent *)(buf + offset);
     memset(d, 0, bytes);
-    d->ino = entry->d_ino;
+    d->ino = visible_ino(s, node->dev, entry->d_ino);
+    // A nested subvolume's directory entry carries its subvolume ID. Read
+    // the child's own device and inode to match stat without following links.
+    if (s->btrfs && entry->d_type == DT_DIR && strcmp(entry->d_name, ".") &&
+        strcmp(entry->d_name, "..")) {
+      int fd = lookup(node->fd, entry->d_name);
+      if (fd >= 0) {
+        struct stat st;
+        if (!fstat(fd, &st))
+          d->ino = visible_ino(s, st.st_dev, st.st_ino);
+        close(fd);
+      }
+    }
+    if (!d->ino)
+      return -EOVERFLOW;
     d->off = entry->d_off;
     d->type = entry->d_type;
     d->namelen = length;
@@ -313,12 +345,13 @@ static int read_dir(DIR *dir, const struct fuse_read_in *in, unsigned char *buf)
   return offset;
 }
 
-static int getattr_out(const struct node *node, struct fuse_attr_out *out) {
+static int getattr_out(const struct session *s, const struct node *node,
+                       struct fuse_attr_out *out) {
   struct stat st;
   if (fstat(node->fd, &st))
     return -errno;
   *out = (struct fuse_attr_out){0};
-  attributes(&out->attr, &st, node->id);
+  attributes(&out->attr, &st, visible_ino(s, node->dev, node->ino));
   return sizeof(*out);
 }
 
@@ -365,7 +398,7 @@ static int setattr(struct session *s, struct node *node, const struct fuse_setat
     if (utimensat(node->fd, "", times, AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW))
       return -errno;
   }
-  return getattr_out(node, out);
+  return getattr_out(s, node, out);
 }
 
 // POSIX locks belong to the caller's lock owner, not to an individual open
@@ -650,7 +683,7 @@ static int dispatch(struct session *s) {
       return -EINVAL;
     return remember(s, lookup(node->fd, data), out);
   case FUSE_GETATTR:
-    return getattr_out(node, out);
+    return getattr_out(s, node, out);
   case FUSE_SETATTR: {
     PARSE(setattr);
     return setattr(s, node, in, out);
@@ -760,7 +793,7 @@ static int dispatch(struct session *s) {
     if (in->size > MAX_IO || in->offset > INT64_MAX)
       return -EINVAL;
     if (f->dir)
-      return read_dir(f->dir, in, out);
+      return read_dir(s, node, f->dir, in, out);
     ssize_t result = pread(f->fd, out, in->size, in->offset);
     return result < 0 ? -errno : (int)result;
   }
@@ -872,6 +905,10 @@ int serve_session(int root, int channel) {
     return 1;
   if (getrandom(&s->generation, sizeof(s->generation), 0) != sizeof(s->generation))
     return 1;
+  struct statfs fs;
+  if (fstatfs(root, &fs))
+    return 1;
+  s->btrfs = fs.f_type == BTRFS_SUPER_MAGIC;
   struct fuse_entry_out root_entry;
   if (remember(s, root, &root_entry) < 0)
     return 1;

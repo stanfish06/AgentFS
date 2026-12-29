@@ -229,6 +229,26 @@ class Mounted(View):
         os.removexattr(c, "user.test")
         self.assertNotIn("user.test", os.listxattr(a))
 
+    def test_inode_numbers_survive_reopen_and_remount(self):
+        (self.a / "file").write_bytes(b"contents")
+        (self.c / "copy").hardlink_to(self.c / "file")
+        ino = (self.root / "file").stat().st_ino
+        for mount in (self.a, self.b, self.c):
+            with os.scandir(mount) as listing:
+                entries = {item.name: item.inode() for item in listing}
+            self.assertEqual(entries, {"file": ino, "copy": ino})
+            self.assertEqual((mount / "file").stat().st_ino, ino)
+            self.assertEqual((mount / "copy").stat().st_ino, ino)
+        self.stop(self.first)
+        (self.b / "file").rename(self.b / "renamed")
+        fresh, _ = self.mount("fresh", self.sock)
+        self.assertEqual((fresh / "renamed").stat().st_ino, ino)
+        replacement = self.root / "new"
+        replacement.write_bytes(b"replacement")
+        replacement.replace(self.root / "renamed")
+        self.assertNotEqual((fresh / "renamed").stat().st_ino, ino)
+        self.assertEqual((fresh / "copy").stat().st_ino, ino)
+
     def test_exclusive_create_and_atomic_append(self):
         barrier = threading.Barrier(3)
         mounts = [self.a, self.b, self.c]
@@ -268,6 +288,21 @@ class Mounted(View):
                     waiting.result(TIMEOUT)
                     lock(g, fcntl.LOCK_UN)
 
+    def test_native_and_mount_locks_conflict(self):
+        (self.a / "lock").touch()
+        for lock in (fcntl.flock, fcntl.lockf):
+            with (
+                (self.root / "lock").open("r+") as host,
+                (self.a / "lock").open("r+") as guest,
+            ):
+                for holder, other in ((host, guest), (guest, host)):
+                    lock(holder, fcntl.LOCK_EX)
+                    with self.assertRaises(BlockingIOError):
+                        lock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock(holder, fcntl.LOCK_UN)
+                    lock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock(other, fcntl.LOCK_UN)
+
     def test_disconnect_releases_locks(self):
         f = os.open(self.a / "pending", os.O_CREAT | os.O_RDWR, 0o600)
         try:
@@ -306,7 +341,12 @@ class Mounted(View):
                 *args,
             ]
             return subprocess.check_output(
-                command, cwd=cwd, env=env, text=True, timeout=TIMEOUT
+                command,
+                cwd=cwd,
+                env=env,
+                text=True,
+                timeout=TIMEOUT,
+                stderr=subprocess.PIPE,
             )
 
         git(self.a, "init", "--quiet")
@@ -317,6 +357,20 @@ class Mounted(View):
         git(self.a, "fsck", "--strict")
         self.assertEqual(git(self.b, "status", "--porcelain"), "")
         self.assertEqual((self.c / "sample").read_bytes(), data)
+        # Git's index lock is an exclusive file. An abandoned lock is owned
+        # by its creator even when Git is running through a different mount.
+        (self.a / "tracked").write_text("change")
+        for holder, writer in ((self.root, self.b), (self.a, self.root)):
+            lock = holder / ".git" / "index.lock"
+            with lock.open("xb") as file:
+                file.write(b"held")
+            with self.assertRaises(subprocess.CalledProcessError):
+                git(writer, "add", "tracked")
+            self.assertEqual(lock.read_bytes(), b"held")
+            self.assertEqual(git(self.c, "ls-files", "tracked"), "")
+            lock.unlink()
+        git(self.root, "add", "tracked")
+        self.assertEqual(git(self.b, "ls-files", "tracked"), "tracked\n")
         (self.b / "Makefile").write_text("output: sample\n\tcp sample output\n")
         subprocess.run(["make", "--silent"], cwd=self.c, check=True, timeout=TIMEOUT)
         self.assertEqual((self.a / "output").read_bytes(), data)
