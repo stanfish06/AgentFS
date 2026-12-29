@@ -4,9 +4,11 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from agentfs_bench.compare import BACKENDS, trials
-from agentfs_bench.compare_workloads import burst, edit, git, seed, status
-from agentfs_bench.comparison import Comparison, Trial
+import pytest
+
+from agentfs_bench.compare import BACKENDS, select, trials, verified_batch
+from agentfs_bench.compare_workloads import burst, commit, edit, git, seed, status
+from agentfs_bench.comparison import Comparison, Observation, Summary, Trial
 
 PROFILE = Path(__file__).parents[1] / "compare-quick.toml"
 
@@ -45,11 +47,18 @@ def test_concurrent_edits_keep_the_same_git_base_for_every_backend(tmp_path: Pat
         status(left, agent)
     assert not git(right, "status", "--porcelain")
     assert len(git(left, "diff", "--name-only").splitlines()) == config.edits * trial.agents
+    index = threading.Lock()
+    with ThreadPoolExecutor(trial.agents) as pool:
+        burst(pool, trial.agents, lambda a: commit(left, a, 7, index))
+    assert int(git(left, "rev-list", "--count", "HEAD")) == 1 + trial.agents
+    assert not git(left, "status", "--porcelain")
+    git(left, "fsck", "--no-progress")
+    for agent in range(trial.agents):
+        names = git(left, "log", "--pretty=%s", "--", f"a{agent}").splitlines()
+        assert names == [f"agent {agent} step 7", "base"]
 
 
 def test_optional_block_backend_can_run_on_its_own() -> None:
-    from agentfs_bench.compare import select
-
     options = Comparison.load(PROFILE)
     default = select(options, dm_thin=False, dm_only=False)
     assert "XFS dm-thin" not in default
@@ -59,3 +68,26 @@ def test_optional_block_backend_can_run_on_its_own() -> None:
     assert only == select(options, dm_thin=False, dm_only=True)
     assert {t.workload for t in trials(profile, only)} == {"project", "branch"}
     assert {t.backend for t in trials(profile, only)} == {"XFS dm-thin"}
+
+
+def test_failed_trial_never_enters_the_raw_file_or_report(tmp_path: Path) -> None:
+    path = tmp_path / "results.jsonl"
+    report = Summary()
+    good = Observation(
+        backend="btrfs",
+        workload="branch",
+        agents=1,
+        layout="independent",
+        repeat=1,
+        metric="branch",
+        value=2.5,
+        unit="ms",
+    )
+    with path.open("x") as raw:
+        with verified_batch(raw, report) as batch:
+            batch.append(good)
+        with pytest.raises(RuntimeError, match="restore"), verified_batch(raw, report) as batch:
+            batch.append(good.model_copy(update={"backend": "unverified"}))
+            raise RuntimeError("restore failed")
+    assert report.backends == ["btrfs"]
+    assert path.read_text().splitlines() == [good.model_dump_json()]

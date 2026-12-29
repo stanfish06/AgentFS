@@ -36,6 +36,10 @@ def git(view: Path, *args: str) -> str:
     env = os.environ | {
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_AUTHOR_NAME": "Bench",
+        "GIT_AUTHOR_EMAIL": "bench@localhost",
+        "GIT_COMMITTER_NAME": "Bench",
+        "GIT_COMMITTER_EMAIL": "bench@localhost",
         "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z",
         "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z",
     }
@@ -47,6 +51,12 @@ def status(view: Path, agent: int) -> None:
     path = f"a{agent}/value.h"
     if f" M {path}" not in git(view, "status", "--porcelain=v1", "-uno").splitlines():
         raise RuntimeError(f"Git did not see the edit to {path}")
+
+
+def commit(view: Path, agent: int, version: int, index: threading.Lock) -> None:
+    # A shared view has one Git index. Include the queue for that index in the latency.
+    with index:
+        git(view, "commit", "-qm", f"agent {agent} step {version}", "--only", "--", f"a{agent}")
 
 
 def header(agent: int, version: int) -> str:
@@ -85,16 +95,7 @@ def seed(path: Path, config: Comparison, trial: Trial) -> None:
         (path / "main.c").write_text(MAIN_C)
         git(path, "init", "-q", "-b", "main")
         git(path, "add", "-A")
-        git(
-            path,
-            "-c",
-            "user.name=Bench",
-            "-c",
-            "user.email=bench@localhost",
-            "commit",
-            "-qm",
-            "base",
-        )
+        git(path, "commit", "-qm", "base")
 
 
 def burst[T](
@@ -147,6 +148,7 @@ def project(
     views = ["shared" if trial.layout == "shared" else f"v{i}" for i in range(trial.agents)]
     places = {name: made.open(name) for name in dict.fromkeys(views)}
     paths = [places[name] for name in views]
+    indexes = {view: threading.Lock() for view in places.values()}
 
     def build(agent: int) -> None:
         command = ["cc", "-O2", "-include", f"a{agent}/value.h", "main.c", "-o", f"target/t{agent}"]
@@ -163,6 +165,9 @@ def project(
                 "build": build,
                 "test": lambda a, v=version: workspace.run(
                     paths[a], [f"target/t{a}", str(a), str(v)], 1
+                ),
+                "git commit with index wait": lambda a, v=version: commit(
+                    paths[a], a, v, indexes[paths[a]]
                 ),
             }
             for metric, task in tasks.items():
@@ -189,7 +194,11 @@ def project(
             raise RuntimeError(f"agent {agent} was restored with the wrong version")
     if (restored / "target").exists() and any((restored / "target").iterdir()):
         raise RuntimeError("a checkpoint retained build output")
-    status(restored, 0)
+    commits = trial.agents if trial.layout == "shared" else 1
+    if int(git(restored, "rev-list", "--count", "HEAD")) != 1 + commits:
+        raise RuntimeError("restored Git history lost or gained commits")
+    if git(restored, "status", "--porcelain"):
+        raise RuntimeError("restored files do not match the checkpoint's Git index")
     git(restored, "fsck", "--no-progress")
 
 
@@ -201,6 +210,7 @@ def branch(made: Candidate, trial: Trial, config: Comparison) -> Iterator[Observ
     begin = time.perf_counter()
     child = made.branch("parent", "child")
     elapsed = time.perf_counter() - begin
+    made.drain()
     yield Observation(**fields, metric="branch", unit="ms", value=elapsed * 1000)
     saved = made.checkpoint("child")
     yield Observation(**fields, metric="checkpoint", unit="ms", value=saved.seconds * 1000)
@@ -241,9 +251,11 @@ def history(
                 burst(pool, trial.agents, lambda a, n=retained + 1: edit(shared, a, n, config))
                 saved, samples = checkpoint_burst(pool, made, names, trial, step, depth)
                 yield from samples
-                earliest = earliest or saved[0]
+                earliest = earliest or min(saved, key=lambda item: int(item.path.name))
                 retained += trial.agents
     assert earliest is not None
+    if len(made.daemon.call("checkpoints", view="shared")) != retained:
+        raise RuntimeError(f"expected exactly {retained} retained checkpoints")
     restored = made.restore(earliest, "old")
     if (restored / "a0/value.h").read_text() != header(0, 1):
         raise RuntimeError("the earliest retained checkpoint no longer restores")

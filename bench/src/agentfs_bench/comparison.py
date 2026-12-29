@@ -110,8 +110,8 @@ class Summary:
             "Ranks use the next whole sample. For fewer than 100 samples p99 is the maximum. "
             "A blank cell means this case did not run for that backend.",
             "",
-            "The project runs Git status, compiles C and "
-            "executes the result. All writers finish a step before the checkpoint burst. "
+            "The project runs Git status, compiles C, executes the result and commits each "
+            "agent's paths. Commits queue per Git index. All writers finish before checkpointing. "
             "The history run grows a single shared view without dropping checkpoints.",
             "",
             "Daemon checkpoint time ends at the reply. The next request on that connection "
@@ -136,4 +136,6 @@ class Summary:
                 ]
             cells = [distribution(row[key]) if key in row else "" for key in self.backends]
             lines.append(f"| {metric} | {' | '.join(cells)} |")
-        path.write_text("\n".join(lines) + "\n")
+        pending = path.with_suffix(".new")
+        pending.write_text("\n".join(lines) + "\n")
+        pending.replace(path)

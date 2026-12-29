@@ -80,6 +80,10 @@ class Candidate(ABC):
         """Settle allocation counters outside timed operations."""
         subprocess.run(["sync", "-f", self.root], check=True)
 
+    def drain(self) -> None:
+        """Wait for work that runs after a reply. Native calls finish synchronously."""
+        return None
+
     def _snapshot(self, source: Path, dest: Path, *, writable: bool) -> float:
         seconds = driver.snapshot(source, dest, writable=writable)
         self._subvolumes.append(dest)
@@ -394,17 +398,22 @@ class DaemonViews(Candidate):
         shutil.copytree(source, self.daemon.view(), dirs_exist_ok=True, symlinks=True)
 
     def open(self, view: str) -> Path:
-        return self.branch("main", view)
+        path = self.branch("main", view)
+        self.drain()
+        return path
 
     def branch(self, parent: str, view: str) -> Path:
         return self.daemon.branch(view, parent)
+
+    def drain(self) -> None:
+        # The daemon catches up its change log between requests on this connection.
+        self.daemon.call("workspaces", workspace=None)
 
     def checkpoint(self, view: str) -> Checkpoint:
         start = time.perf_counter()
         answer = self.daemon.call("checkpoint", view=view)
         replied = time.perf_counter()
-        # The daemon catches up its change log between requests on this connection.
-        self.daemon.call("workspaces", workspace=None)
+        self.drain()
         ready = time.perf_counter()
         return Checkpoint(
             path=self.daemon.saved(answer["checkpoint"]),

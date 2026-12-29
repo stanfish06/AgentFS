@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TextIO
 
 from agentfs_bench import compare_workloads as work
 from agentfs_bench import driver
@@ -208,6 +208,18 @@ def heartbeat(log: Callable[[str], None], label: str) -> Generator[None]:
         worker.join()
 
 
+@contextmanager
+def verified_batch(raw: TextIO, summary: Summary) -> Generator[list[Observation]]:
+    """Publish a trial only after restore checks and mount cleanup both succeed."""
+    batch: list[Observation] = []
+    yield batch
+    raw.write("".join(value.model_dump_json() + "\n" for value in batch))
+    raw.flush()
+    os.fsync(raw.fileno())
+    for value in batch:
+        summary.add(value)
+
+
 def run(
     config: Comparison,
     backends: dict[str, tuple[str, type[Candidate]]],
@@ -224,9 +236,8 @@ def run(
             raise RuntimeError(
                 "run in the test VM as root with unshare --mount --propagation private"
             )
-        group = Path("/sys/fs/cgroup") / Path("/proc/self/cgroup").read_text().strip().split("::")[
-            1
-        ].lstrip("/")
+        membership = Path("/proc/self/cgroup").read_text().strip().split("::")[1]
+        group = Path("/sys/fs/cgroup") / membership.lstrip("/")
         system = {
             "host": host,
             "cgroup": str(group),
@@ -238,6 +249,7 @@ def run(
         for root in mounts.values():
             work.space_check(root, config)
         plan = list(trials(config, backends))
+        summary.write(out / "report.md", host, complete=False)
         with (
             tempfile.TemporaryDirectory(dir="/run", prefix="agentfs-build-") as target,
             (out / "results.jsonl").open("x", buffering=1) as raw,
@@ -251,7 +263,11 @@ def run(
                 log(label)
                 kind, backend = backends[trial.backend]
                 root = mounts[kind]
-                with heartbeat(log, label), scratch(root, kind) as volume:
+                with (
+                    heartbeat(log, label),
+                    verified_batch(raw, summary) as batch,
+                    scratch(root, kind) as volume,
+                ):
                     source = volume / "source"
                     if kind == "btrfs":
                         driver.create(source)
@@ -261,9 +277,7 @@ def run(
                     made = backend(volume, ["target"] if trial.workload == "project" else [])
                     try:
                         made.load(source)
-                        for value in measure(trial, config, made, workspace, group, log):
-                            raw.write(value.model_dump_json() + "\n")
-                            summary.add(value)
+                        batch.extend(measure(trial, config, made, workspace, group, log))
                     finally:
                         made.close()
                 summary.write(out / "report.md", host, complete=False)
