@@ -6,7 +6,7 @@ Compare the two implementations of the daemon (D1) and the cost of placing copy-
 
 Use **Btrfs and one view per agent** for frequent branches and checkpoints. With 16 agents the p95 reply took 66 ms. The whole round including change-log processing took 87 ms at p95 in separate views and 105 ms in one shared view.
 
-Use **reflink-enabled XFS** for an existing XFS deployment when captures are infrequent and the measured pause fits the application. In 16 independent views its median Git commit was faster (28 vs 46 ms), but its p95 checkpoint reply took 1.28 s. The build times were close. Keep build output out of checkpoints on both stores.
+Use **reflink-enabled XFS** for an existing XFS deployment when captures are infrequent and the measured pause fits the application. In 16 independent views its median Git commit was faster (28 vs 46 ms), but its p95 checkpoint reply took 1.28 s. [Warm builds](#warm-builds) on both stores stayed within 4% of private copies. Keep build output out of checkpoints on both stores.
 
 When several agents share one view and want the same restore point, [coordinate one checkpoint](#one-checkpoint-for-a-shared-view) after the last commit. Give each agent the returned ID.
 
@@ -69,6 +69,25 @@ Each row pools two repeats of eight steps. Times are milliseconds. **Reply** and
 All eight mean build comparisons stayed within the 10% overhead target. In 16 independent views the C build averaged 133.0 ms on plain Btrfs and 130.9 ms in a branch. On XFS it averaged 130.4 and 131.5 ms. This includes starting a mount namespace and compiler. With only two repeats, small differences can change sign.
 
 Check the controls before comparing runs. In a separate run at `db29d20` the 16-agent plain Btrfs mean went from 328 to 132 ms between repeats. The XFS control went from 340 to 131 ms. We excluded that run from these tables. In the reported run both 16-agent controls stayed between 130 and 137 ms for independent views.
+
+## Warm builds
+
+`make compare-builds` uses a 12 GiB guest with eight CPUs on the same host. It fetches dependencies once and builds offline in independent views. The run at `aa6cd5b` used ripgrep 16.0.0 with Rust 1.99.1 and a React fixture with Node 24.22.3, TypeScript 7.1.2 and Vite 8.4.5.
+
+Each agent edits its own source. One warmup precedes two timed edits per repeat. The two repeats reverse the order of private copies and AgentFS branches. Each measured Cargo build must rebuild only the edited `rg` target and run it. Each web build must pass type checking and include the agent’s marker in a script referenced by the generated HTML.
+
+All 768 measured builds passed. Times are means in seconds per build and per parallel batch. Batch time ends when the slowest agent finishes. The timer excludes creating the branch, checkpointing and checking the outputs.
+
+| Project | Store | Agents | Builds per backend | Plain | Daemon | Delta | Plain batch | Daemon batch |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| rust | btrfs | 8 | 32 | 3.516 | 3.555 | +1.1% | 3.591 | 3.614 |
+| rust | btrfs | 16 | 64 | 7.433 | 7.401 | -0.4% | 7.598 | 7.628 |
+| rust | xfs | 8 | 32 | 3.440 | 3.420 | -0.6% | 3.530 | 3.499 |
+| rust | xfs | 16 | 64 | 7.053 | 7.045 | -0.1% | 7.207 | 7.251 |
+| web | btrfs | 8 | 32 | 1.249 | 1.267 | +1.4% | 1.290 | 1.300 |
+| web | btrfs | 16 | 64 | 2.452 | 2.445 | -0.3% | 2.574 | 2.553 |
+| web | xfs | 8 | 32 | 1.219 | 1.265 | +3.8% | 1.258 | 1.306 |
+| web | xfs | 16 | 64 | 2.500 | 2.505 | +0.2% | 2.596 | 2.618 |
 
 ## One checkpoint for a shared view
 
