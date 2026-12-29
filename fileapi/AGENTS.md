@@ -4,7 +4,9 @@ Expose one live workspace view to an application without a guest. Read `docs/arc
 
 ## Layout
 
-- The command starts a persistent service or sends file requests to a running service.
+- `fileapi/main.go` runs the CLI. `fileapi/server.go` handles listeners, budgets and TLS.
+- `fileapi/http.go` validates requests. `fileapi/files.go` reads and publishes files through the Linux calls in `fileapi/paths_linux.go`.
+- `fileapi/http_test.go` and `fileapi/server_test.go` exercise the API and transports.
 
 ## Rules
 

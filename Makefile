@@ -10,7 +10,7 @@ PYTHON := $(CURDIR)/bench/.venv/bin/python
 
 .PHONY: help setup build docs models fmt lint test check volume volume-down volume-status volume-remove \
 	daemon fetch checks checks-vm checks-xfs-vm checks-viewfs storage-vm bench bench-quick bench-vm compare-vm \
-	guest-preflight
+	guest-preflight checks-api
 
 help: ## List targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -19,9 +19,10 @@ setup: ## Install the Python environment and the git hooks
 	cd bench && uv sync
 	lefthook install
 
-build: ## Build the daemon, benchmark driver and FUSE helper
+build: ## Build the daemon, benchmark driver, FUSE helper and application API
 	zig build -Doptimize=ReleaseSafe
 	$(MAKE) -C viewfs
+	$(MAKE) -C fileapi
 
 docs: ## Check doc structure, links and decision references
 	agentdoc check --walk
@@ -37,6 +38,7 @@ models: ## Check every TLA+ model and its code links, fail on unchecked pairs
 fmt: ## Format every file
 	zig fmt build.zig src bench/*.zig
 	$(MAKE) -C viewfs fmt
+	$(MAKE) -C fileapi fmt
 	cd bench && uv run ruff format . && uv run ruff check --fix .
 	shfmt -i 2 -w scripts
 	nixfmt flake.nix nix/*.nix
@@ -44,6 +46,7 @@ fmt: ## Format every file
 lint: ## Check format, lint and types
 	zig fmt --check build.zig src bench/*.zig
 	$(MAKE) -C viewfs lint
+	$(MAKE) -C fileapi lint
 	cd bench && uv run ruff format --check . && uv run ruff check . && uv run ty check --error-on-warning
 	shfmt -i 2 -d scripts
 	shellcheck scripts/*.sh
@@ -52,6 +55,7 @@ lint: ## Check format, lint and types
 test: build ## Run unit and wire protocol tests
 	zig build test --summary all
 	$(MAKE) -C viewfs test
+	$(MAKE) -C fileapi test
 
 check: docs lint test ## Docs, format, lint, types and unit tests
 
@@ -79,6 +83,9 @@ checks: build ## Run the correctness checks on the mounted volume
 
 checks-viewfs: ## Test the protocol and three local Linux FUSE mounts
 	$(MAKE) -C viewfs check
+
+checks-api: ## Test local sockets, authenticated HTTPS and concurrent edits with the race detector
+	$(MAKE) -C fileapi check
 
 guest-preflight: ## Verify nested KVM, guest devices, runtimes and images
 	VM_PROFILE=vm-clients VM_USER=root scripts/vm.sh 'set -eu; \
