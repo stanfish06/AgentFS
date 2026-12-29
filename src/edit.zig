@@ -92,6 +92,7 @@ pub const Edit = struct {
         var after = try self.store.prepare(self.arena, self.ws, self.live, about, null);
         std.debug.assert(after.id.number == self.after.id.number);
         after.is_hidden = true;
+        errdefer after.undo();
         try after.takeSnapshots();
         self.after = after;
         self.is_saved = true;

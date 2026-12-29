@@ -1158,8 +1158,7 @@ pub const Capture = struct {
             self.made_child = true;
             return;
         }
-        try self.ws.snapshot(self.live, self.history, self.name(), .checkpoint);
-        self.made_checkpoint = true;
+        try self.checkpointFrom(self.live);
 
         const child = self.child orelse return;
         {
@@ -1177,6 +1176,13 @@ pub const Capture = struct {
         }
     }
 
+    fn checkpointFrom(self: *Capture, source: linux.fd_t) Error!void {
+        try self.ws.snapshot(source, self.history, self.name(), .checkpoint);
+        self.made_checkpoint = true;
+        // Only the directory fsync is serialized. Other views can clone in parallel.
+        if (self.ws.filesystem == .xfs) try self.store.sync(self.history);
+    }
+
     /// Name of the snapshot now
     pub fn name(self: *const Capture) [:0]const u8 {
         return if (self.is_hidden) self.temporary else self.number;
@@ -1189,8 +1195,7 @@ pub const Capture = struct {
             std.debug.assert(self.ws.filesystem == .xfs and self.made_child);
             const inside = try sys.openDirAt(self.ws.views, self.child.?);
             defer sys.close(inside);
-            try self.ws.snapshot(inside, self.history, self.name(), .checkpoint);
-            self.made_checkpoint = true;
+            try self.checkpointFrom(inside);
         }
         try Store.finishSnapshot(self.arena, self.ws, self.history, self.id.number);
         self.is_hidden = false;

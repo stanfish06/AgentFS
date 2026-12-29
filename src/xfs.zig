@@ -127,9 +127,9 @@ pub fn snapshot(source: [:0]const u8, dest: [:0]const u8, exclude: []const [:0]c
 }
 
 pub const Purpose = enum {
-    /// Checkpoint or writable view, with the identities needed for change tracking.
+    /// Checkpoint. The caller serializes the final directory fsync through Store.sync.
     retained,
-    /// A scratch copy for a diff or rollback, never published as a checkpoint.
+    /// A scratch copy or a writable view that will be synced at publication.
     temporary,
     /// Measure the underlying reflink operation without AgentFS book-keeping.
     benchmark,
@@ -152,7 +152,7 @@ pub fn snapshotAt(source: linux.fd_t, parent: linux.fd_t, name: [:0]const u8, ex
         if (purpose != .temporary) _ = try sys.check(linux.syncfs(dest));
         try sys.rename(parent, temporary, name);
     }
-    if (purpose != .temporary) try sys.syncDir(parent);
+    if (purpose == .benchmark) try sys.syncDir(parent);
 }
 
 fn relative(arena: Allocator, folder: [:0]const u8, name: [:0]const u8) Allocator.Error![:0]const u8 {
