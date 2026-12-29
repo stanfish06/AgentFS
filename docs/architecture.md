@@ -267,7 +267,7 @@ handled Publishing at viewfs/session.c "case FUSE_RENAME2:"
 skipped LeftBehind "Only the application or an operator may remove an abandoned Git lockfile."
 ```
 
-Capture checks two queued requests and three writers. Btrfs captures both values in one step. XFS can stop between copying a file and Git. Publication may finish before the reply is lost. A timeout, interruption or restart must leave a complete saved tree. Eventual thaw assumes recovery runs. The model treats a writer’s stop as a completed drain. The daemon can freeze registered cgroups today. For the VM test we stop writers before capture. Live guest drain acknowledgements remain a design requirement.
+Capture checks two queued requests and one outstanding write each from the host, file API, Kata and Firecracker. Stopping new writes still allows pending ones to finish or fail. Both stores wait for the last one. XFS can stop between copying a file and Git. Btrfs captures both values in one step. A reply can be lost after publication. Even on interruption, the saved tree must be complete. Eventual thaw assumes the operation advances or times out and recovery runs. The daemon freezes registered cgroups. The application must drain other writers before asking for a checkpoint (D10).
 
 ```flow
 model Capture
