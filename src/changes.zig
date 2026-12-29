@@ -3,12 +3,14 @@
 //! btrfs compares two snapshots of a view by itself and answers with the steps that turn
 //! the first into the second (`btrfs send`, here without the content of files). `Delta`
 //! follows these steps and keeps for every file they touch where it was and where it is.
+//! XFS builds the same list by following file identifiers across two reflinked trees.
 //! Lists of single steps can be added up, also after their checkpoints were deleted.
 
 const std = @import("std");
 const linux = std.os.linux;
 const btrfs = @import("btrfs.zig");
 const sys = @import("sys.zig");
+const xfs = @import("xfs.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -80,6 +82,7 @@ pub const Delta = struct {
 
     /// Compare two read-only snapshots of one view.
     pub fn compare(arena: Allocator, old: linux.fd_t, new: linux.fd_t) Error!Delta {
+        if (try sys.filesystem(new) == .xfs) return XfsScan.compare(arena, old, new);
         var delta: Delta = try .init(arena);
         try readSteps(&delta, old, new);
         try delta.separateNames();
@@ -127,6 +130,7 @@ pub const Delta = struct {
             try found.append(self.arena, .{ .path = ".", .change = .changed, .kind = .folder, .attributes = true });
         }
         for (self.nodes.items) |node| {
+            if (node.old != null and node.new != null and !node.isMoved() and !node.content and !node.attributes) continue;
             var change: Change = .{
                 .path = try pathOf(self.arena, node, if (node.new != null) .new else .old),
                 .change = .changed,
@@ -141,7 +145,7 @@ pub const Delta = struct {
                 change.change = .deleted;
                 change.content, change.attributes = .{ false, false };
             } else {
-                if (node.isMoved()) change.change = .moved else if (!node.content and !node.attributes) continue;
+                if (node.isMoved()) change.change = .moved;
                 const was = try pathOf(self.arena, node, .old);
                 if (!std.mem.eql(u8, was, change.path)) change.was = was;
             }
@@ -183,15 +187,19 @@ pub const Delta = struct {
     /// Drop what is the same in both states after all, such as a file that was changed and
     /// changed back. `old` and `new` are the first and the last state.
     pub fn settle(self: *Delta, gpa: Allocator, old: linux.fd_t, new: linux.fd_t) Error!void {
+        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
         for (self.nodes.items) |node| {
             if (node.old == null or node.new == null) continue;
             if (!node.content and !node.attributes) continue;
-            const before = try open(self.arena, old, node, .old);
+            defer _ = scratch.reset(.{ .retain_with_limit = 1024 * 1024 });
+            const before = try open(arena, old, node, .old);
             defer before.close();
-            const after = try open(self.arena, new, node, .new);
+            const after = try open(arena, new, node, .new);
             defer after.close();
-            if (node.content and try sys.sameContent(gpa, before.folder, before.name, after.folder, after.name)) node.content = false;
-            if (node.attributes and try sys.sameAttributes(gpa, before.folder, before.name, after.folder, after.name)) node.attributes = false;
+            if (node.content and try sys.sameContent(arena, before.folder, before.name, after.folder, after.name)) node.content = false;
+            if (node.attributes and try sys.sameAttributes(arena, before.folder, before.name, after.folder, after.name)) node.attributes = false;
         }
     }
 
@@ -391,6 +399,110 @@ pub const Delta = struct {
             kept += 1;
         }
         self.nodes.shrinkRetainingCapacity(kept);
+    }
+};
+
+/// XFS reflinks have different inode numbers even for unchanged files. First
+/// index the old names by their original file identifier. While walking the new
+/// tree match names that stayed in the same folder before pairing moved links.
+const XfsScan = struct {
+    delta: Delta,
+    identities: std.StringHashMapUnmanaged(Links) = .empty,
+    moved: std.ArrayList(struct { links: *Links, place: Place, kind: Kind }) = .empty,
+
+    const Links = struct {
+        first: ?*Node,
+        others: std.AutoArrayHashMapUnmanaged(*Node, void) = .empty,
+
+        fn takeNamed(self: *Links, node: *Node) bool {
+            if (node != self.first) return self.others.swapRemove(node);
+            self.first = null;
+            return true;
+        }
+
+        fn next(self: *Links) ?*Node {
+            if (self.first) |first| {
+                self.first = null;
+                return first;
+            }
+            return if (self.others.pop()) |pair| pair.key else null;
+        }
+    };
+
+    fn compare(arena: Allocator, old: linux.fd_t, new: linux.fd_t) Error!Delta {
+        // Only the changed paths escape this comparison, including during a
+        // rebase that takes several rounds of snapshots.
+        var scratch: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+        defer scratch.deinit();
+        var scan: XfsScan = .{ .delta = try .init(scratch.allocator()) };
+        try scan.walk(old, .old);
+        try scan.walk(new, .new);
+        for (scan.moved.items) |entry| {
+            _ = try scan.place(entry.links.next(), entry.place, entry.kind);
+        }
+        try scan.delta.matchReplaced();
+        scan.delta.root.attributes = !try sys.sameAttributes(std.heap.smp_allocator, old, ".", new, ".");
+        try scan.delta.settle(std.heap.smp_allocator, old, new);
+        return .parse(arena, try scan.delta.list());
+    }
+
+    fn walk(self: *XfsScan, root: linux.fd_t, side: Side) Error!void {
+        const arena = self.delta.arena;
+        var pending: std.ArrayList(*Node) = .empty;
+        try pending.append(arena, self.delta.root);
+        while (pending.pop()) |parent| {
+            const folder = try sys.openBeneath(root, try pathOf(arena, parent, side));
+            defer sys.close(folder);
+            for (try sys.list(arena, folder)) |entry| {
+                const kind = kindOf((try sys.stat(folder, entry.name)).mode);
+                const place_in: Place = .{ .folder = parent, .name = entry.name };
+                var origin: xfs.Identity = .{};
+                const id = try origin.read(folder, entry.name) orelse return error.CorruptMetadata;
+                const node = switch (side) {
+                    .old => try self.index(id, place_in, kind),
+                    .new => try self.match(id, place_in, kind) orelse continue,
+                };
+                if (kind == .folder) try pending.append(arena, node);
+            }
+        }
+    }
+
+    fn index(self: *XfsScan, id: []const u8, before: Place, kind: Kind) Error!*Node {
+        const arena = self.delta.arena;
+        const node = try self.delta.add(before, null);
+        node.kind = kind;
+        try before.folder.old_names.put(arena, before.name, node);
+        const slot = try self.identities.getOrPut(arena, id);
+        if (slot.found_existing) {
+            if (kind == .folder) return error.CorruptMetadata;
+            try slot.value_ptr.others.put(arena, node, {});
+        } else {
+            slot.key_ptr.* = try arena.dupe(u8, id);
+            slot.value_ptr.* = .{ .first = node };
+        }
+        return node;
+    }
+
+    fn match(self: *XfsScan, id: []const u8, here: Place, kind: Kind) Error!?*Node {
+        const links = self.identities.getPtr(id) orelse return try self.place(null, here, kind);
+        // A directory has only one name. Its identity must be settled before
+        // matching children, even when it moved.
+        if (kind == .folder) return try self.place(links.next() orelse return error.CorruptMetadata, here, kind);
+        if (here.folder.old_names.get(here.name)) |same| {
+            if (links.takeNamed(same)) return try self.place(same, here, kind);
+        }
+        try self.moved.append(self.delta.arena, .{ .links = links, .place = here, .kind = kind });
+        return null;
+    }
+
+    fn place(self: *XfsScan, before: ?*Node, here: Place, kind: Kind) Error!*Node {
+        const node = before orelse try self.delta.add(null, null);
+        if (node.kind != null and node.kind != kind) return error.CorruptMetadata;
+        node.kind = kind;
+        node.content = kind != .folder;
+        node.attributes = true;
+        try self.delta.placeAt(node, here);
+        return node;
     }
 };
 
@@ -651,4 +763,22 @@ test "a list that does not fit is refused" {
         .{ .path = "x", .change = .added },
         .{ .path = "x", .change = .added },
     }));
+}
+
+test "XFS pairs surviving hardlink names before assigning a rename" {
+    var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer scratch.deinit();
+    var scan: XfsScan = .{ .delta = try .init(scratch.allocator()) };
+    const parent = scan.delta.root;
+    _ = try scan.index("identifier", .{ .folder = parent, .name = "kept" }, .file);
+    _ = try scan.index("identifier", .{ .folder = parent, .name = "old" }, .file);
+    // Directory entry order need not put surviving names first.
+    try std.testing.expectEqual(null, try scan.match("identifier", .{ .folder = parent, .name = "new" }, .file));
+    const kept = (try scan.match("identifier", .{ .folder = parent, .name = "kept" }, .file)).?;
+    const moved = scan.moved.items[0];
+    const renamed = try scan.place(moved.links.next(), moved.place, moved.kind);
+    try std.testing.expectEqualStrings("kept", kept.old.?.name);
+    try std.testing.expectEqualStrings("old", renamed.old.?.name);
+    try std.testing.expectEqualStrings("new", renamed.new.?.name);
+    try std.testing.expectEqual(null, moved.links.next());
 }
