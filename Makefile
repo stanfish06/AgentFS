@@ -10,7 +10,7 @@ PYTHON := $(CURDIR)/bench/.venv/bin/python
 
 .PHONY: help setup build docs models fmt lint test check volume volume-down volume-status volume-remove \
 	daemon fetch checks checks-vm checks-xfs-vm checks-viewfs storage-vm bench bench-quick bench-vm compare-vm \
-	guest-preflight checks-api checks-api-vm bench-api checks-guests
+	guest-preflight checks-api checks-api-vm bench-api checks-guests compare-guests
 
 help: ## List targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -138,7 +138,13 @@ compare-vm: build ## Compare Btrfs and XFS (CONFIG=compare.toml for full, ARGS=-
 		.venv/bin/python -m agentfs_bench.compare --config $(or $(CONFIG),compare-quick.toml) $(ARGS)'
 
 GUEST_FS ?= btrfs
+SAMPLES ?= 100
+compare-guests: build ## Compare native, virtio-fs and guest FUSE requests (GUEST_FS=xfs, SAMPLES=100)
 checks-guests: build ## Share a Btrfs or XFS view between Kata and Firecracker (GUEST_FS=xfs)
+compare-guests checks-guests:
 	@case "$(GUEST_FS)" in btrfs|xfs) ;; *) echo "GUEST_FS must be btrfs or xfs"; exit 2;; esac
+	@if [[ "$@" == compare-guests ]]; then \
+		[[ "$(SAMPLES)" =~ ^([1-9][0-9]{0,2}|1000)$$ ]] || { echo "set SAMPLES to 1..1000"; exit 2; }; fi
 	VM_PROFILE=vm-clients VM_USER=root VM_TIMEOUT=15m scripts/vm.sh 'set -eu; scripts/guest-image.sh; \
-		cd bench && AGENTFS_VOLUME=$(if $(filter xfs,$(GUEST_FS)),/xfs,/store) .venv/bin/python -u guests.py'
+		cd bench && AGENTFS_VOLUME=$(if $(filter xfs,$(GUEST_FS)),/xfs,/store) \
+		GUEST_SAMPLES=$(if $(filter compare-guests,$@),$(SAMPLES),0) .venv/bin/python -u guests.py'

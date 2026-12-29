@@ -2,6 +2,7 @@
 
 import ctypes
 import fcntl
+import json
 import os
 import subprocess
 import sys
@@ -42,7 +43,7 @@ def guest(name: str) -> None:
             group=UID,
             extra_groups=[],
             check=True,
-            timeout=180,
+            timeout=720,
         )
     finally:
         relay.terminate()
@@ -50,8 +51,8 @@ def guest(name: str) -> None:
     print(f"guest {name} completed")
 
 
-def wait_for(name: str) -> None:
-    deadline = time.monotonic() + 120
+def wait_for(name: str, timeout: int = 120) -> None:
+    deadline = time.monotonic() + timeout
     while not (ROOT / name).exists():
         if time.monotonic() >= deadline:
             raise TimeoutError(name)
@@ -143,9 +144,80 @@ def firecracker_work() -> None:
             raise AssertionError("expected the VMM to be killed")
 
 
+def measure(folder: Path, samples: int) -> dict[str, list[int]]:
+    """Run the same single-client calls inside the guests and on the host."""
+    folder.mkdir()
+    data = [bytes([i]) * 4096 for i in range(64)]
+    paths = [folder / f"file-{i}" for i in range(len(data))]
+    for path, content in zip(paths, data, strict=True):
+        path.write_bytes(content)
+    subprocess.run(["git", "init", "-q"], check=True, cwd=folder)
+    subprocess.run(["git", "add", "."], check=True, cwd=folder)
+    scratch = folder / "scratch"
+    scratch.write_bytes(b"")
+    timings: dict[str, list[int]] = {
+        "stat": [],
+        "open-read-close": [],
+        "write-sync-rename": [],
+        "git-status": [],
+    }
+    for i in range(samples + 1):
+        index = i % len(paths)
+        path = paths[index]
+        start = time.perf_counter_ns()
+        info = path.stat()
+        elapsed = time.perf_counter_ns() - start
+        assert info.st_size == len(data[index])
+        if i:
+            timings["stat"].append(elapsed)
+        start = time.perf_counter_ns()
+        content = path.read_bytes()
+        elapsed = time.perf_counter_ns() - start
+        assert content == data[index]
+        if i:
+            timings["open-read-close"].append(elapsed)
+        start = time.perf_counter_ns()
+        publish(scratch, content)
+        elapsed = time.perf_counter_ns() - start
+        assert scratch.read_bytes() == content
+        if i:
+            timings["write-sync-rename"].append(elapsed)
+    for i in range(max(10, samples // 10) + 1):
+        start = time.perf_counter_ns()
+        state = subprocess.check_output(
+            ["git", "--no-optional-locks", "status", "--porcelain", "-uno"], cwd=folder, timeout=20
+        )
+        elapsed = time.perf_counter_ns() - start
+        assert len(state.splitlines()) == len(data)
+        if i:
+            timings["git-status"].append(elapsed)
+    return timings
+
+
+def transport(name: str, samples: int) -> None:
+    # Verify the mount types instead of inferring them from the runtime name.
+    mountinfo = Path("/proc/self/mountinfo").read_text().splitlines()
+    mounts = [(name + "-vsock", ROOT, "fuse.viewfs")]
+    if name == "kata":
+        mounts.insert(0, ("kata-virtiofs", Path("/baseline"), "virtiofs"))
+    for label, root, expected in mounts:
+        found = [
+            line.split(" - ")[1].split()[0] for line in mountinfo if line.split()[4] == str(root)
+        ]
+        assert expected in found, (label, found)
+        wait_for("start-" + label, timeout=600)
+        result = measure(root / label, samples)
+        print(f"{label} completed at {root} on {expected}")
+        publish(ROOT / (label + ".json"), json.dumps(result).encode())
+    wait_for("finish", timeout=600)
+
+
 def probe(name: str) -> None:
     assert os.geteuid() == UID
     assert (ROOT / "input").read_bytes() == b"before boot"
+    if (ROOT / "samples").exists():
+        transport(name, int((ROOT / "samples").read_text()))
+        return
     identity = Path("/proc/sys/kernel/random/boot_id").read_bytes()
     if name == "firecracker" and (ROOT / "restart").exists():
         assert identity != (ROOT / "firecracker.ready").read_bytes()
@@ -169,7 +241,9 @@ def probe(name: str) -> None:
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "probe":
+    if sys.argv[1] == "measure":
+        print(json.dumps(measure(Path(sys.argv[2]), int(sys.argv[3]))))
+    elif sys.argv[1] == "probe":
         probe(sys.argv[2])
     else:
         guest(sys.argv[1])

@@ -6,6 +6,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -59,7 +60,7 @@ class Guests(ExitStack):
                 raise TimeoutError(description)
             time.sleep(0.05)
 
-    def kata(self) -> int:
+    def kata(self, baseline: Path) -> int:
         config = RUN / "configuration.toml"
         text = Path(os.environ["KATA_CONFIG"]).read_text()
         config.write_text(text.replace('virtio_fs_cache = "auto"', 'virtio_fs_cache = "never"'))
@@ -91,7 +92,7 @@ class Guests(ExitStack):
             "--cap-add",
             "CAP_MKNOD",
             "--mount",
-            f"type=bind,src={RUN / 'baseline'},dst=/baseline,options=rbind:rw",
+            f"type=bind,src={baseline},dst=/baseline,options=rbind:rw",
             DISK / "guest-root",
             "agentfs-kata",
             "/init",
@@ -266,15 +267,69 @@ def restore(daemon: Daemon) -> None:
     print("Restored project with both Git commits and empty build directory")
 
 
+def compare(clients: Guests, baseline: Path, samples: int) -> None:
+    trials: dict[str, dict[str, list[int]]] = {}
+    for label, root in (("host-direct", baseline), ("host-fuse", HOST)):
+        trials[label] = json.loads(
+            subprocess.check_output(
+                [sys.executable, "guest.py", "measure", root / label, str(samples)],
+                env={**os.environ, "HOME": "/tmp"},
+                user=UID,
+                group=UID,
+                extra_groups=[],
+                timeout=120,
+            )
+        )
+    for label in ("kata-virtiofs", "kata-vsock", "firecracker-vsock"):
+        (HOST / f"start-{label}").touch()
+        result = HOST / f"{label}.json"
+        clients.wait(label, result.exists, timeout=120)
+        trials[label] = json.loads(result.read_bytes())
+    (HOST / "finish").touch()
+    for name in ("kata", "firecracker"):
+        assert clients.children[name].wait(timeout=30) == 0, name
+    # Reject partial samples and verify the last replacement through the host.
+    print("path operation n p50-ms p95-ms p99-ms")
+    for label, trial in trials.items():
+        assert trial.keys() == {"stat", "open-read-close", "write-sync-rename", "git-status"}
+        root = baseline if label in ("host-direct", "kata-virtiofs") else HOST
+        assert (root / label / "scratch").read_bytes() == bytes([samples % 64]) * 4096
+        for op, values in trial.items():
+            n = len(values)
+            assert n == (max(10, samples // 10) if op == "git-status" else samples)
+            assert min(values) > 0
+            ordered = sorted(values)
+            tail = [ordered[(n * p - 1) // 100] / 1e6 for p in (50, 95, 99)]
+            print(label, op, n, *(f"{x:.3f}" for x in tail))
+    filesystem = subprocess.check_output(["stat", "-f", "-c", "%T", baseline], text=True).strip()
+    report = {
+        "filesystem": filesystem,
+        "kernel": os.uname().release,
+        "bytes": 4096,
+        "tracked": 64,
+        "samples_ns": trials,
+    }
+    path = Path("results") / f"{time.strftime('%Y%m%d-%H%M%S')}-{filesystem}-guests.json"
+    path.parent.mkdir(exist_ok=True)
+    with path.open("x") as output:
+        json.dump(report, output, indent=2)
+        output.write("\n")
+    print(f"Verified guest measurements in bench/{path}")
+
+
 def main() -> None:
     assert Path("/job/command").is_file() and Path("/dev/kvm").is_char_device()
     RUN.mkdir()
     HOST.mkdir()
-    for directory in (RUN / "user", RUN / "baseline"):
-        directory.mkdir(mode=0o700)
-        os.chown(directory, UID, UID)
+    samples = int(os.getenv("GUEST_SAMPLES", "0"))
+    if not 0 <= samples <= 1000:
+        raise ValueError("GUEST_SAMPLES must be 0 to 1000")
     base = Path(os.environ["AGENTFS_VOLUME"]) / "test-guests"
     base.mkdir()
+    baseline = base / "native"
+    for directory in (RUN / "user", baseline):
+        directory.mkdir(mode=0o700)
+        os.chown(directory, UID, UID)
     daemon = Daemon(base)
     with ExitStack() as cleanup:
         cleanup.callback(daemon.stop)
@@ -293,9 +348,14 @@ def main() -> None:
             "Makefile",
             data=b"test:\n\tpython3 source.py >target/result\n\ttest $$(cat target/result) = 42\n",
         )
-        cid = clients.kata()
+        if samples:
+            files("create", "samples", data=str(samples).encode())
+        cid = clients.kata(baseline)
         clients.mount(view, cid)
         clients.firecracker()
+        if samples:
+            compare(clients, baseline, samples)
+            return
         project(clients)
         clients.close()
         restore(daemon)
