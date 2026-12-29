@@ -1,5 +1,7 @@
 """Random work in a folder, as agents and their tools do it, and what is there after it."""
 
+import ctypes
+import errno
 import fcntl
 import hashlib
 import os
@@ -11,9 +13,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
+from .daemon import XFS
+
+NAME_TO_HANDLE_AT = ctypes.CDLL(None, use_errno=True).name_to_handle_at if XFS else None
+
 
 class File(NamedTuple):
-    inode: int
+    inode: int | bytes
     kind: str
     # A digest for files and the target for links
     content: str
@@ -45,10 +51,33 @@ def without_inodes(tree: Tree) -> dict[str, tuple[object, ...]]:
     return {path: file[1:] for path, file in tree.items()}
 
 
+def identity(path: Path, info: os.stat_result) -> int | bytes:
+    """Btrfs preserves inode numbers. On XFS compare the kernel's opaque file
+    handle, including its generation, with that stored on each reflink clone."""
+    if NAME_TO_HANDLE_AT is None:
+        return info.st_ino
+    try:
+        return os.getxattr(path, "trusted.agentfs.origin", follow_symlinks=False)
+    except OSError as error:
+        if error.errno != errno.ENODATA:
+            raise
+    # Newly created live entries have no saved origin yet. Ask Linux for it
+    # without following symlinks. The prefix is handle_bytes and handle_type.
+    handle = ctypes.create_string_buffer(8 + 128)
+    struct.pack_into("I", handle, 0, 128)
+    mount = ctypes.c_int()
+    at_fdcwd, at_handle_fid = -100, 0x200
+    if NAME_TO_HANDLE_AT(at_fdcwd, os.fsencode(path), handle, ctypes.byref(mount), at_handle_fid):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), path)
+    return handle.raw[: 8 + struct.unpack_from("I", handle)[0]]
+
+
 def look_at(path: Path) -> File:
     info = path.lstat()
+    inode = identity(path, info)
     if stat.S_ISLNK(info.st_mode):
-        return File(info.st_ino, "link", str(path.readlink()), (info.st_uid, info.st_gid))
+        return File(inode, "link", str(path.readlink()), (info.st_uid, info.st_gid))
     kind = {stat.S_IFREG: "file", stat.S_IFDIR: "folder"}.get(stat.S_IFMT(info.st_mode), "other")
     names = sorted(name for name in os.listxattr(path) if not name.startswith("trusted."))
     values = tuple((name, os.getxattr(path, name)) for name in names)
@@ -57,7 +86,7 @@ def look_at(path: Path) -> File:
         with path.open("rb") as file:
             content = hashlib.file_digest(file, "sha256").hexdigest()
     attributes = (stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid, values)
-    return File(info.st_ino, kind, content, attributes)
+    return File(inode, kind, content, attributes)
 
 
 def set_flag(path: Path, flag: int) -> None:

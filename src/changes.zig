@@ -440,9 +440,12 @@ const XfsScan = struct {
         for (scan.moved.items) |entry| {
             _ = try scan.place(entry.links.next(), entry.place, entry.kind);
         }
-        try scan.delta.matchReplaced();
         scan.delta.root.attributes = !try sys.sameAttributes(std.heap.smp_allocator, old, ".", new, ".");
+        // Check unchanged identities before pairing replacements. The step log
+        // records replacing a file or link even with identical bytes. A diff
+        // or merge settles those replacements against its actual base later.
         try scan.delta.settle(std.heap.smp_allocator, old, new);
+        try scan.delta.matchReplaced();
         return .parse(arena, try scan.delta.list());
     }
 

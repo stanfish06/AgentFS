@@ -84,7 +84,9 @@ def test_merge(daemon: Daemon) -> None:
         assert [tuple(each[field] for field in fields) for each in log] == expected
     for name, checkpoint in (("main", "main@2"), ("child", "child@1")):
         assert look(daemon.saved(checkpoint)).keys() == {
-            path for path in before[name] if not path.startswith("target/")
+            path
+            for path in before[name]
+            if not path.startswith("target/") and not (XFS and path == "target")
         }
     assert summary(daemon, "main@3") == {
         "a": "moved from text/a",
