@@ -1,11 +1,11 @@
-//! Workspaces, views and checkpoints on a btrfs volume.
+//! Workspaces, views and checkpoints on one Btrfs or reflink-enabled XFS volume.
 //!
 //! The folders are the only record of what exists:
 //!
 //!   workspaces/NAME/policy.json          build folders of the workspace, rules for merging
-//!   workspaces/NAME/packages             package store, a subvolume
-//!   workspaces/NAME/views/VIEW           writable subvolume
-//!   workspaces/NAME/checkpoints/VIEW/N   read-only snapshot; the folder is the view's history
+//!   workspaces/NAME/packages             package store
+//!   workspaces/NAME/views/VIEW           writable tree
+//!   workspaces/NAME/checkpoints/VIEW/N   private snapshot; the folder is the view's history
 //!   workspaces/NAME/log/VIEW/N           what that checkpoint changed; stays when it is deleted
 //!   workspaces/NAME/conflicts/VIEW/N     what the rebase that ended with N could not decide
 //!   workspaces/NAME/steps/VIEW           copies for merge programs while a rebase runs them
@@ -26,6 +26,7 @@ const log = @import("log.zig");
 const repository = @import("repository.zig");
 const steps = @import("steps.zig");
 const sys = @import("sys.zig");
+const xfs = @import("xfs.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -303,6 +304,7 @@ const Locks = struct {
 pub const saved_lock = "@saved";
 
 pub const Workspace = struct {
+    filesystem: sys.Filesystem,
     name: []const u8,
     folder: linux.fd_t,
     views: linux.fd_t,
@@ -311,6 +313,32 @@ pub const Workspace = struct {
     conflicts: linux.fd_t,
     build: []const [:0]const u8,
     merge: []const steps.Rule,
+
+    /// Writable views are staged under a private name until finishView. The
+    /// XFS walk can omit build directories before copying a single file in them.
+    pub fn snapshot(self: Workspace, source: linux.fd_t, parent: linux.fd_t, name: [:0]const u8, purpose: enum { checkpoint, view, temporary }) Error!void {
+        switch (self.filesystem) {
+            .btrfs => try btrfs.snapshotAt(source, parent, name, if (purpose == .view) .writable else .read_only),
+            .xfs => try xfs.snapshotAt(source, parent, name, if (purpose == .view) &.{} else self.build, if (purpose == .checkpoint) .retained else .temporary),
+        }
+    }
+
+    pub fn dropTemporary(self: Workspace, history: linux.fd_t, name: [:0]const u8) Error!void {
+        switch (self.filesystem) {
+            .btrfs => try btrfs.deleteSubvolumeAt(history, name),
+            .xfs => try sys.deleteFolder(history, name),
+        }
+    }
+
+    /// XFS removes a checkpoint's name in one step before deleting any of
+    /// its contents. A crash cannot leave a partial checkpoint for recovery.
+    fn removeCheckpoint(self: Workspace, arena: Allocator, history: linux.fd_t, name: [:0]const u8) Error!void {
+        if (self.filesystem == .btrfs) return btrfs.deleteSubvolumeAt(history, name);
+        const retired = try std.fmt.allocPrintSentinel(arena, ".old-{s}", .{name}, 0);
+        try sys.rename(history, name, retired);
+        try sys.syncDir(history);
+        sys.deleteFolder(history, retired) catch |err| logLeftover(retired, err);
+    }
 
     pub fn close(self: Workspace) void {
         sys.close(self.folder);
@@ -324,6 +352,7 @@ pub const Workspace = struct {
 pub const Store = struct {
     io: std.Io,
     root: []const u8,
+    filesystem: sys.Filesystem,
     workspaces: linux.fd_t,
     locks: Locks,
     freezer: freezer.Freezer,
@@ -331,11 +360,13 @@ pub const Store = struct {
     /// Makes the names of temporary snapshots unique
     temporaries: std.atomic.Value(u64) = .init(0),
 
-    /// Open the store in the folder `root`, which has to be on btrfs, and clean up
+    /// Open the store in the folder `root`, check its filesystem and clean up
     /// after a crash. The folder stays locked while the process runs.
     pub fn open(io: std.Io, gpa: Allocator, arena: Allocator, root: [:0]const u8) Error!Store {
         const fd = try sys.openDir(root);
         defer sys.close(fd);
+        const filesystem = try sys.filesystem(fd);
+        if (filesystem == .xfs) try xfs.requireReflink(fd);
         const lock: linux.fd_t = @intCast(try sys.check(linux.openat(fd, "lock", .{
             .ACCMODE = .RDWR,
             .CREAT = true,
@@ -348,6 +379,7 @@ pub const Store = struct {
         var store: Store = .{
             .io = io,
             .root = root,
+            .filesystem = filesystem,
             .workspaces = try sys.openDirAt(fd, "workspaces"),
             .locks = .{ .io = io, .gpa = gpa },
             .freezer = .{ .io = io, .gpa = gpa },
@@ -553,8 +585,8 @@ pub const Store = struct {
         const source = try orUnknown(sys.openDirAt(history, try numberName(arena, source_id.number)), error.UnknownCheckpoint);
         defer sys.close(source);
         const temporary = try std.fmt.allocPrintSentinel(arena, ".new-{s}", .{child}, 0);
-        try btrfs.snapshotAt(source, ws.views, temporary, .writable);
-        errdefer btrfs.deleteTreeAt(arena, ws.views, temporary) catch |err| logLeftover(temporary, err);
+        try ws.snapshot(source, ws.views, temporary, .view);
+        errdefer deleteTreeAt(arena, ws.views, temporary) catch |err| logLeftover(temporary, err);
         const base = try source_id.print(arena);
         try self.finishView(arena, ws, temporary, child, base);
         return .{ .path = try self.viewPath(arena, workspace, new), .base = base };
@@ -593,7 +625,7 @@ pub const Store = struct {
         try sys.rename(ws.views, name, temporary);
         try self.sync(ws.views);
         // The view is gone from here on. What fails now is cleaned up at the next start.
-        btrfs.deleteTreeAt(arena, ws.views, temporary) catch |err| logLeftover(temporary, err);
+        deleteTreeAt(arena, ws.views, temporary) catch |err| logLeftover(temporary, err);
         conflicts.clear(ws, name) catch |err| logLeftover(name, err);
         // Those of a view that was half written still stand still
         self.freezer.recover(arena, history) catch |err|
@@ -641,7 +673,7 @@ pub const Store = struct {
         var alone = try self.locks.acquire(arena, workspace, saved_lock, null);
         defer alone.release();
         if (try self.isNeeded(arena, ws, parsed, saved.len == 1)) return error.CheckpointInUse;
-        btrfs.deleteSubvolumeAt(history, try numberName(arena, parsed.number)) catch |err|
+        ws.removeCheckpoint(arena, history, try numberName(arena, parsed.number)) catch |err|
             return if (err == error.NotFound) error.UnknownCheckpoint else err;
         try self.sync(history);
     }
@@ -814,6 +846,7 @@ pub const Store = struct {
         const logs = try openOrMake(folder, "log");
         errdefer sys.close(logs);
         return .{
+            .filesystem = self.filesystem,
             .name = name,
             .folder = folder,
             .views = views,
@@ -877,7 +910,7 @@ pub const Store = struct {
     pub fn prepare(self: *Store, arena: Allocator, ws: Workspace, live: Live, about: About, child: ?[:0]const u8) Error!Capture {
         try checkTexts(about.note, about.by);
         // The owner of a subvolume can make it read-only
-        if (try btrfs.getAccess(live.folder) == .read_only) try btrfs.setAccessOf(live.folder, .writable);
+        if (self.filesystem == .btrfs and try btrfs.getAccess(live.folder) == .read_only) try btrfs.setAccessOf(live.folder, .writable);
         for (ws.build) |path| try ensureBuildFolder(live.folder, path);
         const id = live.history.id(try nextNumber(arena, live.history.checkpoints));
         // The snapshot copies the attribute
@@ -923,6 +956,7 @@ pub const Store = struct {
         if (try history.wayBack() != null) try history.setWayBack(arena, null);
         const facts: ViewFacts = .{ .base = base, .starts_after = try lastNumber(history.checkpoints) };
         try sys.setAttribute(view, view_attribute, try toJson(arena, facts));
+        if (self.filesystem == .xfs) _ = try sys.check(linux.syncfs(view));
         try sys.rename(ws.views, temporary, name);
         try self.sync(ws.views);
     }
@@ -1014,21 +1048,23 @@ pub const Store = struct {
         const temporary = try temporaryName(arena, number);
         const fd = sys.openDirAt(history, temporary) catch |err| return if (err == error.NotFound) {} else err;
         defer sys.close(fd);
-        for (ws.build) |path| {
-            if (try buildFolderKind(fd, path) != .ordinary) continue;
-            try btrfs.setAccessOf(fd, .writable);
-            const holder = (try openHolder(fd, path)).?;
-            defer sys.close(holder);
-            try sys.deleteFolder(holder, nameOf(path));
+        if (ws.filesystem == .btrfs) {
+            for (ws.build) |path| {
+                if (try buildFolderKind(fd, path) != .ordinary) continue;
+                try btrfs.setAccessOf(fd, .writable);
+                const holder = (try openHolder(fd, path)).?;
+                defer sys.close(holder);
+                try sys.deleteFolder(holder, nameOf(path));
+            }
+            try btrfs.setAccessOf(fd, .read_only);
         }
-        try btrfs.setAccessOf(fd, .read_only);
         try sys.rename(history, temporary, try numberName(arena, number));
     }
 
     fn deleteUnfinished(arena: Allocator, folder: linux.fd_t) Error!void {
         for (try sys.list(arena, folder)) |entry| {
             if (entry.name[0] != '.') continue;
-            btrfs.deleteTreeAt(arena, folder, entry.name) catch |err| logLeftover(entry.name, err);
+            deleteTreeAt(arena, folder, entry.name) catch |err| logLeftover(entry.name, err);
         }
     }
 
@@ -1036,14 +1072,21 @@ pub const Store = struct {
     fn deleteWorkspace(self: *const Store, arena: Allocator, name: [:0]const u8) Error!void {
         const folder = try sys.openDirAt(self.workspaces, name);
         defer sys.close(folder);
-        btrfs.deleteTreeAt(arena, folder, "packages") catch |err| if (err != error.NotFound) return err;
+        deleteTreeAt(arena, folder, "packages") catch |err| if (err != error.NotFound) return err;
         if (sys.openDirAt(folder, "views")) |views| {
             defer sys.close(views);
-            for (try sys.list(arena, views)) |view| try btrfs.deleteTreeAt(arena, views, view.name);
+            for (try sys.list(arena, views)) |view| try deleteTreeAt(arena, views, view.name);
         } else |err| if (err != error.NotFound) return err;
         try sys.deleteFolder(self.workspaces, name);
     }
 };
+
+fn deleteTreeAt(arena: Allocator, parent: linux.fd_t, name: [:0]const u8) Error!void {
+    switch (try sys.filesystem(parent)) {
+        .btrfs => try btrfs.deleteTreeAt(arena, parent, name),
+        .xfs => try sys.deleteFolder(parent, name),
+    }
+}
 
 /// The part of a checkpoint that runs while the sandboxes stand still, and what follows.
 pub const Capture = struct {
@@ -1062,7 +1105,7 @@ pub const Capture = struct {
     made_checkpoint: bool = false,
     made_child: bool = false,
 
-    pub fn takeSnapshots(self: *Capture) Error!void {
+    fn checkSubvolumes(self: *Capture) Error!void {
         var built: std.ArrayList(u64) = .empty;
         for (self.ws.build) |path| switch (try buildFolderKind(self.live, path)) {
             .subvolume => try built.append(self.arena, try buildFolderTree(self.live, path)),
@@ -1073,8 +1116,11 @@ pub const Capture = struct {
         while (try children.next()) |child| {
             if (std.mem.findScalar(u64, built.items, child) == null) return error.NestedSubvolume;
         }
+    }
 
-        try btrfs.snapshotAt(self.live, self.history, self.name(), .read_only);
+    pub fn takeSnapshots(self: *Capture) Error!void {
+        if (self.ws.filesystem == .btrfs) try self.checkSubvolumes();
+        try self.ws.snapshot(self.live, self.history, self.name(), .checkpoint);
         self.made_checkpoint = true;
 
         const child = self.child orelse return;
@@ -1083,13 +1129,14 @@ pub const Capture = struct {
             // that nobody attached goes on writing, and the list of changes needs both equal.
             const saved = try sys.openDirAt(self.history, self.name());
             defer sys.close(saved);
-            try btrfs.snapshotAt(saved, self.ws.views, child, .writable);
+            try self.ws.snapshot(saved, self.ws.views, child, .view);
         }
         self.made_child = true;
         const inside = try sys.openDirAt(self.ws.views, child);
         defer sys.close(inside);
         for (self.ws.build) |path| {
-            if (try buildFolderKind(self.live, path) == .subvolume) try copyBuildFolder(self.live, inside, path);
+            const kind = try buildFolderKind(self.live, path);
+            if (kind == .subvolume or (self.ws.filesystem == .xfs and kind == .ordinary)) try copyBuildFolder(self.live, inside, path);
         }
     }
 
@@ -1106,11 +1153,11 @@ pub const Capture = struct {
     }
 
     pub fn undo(self: *Capture) void {
-        if (self.made_child) btrfs.deleteTreeAt(self.arena, self.ws.views, self.child.?) catch |err|
+        if (self.made_child) deleteTreeAt(self.arena, self.ws.views, self.child.?) catch |err|
             logLeftover(self.child.?, err);
         // With its real name it stays, because another view can go back to it by now
         if (!self.made_checkpoint or !self.is_hidden) return;
-        btrfs.deleteTreeAt(self.arena, self.history, self.temporary) catch |err| logLeftover(self.temporary, err);
+        self.ws.removeCheckpoint(self.arena, self.history, self.temporary) catch |err| logLeftover(self.temporary, err);
     }
 };
 
@@ -1134,7 +1181,7 @@ fn requireFree(arena: Allocator, ws: Workspace, view: [:0]const u8) Error!void {
         if (err != error.NotFound) return err;
     }
     const temporary = try std.fmt.allocPrintSentinel(arena, ".new-{s}", .{view}, 0);
-    btrfs.deleteTreeAt(arena, ws.views, temporary) catch |err| if (err != error.NotFound) return err;
+    deleteTreeAt(arena, ws.views, temporary) catch |err| if (err != error.NotFound) return err;
 }
 
 // --- checkpoints ---
@@ -1314,6 +1361,7 @@ pub fn buildFolderKind(view: linux.fd_t, path: [:0]const u8) Error!enum { none, 
     const found = sys.stat(holder, nameOf(path)) catch |err| return if (err == error.NotFound) .none else err;
     // A link or file with the name of a build folder is kept like any other file
     if (!found.is_dir) return .none;
+    if (try sys.filesystem(view) == .xfs) return .ordinary;
     return switch (found.inode) {
         btrfs.root_inode => .subvolume,
         btrfs.stub_inode => .stub,
@@ -1334,7 +1382,9 @@ fn buildFolderTree(view: linux.fd_t, path: [:0]const u8) Error!u64 {
 pub fn ensureBuildFolder(view: linux.fd_t, path: [:0]const u8) Error!void {
     const holder = try openHolder(view, path) orelse return;
     defer sys.close(holder);
-    switch (try buildFolderKind(view, path)) {
+    const kind = try buildFolderKind(view, path);
+    if (kind == .ordinary and try sys.filesystem(view) == .xfs) return;
+    switch (kind) {
         .subvolume => return,
         .ordinary, .stub => sys.removeDir(holder, nameOf(path)) catch |err| switch (err) {
             error.NotEmpty, error.NotFound => return,
@@ -1351,12 +1401,16 @@ pub fn ensureBuildFolder(view: linux.fd_t, path: [:0]const u8) Error!void {
 }
 
 fn createOwned(parent: linux.fd_t, name: [:0]const u8, uid: linux.uid_t, gid: linux.gid_t) Error!void {
-    try btrfs.createSubvolumeAt(parent, name);
+    const filesystem = try sys.filesystem(parent);
+    switch (filesystem) {
+        .btrfs => try btrfs.createSubvolumeAt(parent, name),
+        .xfs => try sys.makeDir(parent, name),
+    }
     const fd = try sys.openDirAt(parent, name);
     defer sys.close(fd);
     // In a view, a program can have put another folder in its place already
     const found = try sys.stat(fd, "");
-    if (found.inode == btrfs.root_inode and found.uid == 0) try sys.changeOwner(fd, uid, gid);
+    if ((filesystem == .xfs or found.inode == btrfs.root_inode) and found.uid == 0) try sys.changeOwner(fd, uid, gid);
 }
 
 /// Snapshot a build folder of `from` into `to`, a fresh snapshot of the same view.
@@ -1367,6 +1421,7 @@ fn copyBuildFolder(from: linux.fd_t, to: linux.fd_t, path: [:0]const u8) Error!v
     defer sys.close(source);
     const holder = try openHolder(to, path) orelse return error.NotFound;
     defer sys.close(holder);
+    if (try sys.filesystem(to) == .xfs) return xfs.snapshotAt(source, holder, nameOf(path), &.{}, .temporary);
     // btrfs leaves an empty folder where the nested subvolume was
     try sys.removeDir(holder, nameOf(path));
     try btrfs.snapshotAt(source, holder, nameOf(path), .writable);

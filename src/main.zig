@@ -10,7 +10,7 @@ const default_socket = "/run/agentfs.sock";
 
 const usage =
     \\agentfs serve --store FOLDER [--socket PATH] [--owner UID]
-    \\    Run the daemon as root. FOLDER is on btrfs. UID may connect as well.
+    \\    Run as root on Btrfs or reflink-enabled XFS. UID may connect as well.
     \\
     \\agentfs [--socket PATH] COMMAND
     \\    create WORKSPACE [--uid N] [--gid N] [--build PATH]...
@@ -109,6 +109,7 @@ fn serve(init: std.process.Init, args: Arguments, socket: [:0]const u8) !void {
     const arena = init.arena.allocator();
     var store = agentfs.store.Store.open(init.io, std.heap.smp_allocator, arena, folder) catch |err| {
         if (err == error.Busy) std.log.err("another daemon uses {s}", .{folder});
+        if (err == error.Unsupported) std.log.err("store {s} needs Btrfs or reflink-enabled XFS", .{folder});
         return err;
     };
     var server: agentfs.server.Server = .{
@@ -116,7 +117,7 @@ fn serve(init: std.process.Init, args: Arguments, socket: [:0]const u8) !void {
         .store = &store,
         .listener = try agentfs.server.listen(socket, owner),
     };
-    std.log.info("serving {s} on {s}", .{ folder, socket });
+    std.log.info("serving {s} ({t}) on {s}", .{ folder, store.filesystem, socket });
     try server.serve();
     _ = linux.unlink(socket);
     std.log.info("stopped", .{});

@@ -7,7 +7,6 @@
 
 const std = @import("std");
 const linux = std.os.linux;
-const btrfs = @import("btrfs.zig");
 const changes = @import("changes.zig");
 const log = @import("log.zig");
 const merge = @import("merge.zig");
@@ -95,7 +94,7 @@ pub const States = struct {
 
     pub fn close(self: *States) void {
         for (self.opened.items) |fd| sys.close(fd);
-        for (self.temporaries.items) |each| btrfs.deleteSubvolumeAt(each.history.checkpoints, each.name) catch |err|
+        for (self.temporaries.items) |each| self.ws.dropTemporary(each.history.checkpoints, each.name) catch |err|
             store.logLeftover(each.name, err);
         for (self.histories.values()) |history| history.close();
     }
@@ -116,7 +115,7 @@ pub const States = struct {
         };
     }
 
-    /// Take a snapshot of a view as it is, without a pause.
+    /// A Btrfs snapshot needs one syscall. XFS has to pause the view for the walk.
     fn now(self: *States, name: []const u8) Error!State {
         try store.checkName(name);
         var held = try self.store.locks.acquire(self.arena, self.ws.name, name, null);
@@ -128,7 +127,11 @@ pub const States = struct {
         const unique = self.store.temporaries.fetchAdd(1, .monotonic);
         const temporary = try std.fmt.allocPrintSentinel(self.arena, ".new-state-{d}", .{unique}, 0);
         try self.temporaries.ensureUnusedCapacity(self.arena, 1);
-        try btrfs.snapshotAt(live.folder, history.checkpoints, temporary, .read_only);
+        if (self.ws.filesystem == .xfs) {
+            var pause = try self.store.freezer.begin(self.arena, history.checkpoints);
+            defer _ = pause.end();
+            try self.ws.snapshot(live.folder, history.checkpoints, temporary, .temporary);
+        } else try self.ws.snapshot(live.folder, history.checkpoints, temporary, .temporary);
         self.temporaries.appendAssumeCapacity(.{ .history = history, .name = temporary });
         var state = try self.unsavedState(live, try store.lastNumber(history.checkpoints));
         state.files = try self.keepOpen(try sys.openDirAt(history.checkpoints, temporary));

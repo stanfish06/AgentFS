@@ -6,7 +6,6 @@
 
 const std = @import("std");
 const linux = std.os.linux;
-const btrfs = @import("btrfs.zig");
 const changes = @import("changes.zig");
 const freezer = @import("freezer.zig");
 const merging = @import("merge.zig");
@@ -160,9 +159,9 @@ fn writerFor(arena: Allocator, ws: store.Workspace, live: Live, merge: *Merge, s
 fn goBack(arena: Allocator, gpa: Allocator, ws: store.Workspace, live: Live, saved: linux.fd_t, bin: *writing.Bin) Error!void {
     const history = live.history.checkpoints;
     const temporary = ".new-half";
-    btrfs.deleteSubvolumeAt(history, temporary) catch |err| if (err != error.NotFound) return err;
-    try btrfs.snapshotAt(live.folder, history, temporary, .read_only);
-    defer btrfs.deleteSubvolumeAt(history, temporary) catch |err| store.logLeftover(temporary, err);
+    ws.dropTemporary(history, temporary) catch |err| if (err != error.NotFound) return err;
+    try ws.snapshot(live.folder, history, temporary, .temporary);
+    defer ws.dropTemporary(history, temporary) catch |err| store.logLeftover(temporary, err);
     const files = try sys.openDirAt(history, temporary);
     defer sys.close(files);
     const own: changes.Delta = try .compare(arena, saved, files);
@@ -175,6 +174,7 @@ fn goBack(arena: Allocator, gpa: Allocator, ws: store.Workspace, live: Live, sav
     try writer.write();
     for (ws.build) |path| try store.ensureBuildFolder(live.folder, path);
     try live.setFacts(arena, try store.readFacts(store.ViewFacts, arena, saved, store.view_attribute));
+    if (ws.filesystem == .xfs) _ = try sys.check(linux.syncfs(live.folder));
     try live.history.setWayBack(arena, null);
 }
 

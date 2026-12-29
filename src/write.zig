@@ -236,7 +236,7 @@ fn touchAll(gpa: Allocator, parent: linux.fd_t, name: [:0]const u8) Error!void {
             const found = try sys.stat(folder, entry.name);
             if (!found.is_dir) {
                 try sys.touch(folder, entry.name);
-            } else if (found.inode != btrfs.root_inode) {
+            } else if (found.inode != btrfs.root_inode or try sys.filesystem(top) == .xfs) {
                 try pending.append(arena, try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ path, entry.name }, 0));
             }
         }
