@@ -243,3 +243,13 @@ handled New at src/store.zig "pub fn create"
 handled RootOnly at src/store.zig "pub fn checkpoint"
 handled WithChild at src/store.zig "pub fn restore"
 ```
+
+Sessions interleaves the host, Kata and Firecracker on one path through two rename publications. An open descriptor may keep an earlier inode. Reopening selects the latest one. Disconnect drops the session’s advisory lock. An exclusive Git lockfile survives its writer, so a host cleanup action requires an abandoned lock. The advisory lock models one exclusive range on a separate, stable file.
+
+```flow
+model Sessions
+handled Detached at viewfs/viewfs.c "static void reap"
+handled Mounted at viewfs/session.c "case FUSE_OPEN:"
+handled Publishing at viewfs/session.c "case FUSE_RENAME2:"
+skipped LeftBehind "Only the application or an operator may remove an abandoned Git lockfile."
+```
