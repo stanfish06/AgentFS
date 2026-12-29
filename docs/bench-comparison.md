@@ -8,6 +8,8 @@ Use **Btrfs and one view per agent** for frequent branching and checkpoints on t
 
 Use **reflink-enabled XFS** for an existing XFS deployment when captures are infrequent and the measured pause fits the application. In sixteen independent views, XFS finished Git commits and small builds faster. Its checkpoint walk and change scan cost more than those savings over a full round. Keep build output out of checkpoints on both stores.
 
+When several agents share one view and want the same restore point, [coordinate one checkpoint](#one-checkpoint-for-a-shared-view) after the last commit. Give each agent the returned ID.
+
 ## Running
 
 In `nix develop` after `make setup`, use KVM on an otherwise idle Linux host. No downloads of test projects or host filesystem mounts are needed.
@@ -61,6 +63,21 @@ The full profile at `6783be1` rotated the backend order. All 144 trials complete
 | 16 | shared | XFS | 5,084.8 / 10,763.9 / 12,601.7 | 2,637.3 / 6,710.2 | 13,296.5 / 19,582.4 | -6.8% |
 
 The small C build missed the 10% overhead target in four of these eight cases. For example, in sixteen independent views the mean changed from 267.5 to 324.9 ms on Btrfs and from 271.0 to 280.6 ms on XFS. These builds include starting a mount namespace and compiler. The control runs file edits and Git commands without taking checkpoints.
+
+## One checkpoint for a shared view
+
+The shared profile at `4603acf` ran 16 trials with 9,712 observations. Each agent committed its changes to the shared index before the application requested any checkpoints. The application either sent one request per agent or sent a single request for the group. Both restored the first round with every commit present.
+
+These are times in milliseconds from the first request through the last change-log drain. Each cell covers 16 rounds, so p95 is the slowest round.
+
+| Agents | Store | Per agent p50 / p95 | One per round p50 / p95 | Ratio of medians |
+| --- | --- | --- | --- | --- |
+| 8 | Btrfs | 87.2 / 125.9 | 86.6 / 122.5 | 1.0x |
+| 8 | XFS | 5,209.6 / 6,425.0 | 1,054.2 / 1,270.5 | 4.9x |
+| 16 | Btrfs | 153.5 / 202.3 | 125.4 / 160.4 | 1.2x |
+| 16 | XFS | 12,788.6 / 18,297.7 | 1,337.3 / 1,777.8 | 9.6x |
+
+The daemon gives each request its own ID. At 16 agents, asking once avoided 15 XFS tree walks. Use separate requests when writers need distinct restore points. In either case, [drain every writer](viewfs-guests.md#shared-access), including any background Git jobs.
 
 ## Git and resource use
 

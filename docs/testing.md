@@ -63,6 +63,8 @@ Rounds checks the workflow for 8 and 16 agents. It counts completed edits, statu
 
 The routine Capture check keeps two queued requests alongside every combination of pending and stopped writers. For a deeper check set `Depth = 16` in `docs/models/Capture.cfg` in a disposable checkout and run `make models`. This passed with 367,200 distinct Capture states here. Each TLC pass took about 56 seconds, close to agentdoc 0.4.0’s 60-second per-pass limit. A timeout leaves the model unverified.
 
+To model [background Git maintenance](viewfs-guests.md#shared-access) separately, keep `Depth = 2` and add `"git"` to `Writers` in a disposable copy of `Capture.cfg`. Run `make models`. This passed with 227,616 distinct Capture states. To reproduce an early capture, change only the `Barrier` guard in `Capture.tla` from `pending = {}` to `pending \subseteq {"git"}`. TLC must reject `Complete` with Git still pending during copy.
+
 ## Environment
 
 `make storage-vm` checks two fresh 24 GiB disks, Btrfs with zstd:1 and XFS with reflinks. The guest checks the device serials and refuses disks with a signature. Each invocation has its own logs under `.vm/runs/`. Only the two scratch images from that run are removed on exit.
