@@ -141,16 +141,23 @@ pub fn snapshotAt(source: linux.fd_t, parent: linux.fd_t, name: [:0]const u8, ex
     if (try sys.check(linux.getrandom(std.mem.asBytes(&nonce), @sizeOf(u64), 0)) != @sizeOf(u64)) return error.Unexpected;
     var buffer: [48]u8 = undefined;
     const temporary = std.fmt.bufPrintSentinel(&buffer, ".copy-{x}", .{nonce}, 0) catch unreachable;
-    try sys.makeDir(parent, temporary);
-    {
+    for (0..2) |attempt| {
+        try sys.makeDir(parent, temporary);
         errdefer sys.deleteFolder(parent, temporary) catch |err| std.log.err("cannot remove {s}: {t}", .{ temporary, err });
         const dest = try sys.openDirAt(parent, temporary);
         defer sys.close(dest);
-        try cloneTree(source, dest, exclude, purpose);
+        cloneTree(source, dest, exclude, purpose) catch |err| {
+            // A short-lived Git lock can disappear between readdir and the
+            // metadata copy. Restart the entire walk once, never skip a path.
+            if (err != error.NotFound or attempt != 0) return err;
+            try sys.deleteFolder(parent, temporary);
+            continue;
+        };
         // A directory fsync alone does not cover descendants or the changes to the
         // live view made by a merge. Complete both before the checkpoint can appear.
         if (purpose != .temporary) _ = try sys.check(linux.syncfs(dest));
         try sys.rename(parent, temporary, name);
+        break;
     }
     if (purpose == .benchmark) try sys.syncDir(parent);
 }

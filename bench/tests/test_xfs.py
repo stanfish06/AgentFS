@@ -1,23 +1,70 @@
 """Checks specific to file-granular XFS snapshots and protected checkpoint storage."""
 
+import ctypes
 import errno
 import fcntl
 import os
+import select
 import signal
 import stat
 import struct
 import subprocess
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 from .daemon import AGENT, XFS, Daemon, Disk, Sandbox, refused
 from .lists import entry, summary
+from .repositories import commit, git, start
 from .work import IMMUTABLE, set_flag
 
 if not XFS:
     pytest.skip("requires an XFS daemon store", allow_module_level=True)
+
+
+def test_git_unlock_during_clone(daemon: Daemon) -> None:
+    """Release a short-lived Git lock between enumeration and metadata copy."""
+    child = start(daemon)
+    head = commit(daemon.view(), "parent", {"new": "committed"})
+    daemon.call("checkpoint", view="main")
+    lock = child / ".git/index.lock"
+    lock.touch()
+    note = child / "notes"
+    note.write_text("before")
+
+    # FAN_OPEN_PERM stops the clone on this inode, without a timing-dependent sleep.
+    libc = ctypes.CDLL(None, use_errno=True)
+    permission = 0x10000
+    fan = libc.fanotify_init(0x05, os.O_RDONLY | os.O_CLOEXEC)  # CLOEXEC | CLASS_CONTENT
+    assert fan >= 0, os.strerror(ctypes.get_errno())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            mask = ctypes.c_uint64(permission)
+            rc = libc.fanotify_mark(fan, 1, mask, -100, os.fsencode(lock))  # MARK_ADD
+            assert rc == 0, os.strerror(ctypes.get_errno())
+            request = pool.submit(daemon.call, "rebase", view="child")
+            assert select.select([fan], [], [], 10)[0], "clone did not open the lock"
+            event = struct.Struct("=IBBHQii")
+            _, version, _, _, kind, fd, _ = event.unpack(os.read(fan, event.size))
+            try:
+                assert version == 3 and kind == permission
+                assert os.path.samestat(lock.stat(), os.fstat(fd))
+                # The walk already copied top-level files. A fresh walk must see this edit.
+                note.write_text("after")
+                lock.unlink()
+                os.write(fan, struct.pack("=iI", fd, 1))  # FAN_ALLOW
+            finally:
+                os.close(fd)
+        finally:
+            os.close(fan)
+        request.result(timeout=10)
+
+    assert git(child, "rev-parse", "HEAD") == head
+    assert (daemon.saved("child@1") / "notes").read_text() == "after"
+    assert not (daemon.saved("child@1") / ".git/index.lock").exists()
+    assert not any(daemon.saved("child@1").parent.glob(".copy-*"))
 
 
 def shared_extent(path: Path) -> bool:
