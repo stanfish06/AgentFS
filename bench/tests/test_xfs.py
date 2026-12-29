@@ -1,5 +1,6 @@
 """Checks specific to file-granular XFS snapshots and protected checkpoint storage."""
 
+import errno
 import fcntl
 import os
 import signal
@@ -11,8 +12,9 @@ from pathlib import Path
 
 import pytest
 
-from .daemon import AGENT, XFS, Daemon, Sandbox, refused
+from .daemon import AGENT, XFS, Daemon, Disk, Sandbox, refused
 from .lists import entry, summary
+from .work import IMMUTABLE, set_flag
 
 if not XFS:
     pytest.skip("requires an XFS daemon store", allow_module_level=True)
@@ -127,8 +129,11 @@ def test_checkpoint_is_private_to_daemon(daemon: Daemon, sandbox: Callable[[str]
     assert file.read_text() == "ok\n" and saved.read_text() == "before"
 
 
-def test_bind_mount_is_rejected_without_partial_checkpoint(daemon: Daemon, volume: Path) -> None:
-    daemon.call("create")
+@pytest.mark.parametrize("build", [[], ["outside/dist"]])
+def test_bind_mount_is_rejected_without_partial_checkpoint(
+    daemon: Daemon, volume: Path, build: list[str]
+) -> None:
+    daemon.call("create", build=build)
     (daemon.view() / "a").write_bytes(b"other file")
     mount = daemon.view() / "outside"
     mount.mkdir()
@@ -141,6 +146,7 @@ def test_bind_mount_is_rejected_without_partial_checkpoint(daemon: Daemon, volum
     finally:
         subprocess.run(["umount", mount], check=True)
     assert (outside / "file").read_text() == "private"
+    assert not (outside / "dist").exists()
     assert daemon.call("checkpoints", view="main") == []
     assert not daemon.leftovers()
 
@@ -175,3 +181,63 @@ def test_reflink_disabled_is_rejected(volume: Path) -> None:
             daemon.stop()
     finally:
         subprocess.run(["umount", mounted], check=True)
+
+
+def test_full_volume_can_reopen_to_free_space(disk: Disk) -> None:
+    daemon = disk.daemon
+    daemon.start()
+    daemon.call("create")
+    data = daemon.view() / "large"
+    data.write_bytes(b"x" * (16 << 20))
+    daemon.call("checkpoint", view="main")
+    data.unlink()
+    daemon.call("checkpoint", view="main")
+    daemon.call("log", view="main")
+    daemon.stop()
+    with (disk.mounted / "filler").open("wb") as filler:
+        offset = 0
+        for size in (32 << 20, 1 << 20, 64 << 10, 4096):
+            with pytest.raises(OSError) as full:
+                while True:
+                    os.posix_fallocate(filler.fileno(), offset, size)
+                    offset += size
+            assert full.value.errno == errno.ENOSPC
+        os.fsync(filler.fileno())
+    daemon.start()
+    daemon.call("forget", checkpoint="main@1")
+    assert not daemon.saved("main@1").exists()
+    data.write_bytes(b"y" * (4 << 20))
+    assert daemon.call("checkpoint", view="main")["checkpoint"] == "main@3"
+
+
+def test_discard_removes_immutable_links_inside_retired_view(daemon: Daemon) -> None:
+    daemon.call("create")
+    file = daemon.view() / "a"
+    file.write_text("saved")
+    (daemon.view() / "alias").hardlink_to(file)
+    set_flag(file, IMMUTABLE)
+    saved = daemon.saved(daemon.call("discard", view="main")["checkpoint"])
+    assert (saved / "a").read_text() == "saved" and (saved / "a").samefile(saved / "alias")
+    assert not daemon.leftovers()
+
+
+def test_retirement_keeps_immutable_flag_on_external_links(daemon: Daemon, volume: Path) -> None:
+    daemon.call("create")
+    outside = volume / "other"
+    outside.write_text("protected")
+    (daemon.view() / "alias").hardlink_to(outside)
+    set_flag(outside, IMMUTABLE)
+    try:
+        daemon.call("discard", view="main")
+        assert daemon.call("views") == []
+        assert daemon.leftovers()
+        with pytest.raises(PermissionError):
+            outside.write_text("forbidden")
+    finally:
+        set_flag(outside, 0)
+    # An administrator has released the shared inode. Recovery can now finish.
+    daemon.stop()
+    assert "cannot delete .old-" in daemon.log.read_text()
+    daemon.log.write_text("")
+    daemon.start()
+    assert outside.read_text() == "protected" and not daemon.leftovers()

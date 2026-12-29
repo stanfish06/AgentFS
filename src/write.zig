@@ -39,7 +39,7 @@ pub const Bin = struct {
     }
 
     pub fn empty(self: *Bin) void {
-        for (self.names.items) |name| btrfs.deleteTreeAt(self.arena, self.folder, name) catch |err| store.logLeftover(name, err);
+        for (self.names.items) |name| store.deleteTreeAt(self.arena, self.folder, name) catch |err| store.logLeftover(name, err);
         self.names.clearRetainingCapacity();
     }
 };

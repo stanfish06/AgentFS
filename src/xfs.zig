@@ -9,16 +9,80 @@ const Allocator = std.mem.Allocator;
 const Error = sys.Error || Allocator.Error;
 const origin = "trusted.agentfs.origin";
 
-/// Reject an XFS volume formatted without reflink before accepting work. The two
-/// probe files have no directory entries and disappear even if the daemon dies.
+/// Read the format flags without allocating any blocks. Even a completely
+/// full store must reopen so that the caller can forget a checkpoint.
 pub fn requireReflink(folder: linux.fd_t) sys.Error!void {
-    const flags: linux.O = .{ .ACCMODE = .RDWR, .TMPFILE = true, .DIRECTORY = true, .CLOEXEC = true };
-    const source: linux.fd_t = @intCast(try sys.check(linux.openat(folder, ".", flags, 0o600)));
-    defer sys.close(source);
-    const dest: linux.fd_t = @intCast(try sys.check(linux.openat(folder, ".", flags, 0o600)));
-    defer sys.close(dest);
-    try sys.writeAll(source, "x");
-    _ = try sys.check(linux.ioctl(dest, sys.ficlone, @intCast(source)));
+    // xfs/xfs_fs.h defines XFS_IOC_FSGEOMETRY_V4, with the u32 flags field
+    // at byte 92 of xfs_fsop_geom_v4. The XFS UAPI ships with xfsprogs.
+    var geometry: [112]u8 align(8) = undefined;
+    const get_geometry = linux.IOCTL.IOR('X', 124, @TypeOf(geometry));
+    const reflink = 1 << 20; // XFS_FSOP_GEOM_FLAGS_REFLINK
+    _ = try sys.check(linux.ioctl(folder, get_geometry, @intFromPtr(&geometry)));
+    if (std.mem.bytesToValue(u32, geometry[92..96]) & reflink == 0) return error.Unsupported;
+}
+
+const keep_size = 0x01;
+const punch_hole = 0x02;
+
+/// Even a same-directory rename can fail on full XFS. Set aside a single MiB
+/// per store beyond EOF in its empty lock file for retiring a checkpoint.
+pub fn reserve(lock: linux.fd_t, action: enum { hold, release }) sys.Error!void {
+    const file = try sys.stat(lock, "");
+    if (file.mode & linux.S.IFMT != linux.S.IFREG or file.links != 1 or file.size != 0) return error.InvalidArgument;
+    const flags: u32 = if (action == .hold) keep_size else keep_size | punch_hole;
+    _ = try sys.check(linux.fallocate(lock, flags, 0, 1024 * 1024));
+}
+
+const get_flags = linux.IOCTL.IOR('f', 1, c_long);
+const set_flags = linux.IOCTL.IOW('f', 2, c_long);
+const immutable: u32 = 0x10;
+const append_only: u32 = 0x20;
+
+fn clearDeletionFlags(fd: linux.fd_t) sys.Error!void {
+    var flags: u32 = undefined;
+    _ = try sys.check(linux.ioctl(fd, get_flags, @intFromPtr(&flags)));
+    if (flags & (immutable | append_only) == 0) return;
+    flags &= ~(immutable | append_only);
+    _ = try sys.check(linux.ioctl(fd, set_flags, @intFromPtr(&flags)));
+}
+
+/// Only a retired view or build folder may lose immutable flags. All links
+/// to a file must be inside this tree, so nothing outside it is changed.
+pub fn deleteRetired(arena: Allocator, parent: linux.fd_t, name: [:0]const u8) Error!void {
+    std.debug.assert(std.mem.startsWith(u8, name, ".old-"));
+    if (sys.deleteFolder(parent, name)) |_| return else |err| if (err != error.NotPermitted) return err;
+
+    const root = try sys.openBeneath(parent, name);
+    defer sys.close(root);
+    const mount = (try sys.stat(root, "")).mount_id;
+    var links: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+    var pending: std.ArrayList([:0]const u8) = .empty;
+    try pending.append(arena, ".");
+    while (pending.pop()) |path| {
+        const folder = try sys.openBeneath(root, path);
+        defer sys.close(folder);
+        try clearDeletionFlags(folder);
+        for (try sys.list(arena, folder)) |entry| {
+            const info = try sys.stat(folder, entry.name);
+            if (info.mount_id != mount) return error.CrossDevice;
+            if (info.is_dir) {
+                try pending.append(arena, try relative(arena, path, entry.name));
+                continue;
+            }
+            if (info.mode & linux.S.IFMT != linux.S.IFREG) continue;
+            if (info.links > 1) {
+                const count = try links.getOrPutValue(arena, info.inode, 0);
+                count.value_ptr.* += 1;
+                if (count.value_ptr.* != info.links) continue;
+            }
+            const file = try sys.openFile(folder, entry.name);
+            defer sys.close(file);
+            const found = try sys.stat(file, "");
+            if (found.inode != info.inode or found.mount_id != mount or found.links != info.links) return error.Busy;
+            try clearDeletionFlags(file);
+        }
+    }
+    try sys.deleteFolder(parent, name);
 }
 
 /// A clone has a fresh inode. Keep the original opaque file identifier in a
@@ -78,15 +142,16 @@ pub fn snapshotAt(source: linux.fd_t, parent: linux.fd_t, name: [:0]const u8, ex
     var buffer: [48]u8 = undefined;
     const temporary = std.fmt.bufPrintSentinel(&buffer, ".copy-{x}", .{nonce}, 0) catch unreachable;
     try sys.makeDir(parent, temporary);
-    errdefer sys.deleteFolder(parent, temporary) catch |err| std.log.err("cannot remove {s}: {t}", .{ temporary, err });
-
-    const dest = try sys.openDirAt(parent, temporary);
-    defer sys.close(dest);
-    try cloneTree(source, dest, exclude, purpose);
-    // A directory fsync alone does not cover descendants or the changes to the
-    // live view made by a merge. Complete both before the checkpoint can appear.
-    if (purpose != .temporary) _ = try sys.check(linux.syncfs(dest));
-    try sys.rename(parent, temporary, name);
+    {
+        errdefer sys.deleteFolder(parent, temporary) catch |err| std.log.err("cannot remove {s}: {t}", .{ temporary, err });
+        const dest = try sys.openDirAt(parent, temporary);
+        defer sys.close(dest);
+        try cloneTree(source, dest, exclude, purpose);
+        // A directory fsync alone does not cover descendants or the changes to the
+        // live view made by a merge. Complete both before the checkpoint can appear.
+        if (purpose != .temporary) _ = try sys.check(linux.syncfs(dest));
+        try sys.rename(parent, temporary, name);
+    }
     if (purpose != .temporary) try sys.syncDir(parent);
 }
 
@@ -153,6 +218,16 @@ fn finishEntry(scratch: *std.heap.ArenaAllocator, from: linux.fd_t, to: linux.fd
 test "Linux file identifiers have the expected prefix" {
     try std.testing.expectEqual(8, @sizeOf(linux.file_handle));
     try std.testing.expectEqual(8, @offsetOf(linux.file_handle, "f_handle"));
+}
+
+test "XFS reserve and retirement flags match the Linux ABI" {
+    const c = @import("kernel_headers");
+    try std.testing.expectEqual(@as(u32, c.FALLOC_FL_KEEP_SIZE), keep_size);
+    try std.testing.expectEqual(@as(u32, c.FALLOC_FL_PUNCH_HOLE), punch_hole);
+    try std.testing.expectEqual(@as(u32, c.FS_IOC_GETFLAGS), get_flags);
+    try std.testing.expectEqual(@as(u32, c.FS_IOC_SETFLAGS), set_flags);
+    try std.testing.expectEqual(@as(u32, c.FS_IMMUTABLE_FL), immutable);
+    try std.testing.expectEqual(@as(u32, c.FS_APPEND_FL), append_only);
 }
 
 test "a different filesystem is rejected before creating a staging folder" {

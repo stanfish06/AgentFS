@@ -330,16 +330,6 @@ pub const Workspace = struct {
         }
     }
 
-    /// XFS removes a checkpoint's name in one step before deleting any of
-    /// its contents. A crash cannot leave a partial checkpoint for recovery.
-    fn removeCheckpoint(self: Workspace, arena: Allocator, history: linux.fd_t, name: [:0]const u8) Error!void {
-        if (self.filesystem == .btrfs) return btrfs.deleteSubvolumeAt(history, name);
-        const retired = try std.fmt.allocPrintSentinel(arena, ".old-{s}", .{name}, 0);
-        try sys.rename(history, name, retired);
-        try sys.syncDir(history);
-        sys.deleteFolder(history, retired) catch |err| logLeftover(retired, err);
-    }
-
     pub fn close(self: Workspace) void {
         sys.close(self.folder);
         sys.close(self.views);
@@ -353,10 +343,12 @@ pub const Store = struct {
     io: std.Io,
     root: []const u8,
     filesystem: sys.Filesystem,
+    lock_file: linux.fd_t,
     workspaces: linux.fd_t,
     locks: Locks,
     freezer: freezer.Freezer,
     syncing: std.Io.Mutex = .init,
+    borrowing: std.Io.Mutex = .init,
     /// Makes the names of temporary snapshots unique
     temporaries: std.atomic.Value(u64) = .init(0),
 
@@ -369,6 +361,7 @@ pub const Store = struct {
         if (filesystem == .xfs) try xfs.requireReflink(fd);
         const lock: linux.fd_t = @intCast(try sys.check(linux.openat(fd, "lock", .{
             .ACCMODE = .RDWR,
+            .NOFOLLOW = true,
             .CREAT = true,
             .CLOEXEC = true,
         }, 0o600)));
@@ -380,12 +373,41 @@ pub const Store = struct {
             .io = io,
             .root = root,
             .filesystem = filesystem,
+            .lock_file = lock,
             .workspaces = try sys.openDirAt(fd, "workspaces"),
             .locks = .{ .io = io, .gpa = gpa },
             .freezer = .{ .io = io, .gpa = gpa },
         };
+        if (filesystem == .xfs) store.holdReserve();
         try store.recover(arena);
         return store;
+    }
+
+    fn holdReserve(self: *Store) void {
+        // A pre-existing full store may not have the reserve yet. Still open
+        // it, so reads and recovery remain available.
+        xfs.reserve(self.lock_file, .hold) catch |err| std.log.warn("XFS deletion reserve unavailable: {t}", .{err});
+    }
+
+    /// Remove the checkpoint's name atomically before deleting its contents.
+    /// Even a crash partway through cannot expose a partial tree.
+    fn removeCheckpoint(self: *Store, arena: Allocator, history: linux.fd_t, name: [:0]const u8) Error!void {
+        if (self.filesystem == .btrfs) return btrfs.deleteSubvolumeAt(history, name);
+        const retired = try std.fmt.allocPrintSentinel(arena, ".old-{s}", .{name}, 0);
+        var borrowed = false;
+        defer if (borrowed) {
+            self.holdReserve();
+            self.borrowing.unlock(self.io);
+        };
+        sys.rename(history, name, retired) catch |err| {
+            if (err != error.NoSpace) return err;
+            self.borrowing.lockUncancelable(self.io);
+            borrowed = true;
+            try xfs.reserve(self.lock_file, .release);
+            try sys.rename(history, name, retired);
+        };
+        try self.sync(history);
+        sys.deleteFolder(history, retired) catch |err| logLeftover(retired, err);
     }
 
     // --- requests ---
@@ -673,7 +695,7 @@ pub const Store = struct {
         var alone = try self.locks.acquire(arena, workspace, saved_lock, null);
         defer alone.release();
         if (try self.isNeeded(arena, ws, parsed, saved.len == 1)) return error.CheckpointInUse;
-        ws.removeCheckpoint(arena, history, try numberName(arena, parsed.number)) catch |err|
+        self.removeCheckpoint(arena, history, try numberName(arena, parsed.number)) catch |err|
             return if (err == error.NotFound) error.UnknownCheckpoint else err;
         try self.sync(history);
     }
@@ -1081,10 +1103,13 @@ pub const Store = struct {
     }
 };
 
-fn deleteTreeAt(arena: Allocator, parent: linux.fd_t, name: [:0]const u8) Error!void {
+pub fn deleteTreeAt(arena: Allocator, parent: linux.fd_t, name: [:0]const u8) Error!void {
     switch (try sys.filesystem(parent)) {
         .btrfs => try btrfs.deleteTreeAt(arena, parent, name),
-        .xfs => try sys.deleteFolder(parent, name),
+        .xfs => if (std.mem.startsWith(u8, name, ".old-"))
+            try xfs.deleteRetired(arena, parent, name)
+        else
+            try sys.deleteFolder(parent, name),
     }
 }
 
@@ -1157,7 +1182,7 @@ pub const Capture = struct {
             logLeftover(self.child.?, err);
         // With its real name it stays, because another view can go back to it by now
         if (!self.made_checkpoint or !self.is_hidden) return;
-        self.ws.removeCheckpoint(self.arena, self.history, self.temporary) catch |err| logLeftover(self.temporary, err);
+        self.store.removeCheckpoint(self.arena, self.history, self.temporary) catch |err| logLeftover(self.temporary, err);
     }
 };
 

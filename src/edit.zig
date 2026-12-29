@@ -70,6 +70,9 @@ pub const Edit = struct {
         // Comes first: a crash would leave the folder that the writer makes
         try self.live.history.setWayBack(self.arena, self.before.id.number);
         self.is_writing = true;
+        // XFS commits the preceding snapshot before the first change. Persist
+        // its rollback pointer as well before changing the live tree.
+        if (self.ws.filesystem == .xfs) try self.store.sync(self.live.history.checkpoints);
         var writer = writerFor(self.arena, self.ws, self.live, merge, side, &self.bin);
         defer writer.close();
         writer.prepare() catch |err| {

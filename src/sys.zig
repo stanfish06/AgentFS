@@ -91,17 +91,28 @@ pub fn openDirAt(parent: linux.fd_t, name: [:0]const u8) Error!linux.fd_t {
 
 /// struct open_how from linux/openat2.h
 const OpenHow = extern struct { flags: u64, mode: u64 = 0, resolve: u64 };
+const resolve_no_xdev: u64 = 0x01;
 const resolve_no_magiclinks: u64 = 0x02;
 const resolve_no_symlinks: u64 = 0x04;
 const resolve_beneath: u64 = 0x08;
 
-/// Open a folder below `root` without following any symbolic link. Use this for
-/// every path inside a view, because the programs in a sandbox control what is there.
+test "openat2 path restrictions match the Linux ABI" {
+    const c = @import("kernel_headers");
+    try std.testing.expectEqual(@sizeOf(c.struct_open_how), @sizeOf(OpenHow));
+    try std.testing.expectEqual(@offsetOf(c.struct_open_how, "resolve"), @offsetOf(OpenHow, "resolve"));
+    try std.testing.expectEqual(@as(u64, c.RESOLVE_NO_XDEV), resolve_no_xdev);
+    try std.testing.expectEqual(@as(u64, c.RESOLVE_NO_MAGICLINKS), resolve_no_magiclinks);
+    try std.testing.expectEqual(@as(u64, c.RESOLVE_NO_SYMLINKS), resolve_no_symlinks);
+    try std.testing.expectEqual(@as(u64, c.RESOLVE_BENEATH), resolve_beneath);
+}
+
+/// Keep paths inside the view, even when an ancestor is a bind mount on the
+/// same device. This matters before snapshotting, when creating build folders.
 pub fn openBeneath(root: linux.fd_t, path: [:0]const u8) Error!linux.fd_t {
     const flags: linux.O = .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
     const how: OpenHow = .{
         .flags = @as(u32, @bitCast(flags)),
-        .resolve = resolve_beneath | resolve_no_symlinks | resolve_no_magiclinks,
+        .resolve = resolve_beneath | resolve_no_symlinks | resolve_no_magiclinks | resolve_no_xdev,
     };
     var attempts: usize = 0;
     while (true) : (attempts += 1) {
