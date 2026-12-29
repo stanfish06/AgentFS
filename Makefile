@@ -9,7 +9,7 @@ NAMESPACE := unshare --mount $(if $(filter 0,$(shell id -u)),,--user --map-root-
 PYTHON := $(CURDIR)/bench/.venv/bin/python
 
 .PHONY: help setup build docs models fmt lint test check volume volume-down volume-status volume-remove \
-	daemon fetch checks checks-vm checks-xfs-vm storage-vm bench bench-quick bench-vm compare-vm
+	daemon fetch checks checks-vm checks-xfs-vm checks-viewfs storage-vm bench bench-quick bench-vm compare-vm
 
 help: ## List targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -18,8 +18,9 @@ setup: ## Install the Python environment and the git hooks
 	cd bench && uv sync
 	lefthook install
 
-build: ## Build the Zig code
+build: ## Build the daemon, benchmark driver and FUSE helper
 	zig build -Doptimize=ReleaseSafe
+	$(MAKE) -C viewfs
 
 docs: ## Check doc structure, links and decision references
 	agentdoc check --walk
@@ -34,19 +35,22 @@ models: ## Check every TLA+ model and its code links, fail on unchecked pairs
 
 fmt: ## Format every file
 	zig fmt build.zig src bench/*.zig
+	$(MAKE) -C viewfs fmt
 	cd bench && uv run ruff format . && uv run ruff check --fix .
 	shfmt -i 2 -w scripts
 	nixfmt flake.nix nix/*.nix
 
 lint: ## Check format, lint and types
 	zig fmt --check build.zig src bench/*.zig
+	$(MAKE) -C viewfs lint
 	cd bench && uv run ruff format --check . && uv run ruff check . && uv run ty check --error-on-warning
 	shfmt -i 2 -d scripts
 	shellcheck scripts/*.sh
 	nixfmt --check flake.nix nix/*.nix
 
-test: build ## Run the Zig unit tests
+test: build ## Run unit and wire protocol tests
 	zig build test --summary all
+	$(MAKE) -C viewfs test
 
 check: docs lint test ## Docs, format, lint, types and unit tests
 
@@ -71,6 +75,9 @@ daemon: build ## Run the daemon on the mounted volume (asks for your sudo passwo
 checks: build ## Run the correctness checks on the mounted volume
 	@mountpoint -q $(AGENTFS_VOLUME) || { echo "no volume at $(AGENTFS_VOLUME); run 'make volume'"; exit 1; }
 	cd bench && $(NAMESPACE) $(PYTHON) -m pytest $(ARGS)
+
+checks-viewfs: ## Test the protocol and three local Linux FUSE mounts
+	$(MAKE) -C viewfs check
 
 checks-vm: build ## Run the correctness checks in the test VM, as a user and as root
 	scripts/vm.sh 'cd bench && unshare --user --map-root-user --mount .venv/bin/python -m pytest $(ARGS)'
