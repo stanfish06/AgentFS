@@ -1,6 +1,7 @@
 """Run as the trusted mount helper in the isolated Kata and Firecracker test images."""
 
 import ctypes
+import errno
 import fcntl
 import json
 import os
@@ -194,6 +195,38 @@ def measure(folder: Path, samples: int) -> dict[str, list[int]]:
     return timings
 
 
+def native_probe(root: Path) -> None:
+    """Distinguish host-visible advisory locks from guest-local locking."""
+    wait_for("native-fixture")
+    with (root / "replace").open("rb") as old:
+        (ROOT / "native-open").touch()
+        wait_for("native-locked")
+        assert old.read() == b"old"
+        assert (root / "replace").read_bytes() == b"new"
+    try:
+        (root / "guard").touch(exist_ok=False)
+    except FileExistsError:
+        pass
+    else:
+        raise AssertionError("exclusive create ignored an existing file")
+
+    results = {}
+    for lock in (fcntl.lockf, fcntl.flock):
+        with (root / "guard").open("r+b") as fd:
+            try:
+                lock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                if error.errno in (errno.EACCES, errno.EAGAIN):
+                    results[lock.__name__] = "blocked"
+                elif error.errno in (errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOLCK):
+                    results[lock.__name__] = "unsupported"
+                else:
+                    raise
+            else:
+                results[lock.__name__] = "acquired"
+    publish(ROOT / "native-locks.json", json.dumps(results).encode())
+
+
 def transport(name: str, samples: int) -> None:
     # Verify the mount types instead of inferring them from the runtime name.
     mountinfo = Path("/proc/self/mountinfo").read_text().splitlines()
@@ -205,6 +238,8 @@ def transport(name: str, samples: int) -> None:
             line.split(" - ")[1].split()[0] for line in mountinfo if line.split()[4] == str(root)
         ]
         assert expected in found, (label, found)
+        if expected == "virtiofs":
+            native_probe(root)
         wait_for("start-" + label, timeout=600)
         result = measure(root / label, samples)
         print(f"{label} completed at {root} on {expected}")

@@ -268,6 +268,23 @@ def restore(daemon: Daemon) -> None:
 
 
 def compare(clients: Guests, baseline: Path, samples: int) -> None:
+    # Keep the locked inode distinct from the path replaced by rename.
+    replace = baseline / "replace"
+    replace.write_bytes(b"old")
+    with (baseline / "guard").open("x+b") as guard:
+        os.fchown(guard.fileno(), UID, UID)
+        (HOST / "native-fixture").touch()
+        clients.wait("native descriptor", (HOST / "native-open").exists)
+        fcntl.lockf(guard, fcntl.LOCK_EX)
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        publish(replace, b"new")
+        (HOST / "native-locked").touch()
+        result = HOST / "native-locks.json"
+        clients.wait("Kata virtio-fs lock probes", result.exists)
+        locks = json.loads(result.read_bytes())
+        assert set(locks) == {"flock", "lockf"}
+        print("Kata virtio-fs attempts while host holds both locks", locks)
+
     trials: dict[str, dict[str, list[int]]] = {}
     for label, root in (("host-direct", baseline), ("host-fuse", HOST)):
         trials[label] = json.loads(
@@ -307,6 +324,7 @@ def compare(clients: Guests, baseline: Path, samples: int) -> None:
         "kernel": os.uname().release,
         "bytes": 4096,
         "tracked": 64,
+        "kata_virtiofs_against_host_locks": locks,
         "samples_ns": trials,
     }
     path = Path("results") / f"{time.strftime('%Y%m%d-%H%M%S')}-{filesystem}-guests.json"
