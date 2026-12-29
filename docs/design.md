@@ -26,6 +26,7 @@ A record that begins with "Decided" was chosen by the project owner. One that be
 | D18 | A branch has one base that a rebase moves | Merge commits with several parents |
 | D19 | A branch can hold only the files it needs | Every file shown, content fetched when opened |
 | D20 | A branch can take files from another branch | Copying files by hand |
+| D21 | One host owns a live workspace | Mount one writable tree from every host |
 
 ## D1. The store is btrfs
 
@@ -466,3 +467,23 @@ Alternatives:
 - Copying files by hand, as `git checkout BRANCH -- FILE` and `jj restore --from` do: nothing remembers the source. The next change of the other branch is then a conflict in a file this branch never edited, and unfinished work can reach the parent unnoticed.
 
 Consequences: Perforce keeps such a record for each file as well. A checkpoint that a version comes from can be forgotten; then a merge falls back to an older common version, which can bring a conflict that was not needed.
+
+## D21. One host owns a live workspace
+
+Decided for multi-host deployments. Replication and failover are planned.
+
+Context: A build opens thousands of small files. Forking the same project for several agents should keep those operations local. The host application also needs the files while no VM is running.
+
+Decision: Distribute whole workspaces across hosts. Route file requests and place VMs with the current owner. Several agents may edit one view on that host (D6). Keep the working tree, Git state and build activity on local storage. Replicate immutable checkpoints to S3-compatible storage in the background.
+
+- Upload missing content under immutable names within a workspace. Verify the objects before publishing the manifest. Include paths, content identifiers, modes, links, Git state, history and base references. A build folder needs its policy entry only (D5).
+- Track the newest locally saved and newest remotely recoverable checkpoints separately. Advance the remote pointer conditionally against its previous generation. A retry cannot replace a newer generation or publish a partial tree. See [S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html).
+- A coordinator assigns an increasing ownership generation. Before another host takes writes, revoke the old host's ability to serve or publish them. Fail closed on loss of ownership. Restore only verified manifests and start new clients on the new owner.
+- Keep all objects referenced by retained manifests, pinned bases and active transfers. A local forget alone cannot authorize removing shared remote content.
+
+Alternatives:
+
+- Mount one writable tree from every host: [CephFS coordinates client caches](https://docs.ceph.com/en/latest/cephfs/posix/), but its [writable subvolume clones](https://docs.ceph.com/en/latest/cephfs/fs-volumes/) copy data asynchronously. Revisit this when clients need concurrent direct mounts across physical hosts.
+- Use synchronously replicated block storage under the owner when an acknowledged checkpoint must survive immediate loss of that host. Measure the extra commit latency and still fence the old owner.
+
+Consequences: With asynchronous replication, losing a host can lose changes since the last published manifest. Uploading file contents without a manifest does not make a checkpoint recoverable. Recovery time includes downloading and reconstructing the tree. Each host still uses the local store layout in D16.
