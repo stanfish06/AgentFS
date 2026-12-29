@@ -1,12 +1,9 @@
 #!/usr/bin/env bash
-# Run one shell command from the repo in the test VM, as an ordinary user.
-# VM_USER=root scripts/vm.sh '...' runs it as root.
-# Prints the command's output at the end and exits with its code.
-# .vm/output.log has the output while it runs, .vm/console.log the boot messages.
+# Run one command in a fresh test VM. Never reuse an earlier run's disks or exit code.
 set -euo pipefail
 
-VM_TIMEOUT="${VM_TIMEOUT:-45m}" # the VM is stopped after this long, in case a test hangs
-
+VM_TIMEOUT="${VM_TIMEOUT:-45m}"
+VM_PROFILE="${VM_PROFILE:-vm}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 [[ $# -eq 1 ]] || {
   echo "usage: vm.sh '<shell command>'" >&2
@@ -14,20 +11,44 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 }
 
 export AGENTFS_REPO="$REPO"
-mkdir -p "$REPO/.vm"
-rm -f "$REPO/.vm/exit-code" "$REPO/.vm/output.log"
-printf '%s\n' "$1" >"$REPO/.vm/command"
-printf '%s\n' "${VM_USER:-dev}" >"$REPO/.vm/user"
+mkdir -p "$REPO/.vm/runs"
+AGENTFS_JOB="$(mktemp -d "$REPO/.vm/runs/run-XXXXXXXX")"
+export AGENTFS_JOB
+cd "$AGENTFS_JOB"
+echo "vm: $AGENTFS_JOB" >&2
+printf '%s\n' "$1" >./command
+printf '%s\n' "${VM_USER:-dev}" >user
+nix build "$REPO#$VM_PROFILE" --out-link "$AGENTFS_JOB/result"
 
-nix build "$REPO#vm" --out-link "$REPO/.vm/result"
-cd "$REPO/.vm" # disk images are created in the working directory
-timeout --kill-after=10 "$VM_TIMEOUT" "$REPO/.vm/result/bin/run-agentfs-vm" \
-  </dev/null >"$REPO/.vm/console.log" 2>&1 || true
-rm -f "$REPO"/.vm/empty*.qcow2
-[[ ! -e "$REPO/.vm/output.log" ]] || cat "$REPO/.vm/output.log"
+# The VM writes logs even for jobs whose clients buffer their own output.
+timeout --kill-after=10 "$VM_TIMEOUT" ./result/bin/run-agentfs-vm \
+  </dev/null >console.log 2>&1 &
+vm=$!
+trap 'kill "$vm" 2>/dev/null || true' INT TERM EXIT
+(
+  while kill -0 "$vm" 2>/dev/null; do
+    printf 'vm %s %s ' "$vm" "$(date -u +%T)"
+    if [[ -s output.log ]]; then
+      tail -c 240 output.log | tr '\r' '\n' | tail -n 1
+    else
+      printf 'booting'
+    fi
+    echo
+    sleep 30
+  done
+) >&2 &
+heartbeat=$!
+code=0
+wait "$vm" || code=$?
+trap - INT TERM EXIT
+kill "$heartbeat" 2>/dev/null || true
+wait "$heartbeat" 2>/dev/null || true
+[[ ! -e output.log ]] || cat output.log
 
-[[ -s "$REPO/.vm/exit-code" ]] || {
-  echo "vm: stopped before the command finished, see .vm/console.log" >&2
+# Only the ephemeral disks in this invocation's new directory can be removed.
+rm -f -- empty0.qcow2 empty1.qcow2
+if [[ "$code" != 0 || ! -s exit-code ]]; then
+  echo "vm: incomplete (QEMU exit $code), see $AGENTFS_JOB/console.log" >&2
   exit 1
-}
-exit "$(cat "$REPO/.vm/exit-code")"
+fi
+exit "$(cat exit-code)"

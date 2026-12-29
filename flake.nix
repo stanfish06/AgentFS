@@ -66,6 +66,7 @@
           sqlite
           util-linux
           uv
+          xfsprogs
           zig
         ];
 
@@ -99,14 +100,14 @@
         };
       });
 
-      # Throwaway VM with a btrfs disk: runs the checks without root on the host
+      # Test disks belong to the disposable guest, never the host.
       packages = forAll (pkgs: {
         vm =
           (nixpkgs.lib.nixosSystem {
             modules = [
               "${nixpkgs}/nixos/modules/virtualisation/qemu-vm.nix"
               (import ./nix/vm.nix {
-                tools = benchTools pkgs;
+                tools = benchTools pkgs ++ [ pkgs.lvm2 ];
                 env = benchEnv pkgs;
               })
               { nixpkgs.pkgs = pkgs; }

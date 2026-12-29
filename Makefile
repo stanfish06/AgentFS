@@ -9,7 +9,7 @@ NAMESPACE := unshare --mount $(if $(filter 0,$(shell id -u)),,--user --map-root-
 PYTHON := $(CURDIR)/bench/.venv/bin/python
 
 .PHONY: help setup build docs models fmt lint test check volume volume-down volume-status volume-remove \
-	daemon fetch checks checks-vm bench bench-quick bench-vm
+	daemon fetch checks checks-vm storage-vm bench bench-quick bench-vm
 
 help: ## List targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -75,6 +75,12 @@ checks: build ## Run the correctness checks on the mounted volume
 checks-vm: build ## Run the correctness checks in the test VM, as a user and as root
 	scripts/vm.sh 'cd bench && unshare --user --map-root-user --mount .venv/bin/python -m pytest $(ARGS)'
 	VM_USER=root scripts/vm.sh 'cd bench && unshare --mount .venv/bin/python -m pytest $(ARGS)'
+
+storage-vm: ## Verify the disposable Btrfs and reflink-enabled XFS test volumes
+	scripts/vm.sh 'set -eu; for fs in /store /xfs; do \
+		findmnt -n -o TARGET,SOURCE,FSTYPE,OPTIONS "$$fs"; \
+		echo old > "$$fs/original"; cp --reflink=always "$$fs/original" "$$fs/clone"; \
+		echo new > "$$fs/clone"; test "$$(cat "$$fs/original")" = old; done'
 
 fetch: ## Download the projects the build workload uses
 	scripts/fetch.sh

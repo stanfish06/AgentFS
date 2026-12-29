@@ -1,4 +1,4 @@
-# Test VM: boots, formats a blank disk as btrfs, runs one command from the
+# Test VM: boots, formats its two test disks, runs one command from the
 # shared repo and powers off. scripts/vm.sh starts it.
 { tools, env }:
 {
@@ -11,7 +11,10 @@
   system.stateVersion = lib.trivial.release;
   networking.hostName = "agentfs";
   boot.kernelPackages = pkgs.linuxPackages_6_18;
-  boot.supportedFilesystems = [ "btrfs" ];
+  boot.supportedFilesystems = [
+    "btrfs"
+    "xfs"
+  ];
   boot.kernelParams = [
     "quiet"
     "systemd.show_status=false"
@@ -23,10 +26,24 @@
     cores = 8;
     memorySize = 8192; # MiB
     diskImage = null; # root file system in memory, nothing kept between runs
-    emptyDiskImages = [ 24576 ]; # MiB, the btrfs store
+    emptyDiskImages =
+      map
+        (fs: {
+          size = 24576; # MiB per filesystem
+          driveConfig.deviceExtraOpts.serial = "agentfs-${fs}";
+        })
+        [
+          "btrfs"
+          "xfs"
+        ];
     sharedDirectories.repo = {
       source = "$AGENTFS_REPO"; # expanded by the start script
       target = "/repo";
+      writable = true;
+    };
+    sharedDirectories.job = {
+      source = "$AGENTFS_JOB";
+      target = "/job";
       writable = true;
     };
   };
@@ -47,6 +64,7 @@
       pkgs.gawk
       pkgs.getent
       pkgs.kmod
+      pkgs.systemd
       "/run/wrappers" # sudo
     ];
     environment = env // {
@@ -63,7 +81,7 @@
       trap 'sync; systemctl poweroff --no-block' EXIT
       code=0
       bash /repo/scripts/vm-guest.sh || code=$?
-      echo "$code" > /repo/.vm/exit-code
+      echo "$code" > /job/exit-code
     '';
   };
 }

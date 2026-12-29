@@ -49,7 +49,9 @@ flowchart LR
 
 ## Environment
 
-`make checks-vm` starts a throwaway VM with a blank btrfs disk. It needs KVM and no root. It runs the checks twice, as an ordinary user and as root.
+`make storage-vm` checks two fresh 24 GiB disks, Btrfs with zstd:1 and XFS with reflinks. The guest checks the device serials and refuses disks with a signature. Each invocation has its own logs under `.vm/runs/`. Only the two scratch images from that run are removed on exit.
+
+`make checks-vm` runs the Btrfs checks twice, as an ordinary user and as root. The VM needs KVM and no root on the host.
 
 The tests of the daemon need real root and run only in the VM.
 
