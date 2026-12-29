@@ -1,0 +1,56 @@
+"""Checks for the comparison that need neither a mounted volume nor root."""
+
+import json
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from agentfs_bench.comparison import Comparison, HistoryRun, Observation, Summary, distribution
+
+BENCH = Path(__file__).parents[1]
+
+
+@pytest.mark.parametrize("profile", ["compare.toml", "compare-quick.toml"])
+def test_profiles_cover_both_placements(profile: str) -> None:
+    config = Comparison.load(BENCH / profile)
+    assert set(config.layouts) == {"independent", "shared"}
+    assert {1, 4, 8, 16} <= set(config.agents)
+    if profile == "compare.toml":
+        assert config.history.depths[0] == 0
+        assert config.history.depths[-1] >= 5000
+
+
+def test_preloaded_history_never_decreases() -> None:
+    with pytest.raises(ValidationError, match="overlap"):
+        HistoryRun(agents=4, steps=3, depths=[0, 11])
+    assert HistoryRun(agents=4, steps=3, depths=[0, 12])
+
+
+def test_quantiles_do_not_extrapolate() -> None:
+    assert distribution([0.0, 1.0, 2.0]) == "1.000 / 2.000 / 2.000 (3)"
+    assert distribution(list(map(float, range(100, 0, -1)))) == "50.000 / 95.000 / 99.000 (100)"
+
+
+def test_report_separates_retentions_and_marks_partial_runs(tmp_path: Path) -> None:
+    report = Summary()
+    for backend, depth, duration in [("btrfs", 0, 100), ("xfs", 0, 200), ("btrfs", 5000, 300)]:
+        sample = Observation(
+            backend=backend,
+            workload="history",
+            agents=8,
+            layout="shared",
+            repeat=1,
+            metric="checkpoint",
+            unit="ms",
+            value=duration,
+            depth=depth,
+        )
+        assert json.loads(sample.model_dump_json())["depth"] == depth
+        report.add(sample)
+    path = tmp_path / "report.md"
+    report.write(path, "test VM", complete=False)
+    text = path.read_text()
+    assert "Incomplete run" in text
+    assert "| checkpoint (ms) | 100.000 | 200.000 |" in text
+    assert "5000 retained" in text and "| checkpoint (ms) | 300.000 |  |" in text

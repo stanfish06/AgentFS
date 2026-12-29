@@ -1,0 +1,15 @@
+# Exercise all concurrency levels and both layouts. Use compare.toml for longer runs.
+agents = [1, 4, 8, 16]
+layouts = ["independent", "shared"]
+repeats = 1
+steps = 2
+project_files = 64       # static files in addition to Git, sources and per-agent files
+branch_files = 1000     # separate branch and restore test
+edits = 4                # files an agent rewrites before each checkpoint
+file_bytes = 4096
+reserve_mib = 512        # stop if either scratch filesystem is running out of space
+
+[history]
+agents = 4
+depths = [0, 32, 64]    # existing checkpoints of one view before each burst series
+steps = 2               # each step issues one concurrent checkpoint per agent

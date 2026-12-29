@@ -1,0 +1,15 @@
+# The full comparison. Round order rotates across filesystems.
+agents = [1, 4, 8, 16]
+layouts = ["independent", "shared"]
+repeats = 2
+steps = 8
+project_files = 1024    # static files in addition to Git, sources and per-agent files
+branch_files = 100000   # separate branch and restore test
+edits = 20              # files an agent rewrites before each checkpoint
+file_bytes = 4096
+reserve_mib = 1024       # stop if either scratch filesystem is running out of space
+
+[history]
+agents = 8
+depths = [0, 1200, 4800, 5000] # grow one view, keep all old checkpoints
+steps = 4                       # each step issues one concurrent checkpoint per agent
