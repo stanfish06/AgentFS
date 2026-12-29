@@ -316,3 +316,19 @@ skipped Current "D21 proposes tracking the latest recoverable manifest."
 skipped Pending "D21 proposes asynchronous uploads with generation checks."
 skipped Fenced "D21 requires an external coordinator to revoke access before reassignment."
 ```
+
+Rounds counts interchangeable agents at the barriers in the [project workload](bench-comparison.md#workloads). Eight or sixteen agents edit, check Git status, build, test and commit. The first saved view must include one new commit for an independent view or all new commits for a shared view. Checkpoint replies and change-log drains can interleave. A shared round can issue one request for the whole group or one per writer. Verification and cleanup must finish before measurements enter the report. The model checks one round with up to sixteen outstanding requests. It assumes each phase can advance or fail.
+
+```flow
+model Rounds
+handled Editing at bench/src/agentfs_bench/compare_workloads.py "def edit"
+handled Status at bench/src/agentfs_bench/compare_workloads.py "def status"
+handled Building at bench/src/agentfs_bench/compare_workloads.py "def build"
+handled Testing at bench/src/agentfs_bench/compare_workloads.py "target/t{a}"
+handled Committing at bench/src/agentfs_bench/compare_workloads.py "def commit"
+handled Saving at bench/src/agentfs_bench/compare_workloads.py "def checkpoint_burst"
+handled Checking at bench/src/agentfs_bench/compare_workloads.py "restored = made.restore"
+handled Verified at bench/src/agentfs_bench/compare.py "def verified_batch"
+handled Recorded at bench/src/agentfs_bench/compare.py "raw.write"
+handled Aborted at bench/src/agentfs_bench/compare.py "yield batch"
+```

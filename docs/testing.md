@@ -59,6 +59,8 @@ flowchart LR
 
 `make models` uses `agentdoc check --json` and rejects unchecked, missing or unmatched TLA+/configuration pairs. `make docs` also checks links and module reading budgets. See the [state models](architecture.md#state-models) for bounds and handlers. Each model explores its own finite state space. They cover workspace history, capture and recovery, sharing and locks, merge conflicts, file API retries and the proposed replication protocol. The tests above exercise the actual kernel and runtimes.
 
+Rounds checks the workflow for 8 and 16 agents. It counts completed edits, status checks, builds, tests, commits, checkpoint replies and drains. To check the failure path in a disposable copy, change the `Checking` guard from `drained = Goal` to `replied = Goal` in `docs/models/Rounds.tla`. The `Ordered` invariant must fail.
+
 The routine Capture check keeps two queued requests alongside every combination of pending and stopped writers. For a deeper check set `Depth = 16` in `docs/models/Capture.cfg` in a disposable checkout and run `make models`. This passed with 367,200 distinct Capture states here. Each TLC pass took about 56 seconds, close to agentdoc 0.4.0’s 60-second per-pass limit. A timeout leaves the model unverified.
 
 ## Environment
