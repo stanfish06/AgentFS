@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"io"
 	"math/big"
@@ -293,6 +294,59 @@ func TestMutualTLS(t *testing.T) {
 		if err == nil {
 			resp.Body.Close()
 			t.Fatalf("TLS handshake accepted missingCert=%v", missingCert)
+		}
+	}
+}
+
+func TestSharedRevisionAcrossListeners(t *testing.T) {
+	opts := serviceOptions(t)
+	ca, cert, key, clientCert, clientKey := credentialsForTest(t, t.TempDir())
+	opts.listen = "127.0.0.1:0"
+	opts.cert, opts.key, opts.clientCA = cert, key, ca
+	address := runService(t, opts)
+	endpoints := map[string][]string{
+		"local":  {"--socket", opts.socket},
+		"remote": {"--url", address, "--ca", ca, "--cert", clientCert, "--key", clientKey},
+	}
+	var saved bytes.Buffer
+	if err := client(t.Context(), append(endpoints["local"], "create", "note"), strings.NewReader("base"), &saved); err != nil {
+		t.Fatal(err)
+	}
+	var base metadata
+	if err := json.Unmarshal(saved.Bytes(), &base); err != nil || base.Revision == "" {
+		t.Fatalf("missing revision: %s", saved.Bytes())
+	}
+	// Both callers saw the same revision. Only one may publish it.
+	type result struct {
+		writer string
+		err    error
+	}
+	start := make(chan struct{})
+	replies := make(chan result, len(endpoints))
+	for name, endpoint := range endpoints {
+		go func() {
+			args := append(endpoint, "replace", "note", "--revision", base.Revision)
+			<-start
+			replies <- result{name, client(t.Context(), args, strings.NewReader(name), io.Discard)}
+		}()
+	}
+	close(start)
+	var winner string
+	for range endpoints {
+		r := <-replies
+		if r.err == nil && winner == "" {
+			winner = r.writer
+		} else if r.err == nil || !strings.HasPrefix(r.err.Error(), "412 ") {
+			t.Errorf("unexpected %s result: %v", r.writer, r.err)
+		}
+	}
+	if winner == "" {
+		t.Fatal("neither request applied")
+	}
+	for name, endpoint := range endpoints {
+		var got bytes.Buffer
+		if err := client(t.Context(), append(endpoint, "read", "note"), nil, &got); err != nil || got.String() != winner {
+			t.Fatalf("%s read %q, wanted %q: %v", name, got.String(), winner, err)
 		}
 	}
 }
