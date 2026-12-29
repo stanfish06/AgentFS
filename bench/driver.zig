@@ -9,6 +9,7 @@ const small_files = @import("small_files.zig");
 const usage =
     \\bench-driver create PATH
     \\bench-driver snapshot SOURCE DEST ro|rw
+    \\bench-driver reflink SOURCE DEST [EXCLUDE ...]
     \\bench-driver delete PATH
     \\bench-driver access PATH ro|rw
     \\bench-driver overlay TARGET UPPER WORK LOWER...    top layer first
@@ -31,18 +32,19 @@ fn parseAccess(text: []const u8) !agentfs.btrfs.Access {
 }
 
 fn run(command: []const u8, args: []const [:0]const u8) !void {
-    const Command = enum { create, snapshot, delete, access, overlay, bind, unmount };
+    const Command = enum { create, snapshot, reflink, delete, access, overlay, bind, unmount };
     const parsed = std.meta.stringToEnum(Command, command) orelse return error.Usage;
     const wanted: usize = switch (parsed) {
         .create, .delete, .unmount => 1,
-        .access, .bind => 2,
+        .access, .bind, .reflink => 2,
         .snapshot => 3,
         .overlay => 4,
     };
-    if (args.len < wanted or (parsed != .overlay and args.len > wanted)) return error.Usage;
+    if (args.len < wanted or (parsed != .overlay and parsed != .reflink and args.len > wanted)) return error.Usage;
     switch (parsed) {
         .create => try agentfs.btrfs.createSubvolume(args[0]),
         .snapshot => try agentfs.btrfs.snapshot(args[0], args[1], try parseAccess(args[2])),
+        .reflink => try agentfs.xfs.snapshot(args[0], args[1], args[2..]),
         .delete => try agentfs.btrfs.deleteSubvolume(args[0]),
         .access => try agentfs.btrfs.setAccess(args[0], try parseAccess(args[1])),
         .overlay => try agentfs.mount.overlay(.{

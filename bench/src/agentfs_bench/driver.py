@@ -30,6 +30,11 @@ def snapshot(source: Path, dest: Path, *, writable: bool = False) -> float:
     return _run("snapshot", source, dest, "rw" if writable else "ro")
 
 
+def reflink(source: Path, dest: Path, exclude: tuple[str, ...] = ()) -> float:
+    """Time the XFS tree walk and durable publication inside bench-driver."""
+    return _run("reflink", source, dest, *exclude)
+
+
 def set_writable(path: Path, writable: bool) -> float:
     return _run("access", path, "rw" if writable else "ro")
 

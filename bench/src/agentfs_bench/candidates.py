@@ -10,6 +10,7 @@ import subprocess
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from itertools import count
 from pathlib import Path
 from typing import ClassVar
 
@@ -44,13 +45,13 @@ class Candidate(ABC):
         self.build_dirs = tuple(build_dirs)
         self._mounts: list[Path] = []
         self._subvolumes: list[Path] = []
-        self._count = 0
+        self._numbers = count(1)
         for folder in ("layers", "views", "checkpoints", "mounts"):
             (self.root / folder).mkdir(parents=True)
 
     @abstractmethod
     def load(self, source: Path) -> None:
-        """Take the source subvolume as the shared start of every view."""
+        """Take the source folder as the shared start of every view."""
 
     @abstractmethod
     def open(self, view: str) -> Path:
@@ -72,8 +73,7 @@ class Candidate(ABC):
         """Folder in which a checkpoint keeps the files written since the start."""
 
     def _checkpoint_path(self, view: str) -> Path:
-        self._count += 1
-        return self.root / "checkpoints" / f"{view}-{self._count}"
+        return self.root / "checkpoints" / f"{view}-{next(self._numbers)}"
 
     def _snapshot(self, source: Path, dest: Path, *, writable: bool) -> float:
         seconds = driver.snapshot(source, dest, writable=writable)
@@ -305,3 +305,119 @@ class Snapshots(Candidate):
 CANDIDATES: dict[str, type[Candidate]] = {
     cls.name: cls for cls in (PlainCopy, OverlayTrim, OverlaySplit, Snapshots)
 }
+
+
+class XfsReflinks(PlainCopy):
+    """Copy the tree with the same strict XFS clone implementation used by the daemon."""
+
+    name = "xfs-reflink"
+
+    def _copy(self, source: Path, view: str) -> Path:
+        dest = self._view(view)
+        driver.reflink(source, dest)
+        return dest
+
+    def open(self, view: str) -> Path:
+        return self._copy(self._base, view)
+
+    def branch(self, parent: str, view: str) -> Path:
+        return self._copy(self._view(parent), view)
+
+    def checkpoint(self, view: str) -> Checkpoint:
+        path = self._checkpoint_path(view)
+        seconds = driver.reflink(self._view(view), path, self.build_dirs)
+        return Checkpoint(path=path, view=view, seconds=seconds)
+
+    def restore(self, checkpoint: Checkpoint, view: str) -> Path:
+        dest = self._copy(checkpoint.path, view)
+        for folder in self.build_dirs:
+            (dest / folder).mkdir(parents=True, exist_ok=True)
+        return dest
+
+
+class XfsOverlay(OverlayTrim):
+    """All views use the same immutable lower. Only the upper needs reflinking."""
+
+    name = "xfs-overlay"
+
+    def load(self, source: Path) -> None:
+        for folder in self.build_dirs:
+            if (source / folder).exists() and any((source / folder).iterdir()):
+                raise ValueError(f"restore would expose old build files in {folder}")
+        self._lowers = {"": [source]}
+
+    def _open_upper(self, view: str, upper: Path | None = None) -> Path:
+        dest = self._writable(view)
+        dest.mkdir()
+        if upper is not None:
+            driver.reflink(upper, dest / "up")
+        return self._mount(view, self._lowers[""])
+
+    def open(self, view: str) -> Path:
+        return self._open_upper(view)
+
+    def branch(self, parent: str, view: str) -> Path:
+        return self._open_upper(view, self._writable(parent) / "up")
+
+    def checkpoint(self, view: str) -> Checkpoint:
+        path = self._checkpoint_path(view)
+        seconds = driver.reflink(self._writable(view) / "up", path, self.build_dirs)
+        return Checkpoint(path=path, view=view, seconds=seconds)
+
+    def restore(self, checkpoint: Checkpoint, view: str) -> Path:
+        return self._open_upper(view, checkpoint.path)
+
+    def files(self, checkpoint: Checkpoint) -> Path:
+        return checkpoint.path
+
+
+class DaemonViews(Candidate):
+    """One fresh daemon store per trial. The caller owns the enclosing disposable volume."""
+
+    name = "agentfs"
+
+    def __init__(self, volume: Path, build_dirs: Sequence[str] = ()) -> None:
+        # Use the same client, socket lifetime and store paths as the integration checks.
+        from tests.daemon import Daemon
+
+        super().__init__(volume, build_dirs)
+        self.daemon = Daemon(self.root)
+
+    def load(self, source: Path) -> None:
+        self.daemon.start()
+        self.daemon.call("create", build=self.build_dirs)
+        shutil.copytree(source, self.daemon.view(), dirs_exist_ok=True, symlinks=True)
+
+    def open(self, view: str) -> Path:
+        return self.branch("main", view)
+
+    def branch(self, parent: str, view: str) -> Path:
+        return self.daemon.branch(view, parent)
+
+    def checkpoint(self, view: str) -> Checkpoint:
+        start = time.perf_counter()
+        answer = self.daemon.call("checkpoint", view=view)
+        replied = time.perf_counter()
+        # The daemon catches up its change log between requests on this connection.
+        self.daemon.call("workspaces", workspace=None)
+        ready = time.perf_counter()
+        return Checkpoint(
+            path=self.daemon.saved(answer["checkpoint"]),
+            view=view,
+            seconds=replied - start,
+            background_seconds=ready - replied,
+        )
+
+    def restore(self, checkpoint: Checkpoint, view: str) -> Path:
+        name = f"{checkpoint.view}@{checkpoint.path.name}"
+        self.daemon.call("restore", checkpoint=name, view=view)
+        return self.daemon.view(view)
+
+    def files(self, checkpoint: Checkpoint) -> Path:
+        return checkpoint.path
+
+    def close(self) -> None:
+        code = self.daemon.stop()
+        log = self.daemon.log.read_text()
+        if code or "panic" in log or "cannot" in log:
+            raise RuntimeError(f"daemon returned {code}: {log}")
