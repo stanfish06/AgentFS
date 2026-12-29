@@ -8,6 +8,7 @@ Read a module's `AGENTS.md` before editing in it.
 
 - `src/`: Zig
 - `bench/`: Python and Zig
+- `viewfs/`: C and Linux FUSE
 
 ## Tasks
 

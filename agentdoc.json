@@ -11,6 +11,10 @@
     {
       "path": "bench",
       "stack": "Python and Zig"
+    },
+    {
+      "path": "viewfs",
+      "stack": "C and Linux FUSE"
     }
   ]
 }

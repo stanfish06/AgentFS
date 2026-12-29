@@ -87,6 +87,8 @@
             benchTools pkgs
             ++ (with pkgs; [
               (agentdoc pkgs)
+              ccache
+              clang-tools
               curl
               git
               lefthook
@@ -96,7 +98,9 @@
               shfmt
               ty
             ]);
-          env = benchEnv pkgs;
+          env = benchEnv pkgs // {
+            VIEWFS_STATIC_LIBS = "${pkgs.glibc.static}/lib";
+          };
         };
       });
 
